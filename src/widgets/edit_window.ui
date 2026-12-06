@@ -54,7 +54,7 @@
                             </child>
                             <child>
                               <object class="GtkToggleButton" id="tool_move">
-                                <property name="icon-name">transform-move-symbolic</property>
+                                <property name="icon-name">loupe-tool-move-symbolic</property>
                                 <property name="tooltip-text" translatable="yes">Move Selection (M)</property>
                               </object>
                             </child>
@@ -171,13 +171,6 @@
                           </object>
                         </child>
                         <child>
-                          <object class="GtkSeparator">
-                            <property name="orientation">horizontal</property>
-                            <property name="margin-top">2</property>
-                            <property name="margin-bottom">2</property>
-                          </object>
-                        </child>
-                        <child>
                           <object class="GtkLabel">
                             <property name="label" translatable="yes">EDIT</property>
                             <style>
@@ -234,8 +227,8 @@
                                         <property name="orientation">vertical</property>
                                         <property name="spacing">6</property>
                                         <child>
-                                          <object class="GtkLabel">
-                                            <property name="label" translatable="yes">Apply to Selection</property>
+                                          <object class="GtkLabel" id="filter_scope_label">
+                                            <property name="label" translatable="yes">Apply to Entire Image</property>
                                             <property name="xalign">0</property>
                                             <style>
                                               <class name="dimmed" />
@@ -268,6 +261,61 @@
                               <object class="GtkButton" id="draw_clear">
                                 <property name="icon-name">edit-clear-all-symbolic</property>
                                 <property name="tooltip-text" translatable="yes">Clear Drawing</property>
+                              </object>
+                            </child>
+                          </object>
+                        </child>
+                        <child>
+                          <object class="GtkSeparator">
+                            <property name="orientation">horizontal</property>
+                            <property name="margin-top">2</property>
+                            <property name="margin-bottom">2</property>
+                          </object>
+                        </child>
+                        <child>
+                          <object class="GtkLabel">
+                            <property name="label" translatable="yes">TRANSFORM</property>
+                            <style>
+                              <class name="sidebar-heading" />
+                            </style>
+                          </object>
+                        </child>
+                        <child>
+                          <object class="GtkBox">
+                            <property name="orientation">vertical</property>
+                            <property name="halign">center</property>
+                            <style>
+                              <class name="square-buttons" />
+                              <class name="linked" />
+                            </style>
+                            <child>
+                              <object class="GtkButton" id="draw_crop">
+                                <property name="icon-name">crop-symbolic</property>
+                                <property name="tooltip-text" translatable="yes">Crop to Selection (Ctrl+Return)</property>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="GtkButton" id="draw_rotate_ccw">
+                                <property name="icon-name">object-rotate-left-symbolic</property>
+                                <property name="tooltip-text" translatable="yes">Rotate Counterclockwise (Ctrl+Shift+R)</property>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="GtkButton" id="draw_rotate_cw">
+                                <property name="icon-name">object-rotate-right-symbolic</property>
+                                <property name="tooltip-text" translatable="yes">Rotate Clockwise (Ctrl+R)</property>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="GtkButton" id="draw_flip_h">
+                                <property name="icon-name">edit-mirror-horizontally-symbolic</property>
+                                <property name="tooltip-text" translatable="yes">Flip Horizontally (Ctrl+Shift+H)</property>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="GtkButton" id="draw_flip_v">
+                                <property name="icon-name">edit-mirror-vertically-symbolic</property>
+                                <property name="tooltip-text" translatable="yes">Flip Vertically (Ctrl+Shift+V)</property>
                               </object>
                             </child>
                           </object>
@@ -320,7 +368,7 @@
                             </child>
                             <child>
                               <object class="GtkLabel" id="saving_status">
-                                <property name="label">Preparing to Save Image</property>
+                                <property name="label" translatable="yes">Preparing to Save Image</property>
                                 <style>
                                   <class name="title-2" />
                                 </style>
@@ -432,7 +480,6 @@
             </child>
             <child>
               <object class="GtkToggleButton" id="draw_fill">
-                <property name="icon-name">emblem-filled-symbolic</property>
                 <property name="label" translatable="yes">Fill Shape</property>
                 <property name="tooltip-text" translatable="yes">Fill Shape</property>
               </object>

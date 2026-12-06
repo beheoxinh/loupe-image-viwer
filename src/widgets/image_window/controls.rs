@@ -27,16 +27,23 @@ impl LpImageWindow {
     /// fullscreen
     fn set_control_opacity(&self, opacity: f64, hiding: bool) {
         if let Some(window) = self.try_window() {
-            self.image_view().controls_box_start().set_opacity(opacity);
-            self.image_view().controls_box_end().set_opacity(opacity);
+            let image_view = self.image_view();
+            let controls_box_start = image_view.controls_box_start();
+            let controls_box_end = image_view.controls_box_end();
+            let can_target = opacity > 0.0;
 
-            if self.is_headerbar_flat() && window.is_fullscreen() {
+            controls_box_start.set_opacity(opacity);
+            controls_box_start.set_can_target(can_target);
+            controls_box_end.set_opacity(opacity);
+            controls_box_end.set_can_target(can_target);
+
+            if self.is_headerbar_flat() && self.is_showing_image() && window.is_fullscreen() {
                 self.headerbar().set_opacity(opacity);
             } else {
                 self.headerbar().set_opacity(1.);
             }
 
-            if window.is_fullscreen() && hiding && opacity < 0.9 {
+            if window.is_fullscreen() && self.is_showing_image() && hiding && opacity < 0.9 {
                 self.set_cursor(gdk::Cursor::from_name("none", None).as_ref());
             } else {
                 self.set_cursor(None);
@@ -104,7 +111,7 @@ impl LpImageWindow {
         self.imp().hide_controls_timeout.replace(Some(new_timeout));
     }
 
-    fn unschedule_hide_controls(&self) {
+    pub(super) fn unschedule_hide_controls(&self) {
         if let Some(current_timeout) = self.imp().hide_controls_timeout.take() {
             current_timeout.remove();
         }
@@ -131,7 +138,11 @@ impl LpImageWindow {
 
     /// Start animation to hide controls
     pub fn hide_controls(&self) {
-        if self.are_controls_visible() && !self.image_view().zoom_menu_button().is_active() {
+        if self.is_showing_image()
+            && self.can_hide_controls()
+            && self.are_controls_visible()
+            && !self.image_view().zoom_menu_button().is_active()
+        {
             self.show_controls_animation().pause();
             self.hide_controls_animation()
                 .set_value_from(self.controls_opacity());
@@ -174,6 +185,10 @@ impl LpImageWindow {
     /// Only hide controls if cursor not over controls and there is an image
     /// shown
     fn can_hide_controls(&self) -> bool {
+        if !self.is_showing_image() || self.image_view().zoom_menu_button().is_active() {
+            return false;
+        }
+
         let imp = self.imp();
 
         let controls_hovered = self

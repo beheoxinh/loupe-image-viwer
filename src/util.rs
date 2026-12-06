@@ -20,9 +20,9 @@ pub mod gettext;
 pub mod root;
 
 use std::ffi::CStr;
-use std::fmt::{Debug, Write};
+use std::fmt::Write;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 
 use anyhow::{Context, anyhow, bail};
 use gio::prelude::*;
@@ -59,9 +59,9 @@ pub fn get_file_display_name(file: &gio::File) -> Option<String> {
 }
 
 pub fn query_attributes(file: &gio::File, attributes: Vec<&str>) -> anyhow::Result<gio::FileInfo> {
-    let mut attributes = attributes;
-    let mut attr_str = String::from(attributes.remove(0));
-    for attr in attributes {
+    let (first, rest) = attributes.split_first().context("No attributes")?;
+    let mut attr_str = String::from(*first);
+    for attr in rest {
         write!(attr_str, ",{attr}")?;
     }
 
@@ -70,7 +70,7 @@ pub fn query_attributes(file: &gio::File, attributes: Vec<&str>) -> anyhow::Resu
         gio::FileQueryInfoFlags::empty(),
         gio::Cancellable::NONE,
     )
-    .context("Failed to query string")
+    .context("Failed to query attributes")
 }
 
 pub async fn query_attributes_future(
@@ -111,81 +111,99 @@ static FILE_ATTRIBUTE_TRASH: LazyLock<String> = LazyLock::new(|| {
 ///
 /// This is based on Nautilus' implementation
 /// <https://gitlab.gnome.org/GNOME/glib/-/issues/845>
-pub async fn untrash(path: &Path) -> anyhow::Result<()> {
+pub async fn untrash(path: &Path) -> anyhow::Result<gio::File> {
     let trash = gio::File::for_uri("trash:///");
 
     let enumerator = trash
         .enumerate_children_future(
             &FILE_ATTRIBUTE_TRASH,
             gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
-            glib::Priority::default(),
+            glib::Priority::DEFAULT,
         )
         .await?;
 
-    let mut error = Err(anyhow!("Image not found in trash"));
+    let mut result = Err(anyhow!("Image not found in trash"));
 
-    while let Ok(info) = enumerator
-        .next_files_future(1, glib::Priority::default())
+    'outer: while let Ok(infos) = enumerator
+        .next_files_future(64, glib::Priority::DEFAULT)
         .await
     {
-        let Some(file_info) = info.first() else {
+        if infos.is_empty() {
             break;
-        };
+        }
 
-        let Some(original_path) = file_info
-            .attribute_byte_string(gio::FILE_ATTRIBUTE_TRASH_ORIG_PATH)
-            .as_ref()
-            .map(PathBuf::from)
-        else {
-            break;
-        };
+        for file_info in infos {
+            let Some(original_path) = file_info
+                .attribute_byte_string(gio::FILE_ATTRIBUTE_TRASH_ORIG_PATH)
+                .as_ref()
+                .map(PathBuf::from)
+            else {
+                continue;
+            };
 
-        if original_path == path {
-            let trash_file = trash.child(file_info.name());
-            let original_file = gio::File::for_path(original_path);
-            let mut target_file = original_file.clone();
+            if original_path == path {
+                let trash_file = trash.child(file_info.name());
+                let original_file = gio::File::for_path(original_path);
+                let mut target_file = original_file.clone();
 
-            // Find available filename if original is used
-            for i in 1.. {
-                if !target_file.query_exists(gio::Cancellable::NONE) {
-                    break;
+                // Find available filename if original is used
+                let mut attempt = 0u32;
+                loop {
+                    let exists = target_file
+                        .query_info_future(
+                            gio::FILE_ATTRIBUTE_STANDARD_NAME,
+                            gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
+                            glib::Priority::DEFAULT,
+                        )
+                        .await
+                        .is_ok();
+                    if !exists {
+                        break;
+                    }
+
+                    attempt += 1;
+                    if attempt > 10_000 {
+                        bail!("Could not find an available filename to restore image from trash");
+                    }
+
+                    // Construct new name of the form "<stem> (i).<ext>"
+                    let Some(path) = original_file.path() else {
+                        bail!("File without path")
+                    };
+                    let mut name = path
+                        .file_stem()
+                        .map(|x| x.to_os_string())
+                        .unwrap_or_default();
+                    name.push(format!(" ({attempt})"));
+                    if let Some(ext) = path.extension() {
+                        name.push(".");
+                        name.push(ext);
+                    }
+
+                    // Construct new path
+                    let mut new_path = path.clone();
+                    new_path.set_file_name(name);
+
+                    target_file = gio::File::for_path(new_path);
                 }
 
-                // Construct new name of the form "<filename> (i).<ext>"
-                let Some(path) = original_file.path() else {
-                    bail!("File without path")
-                };
-                let mut name = path
-                    .file_stem()
-                    .map(|x| x.to_os_string())
-                    .unwrap_or_default();
-                name.push(format!(" ({i})"));
+                result = trash_file
+                    .move_future(
+                        &target_file,
+                        gio::FileCopyFlags::NOFOLLOW_SYMLINKS,
+                        glib::Priority::DEFAULT,
+                    )
+                    .0
+                    .await
+                    .map(|()| target_file)
+                    .context(gettext("Failed to restore image from trash"));
 
-                // Construct new path
-                let mut new_path = path.clone();
-                new_path.set_file_name(name);
-                if let Some(ext) = path.extension() {
-                    new_path.set_extension(ext);
-                }
-
-                target_file = gio::File::for_path(new_path);
+                break 'outer;
             }
-
-            error = trash_file
-                .move_future(
-                    &target_file,
-                    gio::FileCopyFlags::NOFOLLOW_SYMLINKS,
-                    glib::Priority::default(),
-                )
-                .0
-                .await
-                .context(gettext("Failed to restore image from trash"));
-
-            break;
         }
     }
 
-    error
+    result
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -232,35 +250,39 @@ pub fn contrast_ratio(color1: &gdk::RGBA, color2: &gdk::RGBA) -> f32 {
     (l1 + 0.05) / (l2 + 0.05)
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct LocaleSettings {
     pub decimal_point: Option<String>,
     pub thousands_sep: Option<String>,
 }
 
 pub fn locale_settings() -> LocaleSettings {
-    unsafe {
-        let lconv = libc::localeconv();
-        let mut locale_settings = LocaleSettings::default();
+    static LOCALE_SETTINGS: OnceLock<LocaleSettings> = OnceLock::new();
 
-        if lconv.is_null() {
-            return locale_settings;
-        }
+    LOCALE_SETTINGS
+        .get_or_init(|| unsafe {
+            let lconv = libc::localeconv();
+            let mut locale_settings = LocaleSettings::default();
 
-        let lconv = *lconv;
+            if lconv.is_null() {
+                return locale_settings;
+            }
 
-        if !(lconv).decimal_point.is_null() {
-            let s = CStr::from_ptr(lconv.decimal_point);
-            locale_settings.decimal_point = s.to_str().map(|x| x.to_string()).ok();
-        }
+            let lconv = *lconv;
 
-        if !lconv.thousands_sep.is_null() {
-            let s = CStr::from_ptr(lconv.thousands_sep);
-            locale_settings.thousands_sep = s.to_str().map(|x| x.to_string()).ok();
-        }
+            if !lconv.decimal_point.is_null() {
+                let s = CStr::from_ptr(lconv.decimal_point);
+                locale_settings.decimal_point = s.to_str().map(|x| x.to_string()).ok();
+            }
 
-        locale_settings
-    }
+            if !lconv.thousands_sep.is_null() {
+                let s = CStr::from_ptr(lconv.thousands_sep);
+                locale_settings.thousands_sep = s.to_str().map(|x| x.to_string()).ok();
+            }
+
+            locale_settings
+        })
+        .clone()
 }
 
 pub enum ErrorType {

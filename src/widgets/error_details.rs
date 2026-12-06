@@ -15,6 +15,8 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use std::cell::RefCell;
+
 use adw::prelude::*;
 use adw::subclass::prelude::*;
 use gtk::CompositeTemplate;
@@ -37,6 +39,7 @@ mod imp {
         pub(super) report: TemplateChild<gtk::Button>,
         #[template_child]
         pub(super) preference_group: TemplateChild<adw::PreferencesGroup>,
+        pub(super) copy_feedback_source: RefCell<Option<glib::SourceId>>,
     }
 
     #[glib::object_subclass]
@@ -56,7 +59,13 @@ mod imp {
 
     impl ObjectImpl for LpErrorDetails {
         fn constructed(&self) {
-            self.message.buffer().set_text("Some test text");
+            self.parent_constructed();
+        }
+
+        fn dispose(&self) {
+            if let Some(source_id) = self.copy_feedback_source.borrow_mut().take() {
+                source_id.remove();
+            }
         }
     }
     impl WidgetImpl for LpErrorDetails {}
@@ -84,12 +93,38 @@ impl LpErrorDetails {
         imp.copy.connect_clicked(glib::clone!(
             #[weak]
             obj,
-            move |_| {
-                let buffer = obj.imp().message.buffer();
+            move |button| {
+                let imp = obj.imp();
+                let buffer = imp.message.buffer();
                 let (start, end) = buffer.bounds();
                 obj.display()
                     .clipboard()
-                    .set_text(buffer.text(&start, &end, true).as_str())
+                    .set_text(buffer.text(&start, &end, true).as_str());
+
+                button.set_icon_name("object-select-symbolic");
+                let copied_text = gettext("Copied to Clipboard");
+                button.set_tooltip_text(Some(&copied_text));
+                button.announce(&copied_text, gtk::AccessibleAnnouncementPriority::Medium);
+
+                if let Some(source_id) = imp.copy_feedback_source.borrow_mut().take() {
+                    source_id.remove();
+                }
+
+                let source_id = glib::timeout_add_local_once(
+                    std::time::Duration::from_secs(2),
+                    glib::clone!(
+                        #[weak]
+                        obj,
+                        move || {
+                            let imp = obj.imp();
+                            imp.copy_feedback_source.borrow_mut().take();
+                            imp.copy.set_icon_name("edit-copy-symbolic");
+                            imp.copy
+                                .set_tooltip_text(Some(&gettext("Copy Error Message")));
+                        }
+                    ),
+                );
+                *imp.copy_feedback_source.borrow_mut() = Some(source_id);
             }
         ));
 
@@ -105,7 +140,11 @@ impl LpErrorDetails {
                 gtk::UriLauncher::new(issue_uri).launch(
                     obj.root().and_downcast_ref::<gtk::Window>(),
                     gio::Cancellable::NONE,
-                    |_| {},
+                    |res| {
+                        if let Err(err) = res {
+                            tracing::error!("Failed to launch issue tracker URI: {err}");
+                        }
+                    },
                 );
             }
         ));

@@ -39,11 +39,16 @@ impl WidgetImpl for imp::LpImage {
             }
         } else if scale_changed {
             // Show same area of the image when scale changes
-            let new_zoom = self.zoom_target.get() * scale_change;
+            let new_zoom = (self.zoom_target.get() * scale_change).min(self.max_zoom());
 
-            self.zoom_animation().pause();
+            if let Some(animation) = self.zoom_animation.get() {
+                animation.pause();
+            }
+            self.zoom_cursor_target.set(None);
             self.zoom.set(new_zoom);
             self.zoom_target.set(new_zoom);
+            obj.notify_zoom();
+            obj.notify_zoom_target();
         }
 
         self.widget_dimensions.set((width, height));
@@ -76,7 +81,7 @@ impl WidgetImpl for imp::LpImage {
         let scaling_filter = if obj.metadata().is_svg() {
             // Looks better in SVG animations and avoids rendering issues
             gsk::ScalingFilter::Linear
-        } else if applicable_zoom < 1. {
+        } else if obj.zoom() < 1. {
             // Uses mipmaps to avoid moiré patterns
             gsk::ScalingFilter::Trilinear
         } else {
@@ -119,27 +124,10 @@ impl WidgetImpl for imp::LpImage {
         // Don't use current frame buffer if it empty during an image reload
         let frame_buffer = self.active_frame_buffer();
 
-        if self.operations.borrow().is_some() {
-            let tmp_snapshot = gtk::Snapshot::new();
-            frame_buffer.add_to_snapshot(&tmp_snapshot, applicable_zoom, &render_options);
-            if let Some(node) = tmp_snapshot.to_node() {
-                if let Err(err) = self.apply_operations(node, snapshot) {
-                    tracing::error!("Failed to apply operations to node: {err}");
-                }
-            } else {
-                tracing::error!("Render node is empty");
-            }
-        } else {
-            // Apply rotation and mirroring
-            self.snapshot_rotate_mirror(
-                snapshot,
-                obj.rotation() as f32,
-                obj.mirrored(),
-                applicable_zoom,
-            );
+        // Apply rotation and mirroring
+        self.snapshot_rotate_mirror(snapshot, obj.rotation(), obj.mirrored(), applicable_zoom);
 
-            frame_buffer.add_to_snapshot(snapshot, applicable_zoom, &render_options);
-        }
+        frame_buffer.add_to_snapshot(snapshot, applicable_zoom, &render_options);
 
         snapshot.restore();
 
@@ -162,7 +150,7 @@ impl WidgetImpl for imp::LpImage {
             && image_height_i32 > 0
             && let Some((monitor_width, monitor_height)) = self.monitor_size()
         {
-            let hidpi_scale = self.scaling();
+            let hidpi_scale = f64::max(1., self.scaling());
             tracing::trace!("Physical monitor dimensions: {monitor_width} x {monitor_height}");
 
             // areas
@@ -192,7 +180,7 @@ impl WidgetImpl for imp::LpImage {
 
             // Scale down if targeted occupation does not fit horizontally
             // Add some margin to not touch corners
-            let max_width = monitor_width - 20.;
+            let max_width = f64::max(1., monitor_width - 20.);
             if nat_width > max_width {
                 nat_width = max_width;
                 nat_height = image_height * nat_width / image_width;
@@ -200,7 +188,7 @@ impl WidgetImpl for imp::LpImage {
 
             // Same for vertical size
             // Additionally substract some space for HeaderBar and Shell bar
-            let max_height = monitor_height - (50. + 35. + 20.) * hidpi_scale;
+            let max_height = f64::max(1., monitor_height - (50. + 35. + 20.) * hidpi_scale);
             if nat_height > max_height {
                 nat_height = max_height;
                 nat_width = image_width * nat_height / image_height;
@@ -212,14 +200,14 @@ impl WidgetImpl for imp::LpImage {
                 _ => unreachable!(),
             };
 
-            return (0, size as i32, -1, -1);
+            return (0, i32::max(0, size as i32), -1, -1);
         }
 
         // fallback if monitor size or image size is not known:
         // use original image size and hope for the best
         let size = match orientation {
-            gtk::Orientation::Horizontal => image_width_i32,
-            gtk::Orientation::Vertical => image_height_i32,
+            gtk::Orientation::Horizontal => i32::max(0, image_width_i32),
+            gtk::Orientation::Vertical => i32::max(0, image_height_i32),
             _ => unreachable!(),
         };
 
@@ -237,7 +225,7 @@ impl imp::LpImage {
     pub(super) fn snapshot_rotate_mirror(
         &self,
         snapshot: &gtk::Snapshot,
-        rotation: f32,
+        rotation: f64,
         mirrored: bool,
         zoom: f64,
     ) {
@@ -246,17 +234,14 @@ impl imp::LpImage {
         }
 
         let (untransformed_width, untransformed_height) = self.untransformed_dimensions();
-        let width = self.image_width(zoom) as f32;
-        let height = self.image_height(zoom) as f32;
+        let width = self.image_width_for_rotation(zoom, rotation) as f32;
+        let height = self.image_height_for_rotation(zoom, rotation) as f32;
 
-        // Put image origin at (0, 0) again with rotation
-        snapshot.translate(&graphene::Point::new(
-            self.round_f32(width / 2.),
-            self.round_f32(height / 2.),
-        ));
+        // Put image origin at (0, 0) again with rotation (avoid asymmetric half-pixel rounding)
+        snapshot.translate(&graphene::Point::new(width / 2., height / 2.));
 
         // Apply the transformations from properties
-        snapshot.rotate(-rotation);
+        snapshot.rotate(-(rotation as f32));
         if mirrored {
             snapshot.scale(-1., 1.);
         }
@@ -265,22 +250,142 @@ impl imp::LpImage {
         // Needed for rotating around the center of the image, and
         // mirroring the image does not put it to a completely different position.
         snapshot.translate(&graphene::Point::new(
-            -self.round_f32(untransformed_width as f32 * zoom as f32 / 2.),
-            -self.round_f32(untransformed_height as f32 * zoom as f32 / 2.),
+            -(untransformed_width as f32 * zoom as f32 / 2.),
+            -(untransformed_height as f32 * zoom as f32 / 2.),
         ));
     }
 
-    /// Returns the area of the image that is visible in physical pixels
+    /// Transform unzoomed displayed coordinates to untransformed image coordinates
+    pub(super) fn disp_to_untrans_coord(&self, (dx, dy): (f64, f64)) -> (f64, f64) {
+        let rotation = self.obj().rotation();
+        let mirrored = self.obj().mirrored();
+        if rotation == 0. && !mirrored {
+            return (dx, dy);
+        }
+
+        let (untrans_w, untrans_h) = self.untransformed_dimensions();
+        let disp_w = self.image_width_for_rotation(1., rotation);
+        let disp_h = self.image_height_for_rotation(1., rotation);
+
+        let cx = dx - disp_w / 2.;
+        let cy = dy - disp_h / 2.;
+
+        let (sin_phi, cos_phi) = Self::snap_sin_cos(rotation.to_radians());
+        let mut ux = cx * cos_phi - cy * sin_phi;
+        let uy = cx * sin_phi + cy * cos_phi;
+
+        if mirrored {
+            ux = -ux;
+        }
+
+        (ux + untrans_w as f64 / 2., uy + untrans_h as f64 / 2.)
+    }
+
+    /// Transform untransformed image coordinates to unzoomed displayed coordinates
+    pub(super) fn untrans_to_disp_coord(&self, (ux, uy): (f64, f64)) -> (f64, f64) {
+        let rotation = self.obj().rotation();
+        let mirrored = self.obj().mirrored();
+        if rotation == 0. && !mirrored {
+            return (ux, uy);
+        }
+
+        let (untrans_w, untrans_h) = self.untransformed_dimensions();
+        let disp_w = self.image_width_for_rotation(1., rotation);
+        let disp_h = self.image_height_for_rotation(1., rotation);
+
+        let mut cx = ux - untrans_w as f64 / 2.;
+        let cy = uy - untrans_h as f64 / 2.;
+
+        if mirrored {
+            cx = -cx;
+        }
+
+        let (sin_theta, cos_theta) = Self::snap_sin_cos((-rotation).to_radians());
+        let dx = cx * cos_theta - cy * sin_theta;
+        let dy = cx * sin_theta + cy * cos_theta;
+
+        (dx + disp_w / 2., dy + disp_h / 2.)
+    }
+
+    /// Returns the area of the image that is visible in physical untransformed pixels
     pub(super) fn viewport(&self) -> graphene::Rect {
         let obj = self.obj();
 
-        let scaling = self.scaling() as f32;
-        let x = obj.hadj().value() as f32 * scaling;
-        let y = obj.vadj().value() as f32 * scaling;
-        let width = self.widget_width() as f32 * scaling;
-        let height = self.widget_height() as f32 * scaling;
+        let scaling = self.scaling();
+        let hadj_phys = obj.hadj().value() * scaling;
+        let vadj_phys = obj.vadj().value() * scaling;
+        let widget_w_phys = self.widget_width() * scaling;
+        let widget_h_phys = self.widget_height() * scaling;
 
-        graphene::Rect::new(x, y, width, height)
+        if obj.rotation() == 0. && !obj.mirrored() {
+            return graphene::Rect::new(
+                hadj_phys as f32,
+                vadj_phys as f32,
+                widget_w_phys as f32,
+                widget_h_phys as f32,
+            );
+        }
+
+        let zoom_phys = self.applicable_zoom() * scaling;
+        let (untrans_w, untrans_h) = self.untransformed_dimensions();
+        if !zoom_phys.is_finite() || zoom_phys <= 0. || untrans_w <= 0 || untrans_h <= 0 {
+            return graphene::Rect::new(
+                hadj_phys as f32,
+                vadj_phys as f32,
+                widget_w_phys as f32,
+                widget_h_phys as f32,
+            );
+        }
+
+        let disp_w_phys = self.image_displayed_width() * scaling;
+        let disp_h_phys = self.image_displayed_height() * scaling;
+
+        let vx0 = hadj_phys.clamp(0., disp_w_phys) / zoom_phys;
+        let vy0 = vadj_phys.clamp(0., disp_h_phys) / zoom_phys;
+        let vx1 = (hadj_phys + widget_w_phys).clamp(0., disp_w_phys) / zoom_phys;
+        let vy1 = (vadj_phys + widget_h_phys).clamp(0., disp_h_phys) / zoom_phys;
+
+        let corners = [
+            self.disp_to_untrans_coord((vx0, vy0)),
+            self.disp_to_untrans_coord((vx1, vy0)),
+            self.disp_to_untrans_coord((vx0, vy1)),
+            self.disp_to_untrans_coord((vx1, vy1)),
+        ];
+
+        let max_ux = untrans_w as f64;
+        let max_uy = untrans_h as f64;
+
+        let min_x = corners
+            .iter()
+            .map(|c| c.0)
+            .fold(f64::INFINITY, f64::min)
+            .clamp(0., max_ux)
+            * zoom_phys;
+        let max_x = corners
+            .iter()
+            .map(|c| c.0)
+            .fold(f64::NEG_INFINITY, f64::max)
+            .clamp(0., max_ux)
+            * zoom_phys;
+        let min_y = corners
+            .iter()
+            .map(|c| c.1)
+            .fold(f64::INFINITY, f64::min)
+            .clamp(0., max_uy)
+            * zoom_phys;
+        let max_y = corners
+            .iter()
+            .map(|c| c.1)
+            .fold(f64::NEG_INFINITY, f64::max)
+            .clamp(0., max_uy)
+            * zoom_phys;
+
+        graphene::Rect::new(
+            min_x as f32,
+            min_y as f32,
+            f64::max(0., max_x - min_x) as f32,
+            f64::max(0., max_y - min_y) as f32,
+        )
     }
 
     pub(super) fn active_frame_buffer(&self) -> Arc<FrameBuffer> {
@@ -302,12 +407,24 @@ impl imp::LpImage {
         self.obj().height() as f64
     }
 
+    fn is_animating_or_gesturing(&self) -> bool {
+        self.zoom_animation
+            .get()
+            .is_some_and(|a| a.state() == adw::AnimationState::Playing)
+            || self
+                .rotation_animation
+                .get()
+                .is_some_and(|a| a.state() == adw::AnimationState::Playing)
+            || self.locked_gestured.get().is_some()
+            || self.last_drag_value.get().is_some()
+    }
+
     /// Returns scaling aware rounded application pixel
     ///
     /// One physical pixel is 0.5 application pixels
     pub fn round_f64(&self, number: f64) -> f64 {
-        // Do not round during animation to avoid wiggling around
-        if self.zoom_animation().state() == adw::AnimationState::Playing {
+        // Do not round during animation or active gestures to avoid wiggling around
+        if self.is_animating_or_gesturing() {
             return number;
         }
 
@@ -316,7 +433,7 @@ impl imp::LpImage {
     }
 
     pub fn round_f32(&self, number: f32) -> f32 {
-        if self.zoom_animation().state() == adw::AnimationState::Playing {
+        if self.is_animating_or_gesturing() {
             return number;
         }
 
@@ -384,24 +501,25 @@ impl LpImage {
         imp.round_f64(imp.image_displayed_height())
     }
 
-    /// Convert widget coordinates to image coordinates
+    /// Convert widget coordinates to untransformed image coordinates
     pub fn widget_to_img_coord(&self, (cur_x, cur_y): (f64, f64)) -> (f64, f64) {
         let imp = self.imp();
         let zoom = imp.applicable_zoom();
-        let x = (cur_x - self.image_rendering_x() + imp.hadj_value()) / zoom;
-        let y = (cur_y - self.image_rendering_y() + imp.vadj_value()) / zoom;
+        if !zoom.is_finite() || zoom <= 0. {
+            return (0., 0.);
+        }
+        let dx = (cur_x - self.image_rendering_x() + imp.hadj_value()) / zoom;
+        let dy = (cur_y - self.image_rendering_y() + imp.vadj_value()) / zoom;
 
-        (x, y)
+        imp.disp_to_untrans_coord((dx, dy))
     }
 
-    /// Convert image coordinates to drawn image coordinates
-    pub fn img_to_draw_coord(&self, (cur_x, cur_y): (f64, f64)) -> (f64, f64) {
+    /// Convert untransformed image coordinates to drawn image coordinates
+    pub fn img_to_draw_coord(&self, (img_x, img_y): (f64, f64)) -> (f64, f64) {
         let imp = self.imp();
         let zoom = imp.applicable_zoom();
+        let (dx, dy) = imp.untrans_to_disp_coord((img_x, img_y));
 
-        let x = cur_x * zoom;
-        let y = cur_y * zoom;
-
-        (x, y)
+        (dx * zoom, dy * zoom)
     }
 }

@@ -30,11 +30,27 @@ impl imp::LpImage {
     }
 
     pub(super) fn untransformed_dimensions(&self) -> (i32, i32) {
-        if let Some((width, height)) = self.overwrite_dimensions.get() {
-            (width as i32, height as i32)
-        } else {
-            self.original_dimensions()
-        }
+        self.original_dimensions()
+    }
+
+    /// Returns `(sin(radians), cos(radians))` snapping near-zero/unit values at right angles.
+    pub(super) fn snap_sin_cos(radians: f64) -> (f64, f64) {
+        let snap = |v: f64| {
+            if v.abs() < 1e-12 {
+                0.
+            } else if (v - 1.).abs() < 1e-12 {
+                1.
+            } else if (v + 1.).abs() < 1e-12 {
+                -1.
+            } else {
+                v
+            }
+        };
+        (snap(radians.sin()), snap(radians.cos()))
+    }
+
+    pub(super) fn rotation_sin_abs(rotation: f64) -> f64 {
+        Self::snap_sin_cos(rotation.to_radians()).0.abs()
     }
 
     /// Image width with current zoom factor and rotation
@@ -50,20 +66,28 @@ impl imp::LpImage {
         self.image_height(self.applicable_zoom())
     }
 
-    pub fn image_width(&self, zoom: f64) -> f64 {
+    pub fn image_width_for_rotation(&self, zoom: f64, rotation: f64) -> f64 {
         let (width, height) = self.untransformed_dimensions();
 
-        let rotated = self.obj().rotation().to_radians().sin().abs();
+        let rotated = Self::rotation_sin_abs(rotation);
 
         ((1. - rotated) * width as f64 + rotated * height as f64) * zoom
     }
 
-    pub fn image_height(&self, zoom: f64) -> f64 {
+    pub fn image_height_for_rotation(&self, zoom: f64, rotation: f64) -> f64 {
         let (width, height) = self.untransformed_dimensions();
 
-        let rotated = self.obj().rotation().to_radians().sin().abs();
+        let rotated = Self::rotation_sin_abs(rotation);
 
         ((1. - rotated) * height as f64 + rotated * width as f64) * zoom
+    }
+
+    pub fn image_width(&self, zoom: f64) -> f64 {
+        self.image_width_for_rotation(zoom, self.obj().rotation())
+    }
+
+    pub fn image_height(&self, zoom: f64) -> f64 {
+        self.image_height_for_rotation(zoom, self.obj().rotation())
     }
 
     pub fn connect_changed(&self, f: impl Fn() + 'static) {
@@ -92,11 +116,16 @@ impl imp::LpImage {
     }
 
     pub(super) fn image_size_available(&self) -> bool {
-        self.obj().image_size() > (0, 0)
+        let (w, h) = self.obj().image_size();
+        w > 0 && h > 0
     }
 }
 
 impl LpImage {
+    pub async fn reload_file_info(&self) {
+        self.imp().reload_file_info().await;
+    }
+
     pub fn file(&self) -> Option<gio::File> {
         self.imp().file.borrow().clone()
     }
@@ -114,11 +143,11 @@ impl LpImage {
     /// Image size of original image with EXIF rotation applied
     pub fn image_size(&self) -> (i32, i32) {
         let orientation = self.imp().metadata.borrow().orientation();
+        let (x, y) = self.imp().original_dimensions();
         if orientation.rotate() == Rotation::_90 || orientation.rotate() == Rotation::_270 {
-            let (x, y) = self.imp().original_dimensions();
             (y, x)
         } else {
-            self.imp().untransformed_dimensions()
+            (x, y)
         }
     }
 

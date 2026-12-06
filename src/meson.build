@@ -22,6 +22,14 @@ cargo_env = {
   'LOCALEDIR': localedir,
 }
 
+cargo_test_env = {
+  'CARGO_HOME': build_root / 'cargo-home',
+  'APP_ID': app_id,
+  'VERSION': version,
+  'LOCALEDIR': localedir,
+  'GSETTINGS_SCHEMA_DIR': build_root / 'data',
+}
+
 # Build binary
 cargo_build = custom_target(
   'cargo-build',
@@ -59,6 +67,7 @@ custom_target(
   build_always_stale: true,
   output: 'doc',
   console: true,
+  env: cargo_env,
   command: [
     cargo,
     'doc',
@@ -76,7 +85,7 @@ test(
     '--',
     '--test-threads=1',
   ],
-  env: cargo_env,
+  env: cargo_test_env,
   is_parallel: false,
   timeout: 1800,
 )

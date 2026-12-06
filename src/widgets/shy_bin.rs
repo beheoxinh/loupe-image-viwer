@@ -52,21 +52,28 @@ mod imp {
 
     impl WidgetImpl for LpShyBin {
         fn measure(&self, orientation: gtk::Orientation, for_size: i32) -> (i32, i32, i32, i32) {
-            let mut measure = self.obj().child().unwrap().measure(orientation, for_size);
+            if let Some(child) = self.obj().child()
+                && child.should_layout()
+            {
+                let mut measure = child.measure(orientation, for_size);
 
-            if orientation == gtk::Orientation::Horizontal {
-                // Set natural size to minimal size
-                measure.1 = measure.0;
+                if orientation == gtk::Orientation::Horizontal {
+                    // Set natural size to minimal size
+                    measure.1 = measure.0;
+                }
+
+                measure
+            } else {
+                (0, 0, -1, -1)
             }
-
-            measure
         }
 
         fn size_allocate(&self, width: i32, height: i32, baseline: i32) {
-            self.obj()
-                .child()
-                .unwrap()
-                .allocate(width, height, baseline, None);
+            if let Some(child) = self.obj().child()
+                && child.should_layout()
+            {
+                child.allocate(width, height, baseline, None);
+            }
         }
     }
 

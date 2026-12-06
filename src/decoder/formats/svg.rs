@@ -19,7 +19,6 @@
 
 use std::sync::Arc;
 
-use anyhow::Context;
 use async_channel as mpsc;
 use gtk::prelude::*;
 
@@ -70,7 +69,7 @@ impl Svg {
         let request_store = current_request.clone();
         let cancellable = image.cancellable();
         let cancellable_ = cancellable.clone();
-        let (wakeup, wakeup_resv) = mpsc::unbounded();
+        let (wakeup, wakeup_resv) = mpsc::bounded(1);
 
         updater.clone().spawn_error_handled(async move {
             let mut metadata: Metadata = Metadata::default();
@@ -84,7 +83,7 @@ impl Svg {
 
             loop {
                 let tile_request = {
-                    let mut request = request_store.write().unwrap();
+                    let mut request = request_store.write().unwrap_or_else(|e| e.into_inner());
                     let value = request.clone();
                     *request = Request::None;
                     value
@@ -110,7 +109,15 @@ impl Svg {
                         let relevant_tiles = tiling.relevant_tiles(&tile_request.area);
 
                         for tile_instructions in relevant_tiles {
-                            if request_store.read().ok().unwrap().is_waiting() {
+                            if cancellable.is_cancelled() {
+                                break;
+                            }
+
+                            if request_store
+                                .read()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .is_waiting()
+                            {
                                 break;
                             }
 
@@ -123,16 +130,30 @@ impl Svg {
 
                             let (total_width, total_height) =
                                 tile_instructions.tiling.scaled_dimensions();
+                            if total_width == 0 || total_height == 0 {
+                                continue;
+                            }
                             let area = tile_instructions.area_with_bleed();
+                            if !area.x().is_finite()
+                                || !area.y().is_finite()
+                                || !area.width().is_finite()
+                                || !area.height().is_finite()
+                            {
+                                continue;
+                            }
+
+                            let clip_x = (area.x().floor().max(0.) as u32)
+                                .min(total_width.saturating_sub(1));
+                            let clip_y = (area.y().floor().max(0.) as u32)
+                                .min(total_height.saturating_sub(1));
+                            let max_w = (total_width - clip_x).max(1);
+                            let max_h = (total_height - clip_y).max(1);
+                            let clip_w = (area.width().ceil().max(1.) as u32).clamp(1, max_w);
+                            let clip_h = (area.height().ceil().max(1.) as u32).clamp(1, max_h);
 
                             let frame_request = glycin::FrameRequest::new()
                                 .scale(total_width, total_height)
-                                .clip(
-                                    area.x() as u32,
-                                    area.y() as u32,
-                                    area.width() as u32,
-                                    area.height() as u32,
-                                );
+                                .clip(clip_x, clip_y, clip_w, clip_h);
 
                             match image.specific_frame(frame_request).await {
                                 Ok(frame) => {
@@ -153,7 +174,9 @@ impl Svg {
                                     tiles.push_tile(tiling, position, frame.texture());
                                 }
                                 Err(err) => {
-                                    updater.send_error(err);
+                                    if !err.is_cancelled() && !cancellable.is_cancelled() {
+                                        updater.send_error(err);
+                                    }
                                 }
                             }
                         }
@@ -175,12 +198,14 @@ impl Svg {
         let mut current_request = self
             .current_request
             .write()
-            .ok()
-            .context("RwLock is poisoned")?;
+            .unwrap_or_else(|e| e.into_inner());
         *current_request = Request::Tile(request);
-        self.wakeup.try_send(())?;
-
-        Ok(())
+        match self.wakeup.try_send(()) {
+            Ok(()) | Err(mpsc::TrySendError::Full(())) => Ok(()),
+            Err(mpsc::TrySendError::Closed(())) => {
+                anyhow::bail!("SVG wakeup channel closed")
+            }
+        }
     }
 
     pub async fn render_print(
@@ -188,11 +213,28 @@ impl Svg {
         width: i32,
         height: i32,
     ) -> anyhow::Result<gdk::Texture> {
+        anyhow::ensure!(
+            width > 0 && height > 0,
+            "Invalid SVG print dimensions: {width}x{height}"
+        );
+
+        let mut target_width = width as u64;
+        let mut target_height = height as u64;
+        let max_size = RSVG_MAX_SIZE as u64;
+
+        if target_width > max_size || target_height > max_size {
+            let scale = (max_size as f64 / target_width as f64)
+                .min(max_size as f64 / target_height as f64);
+            target_width = ((target_width as f64 * scale).round() as u64).clamp(1, max_size);
+            target_height = ((target_height as f64 * scale).round() as u64).clamp(1, max_size);
+        }
+
         #[allow(unused_mut)]
         let loader = glycin::Loader::new(file.clone());
 
         let mut image = loader.load().await?;
-        let frame_request = glycin::FrameRequest::new().scale(width as u32, height as u32);
+        let frame_request =
+            glycin::FrameRequest::new().scale(target_width as u32, target_height as u32);
         let frame = image.specific_frame(frame_request).await?;
 
         Ok(frame.texture())

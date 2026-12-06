@@ -24,12 +24,14 @@ use std::rc::Rc;
 
 use adw::prelude::*;
 use adw::subclass::prelude::*;
+use anyhow::Context;
 use glib::Properties;
 use gtk::CompositeTemplate;
 
 use crate::decoder::{self};
 use crate::deps::*;
 use crate::util::gettext::*;
+use crate::util::root::*;
 use crate::widgets::{LpImage, LpPrintPreview};
 
 #[derive(Default, Clone, Copy)]
@@ -160,6 +162,8 @@ impl std::fmt::Display for Unit {
 
 impl Unit {
     fn factor(&self, dpi: f64, total_size: f64) -> f64 {
+        let dpi = dpi.max(1.);
+        let total_size = total_size.max(1.);
         match self {
             Self::Centimeter => 2.54 / dpi,
             Self::Inch => 1. / dpi,
@@ -357,7 +361,7 @@ mod imp {
 
             let basename = obj
                 .file()
-                .basename()
+                .and_then(|x| x.basename())
                 .map(|x| x.display().to_string())
                 .unwrap_or_default();
             imp.title.set_title(&gettext_f(
@@ -387,6 +391,7 @@ mod imp {
             let size_unit = obj.size_unit();
             imp.width
                 .set_value(size_unit.round(obj.original_size().0 * obj.width_unit_factor()));
+            obj.update_height();
 
             // Default to inch for USA and Liberia
             if util::locale_uses_inch() {
@@ -395,8 +400,12 @@ mod imp {
             }
 
             let orientation = match obj.page_setup().orientation() {
-                gtk::PageOrientation::Portrait => "portrait",
-                gtk::PageOrientation::Landscape => "landscape",
+                gtk::PageOrientation::Portrait | gtk::PageOrientation::ReversePortrait => {
+                    "portrait"
+                }
+                gtk::PageOrientation::Landscape | gtk::PageOrientation::ReverseLandscape => {
+                    "landscape"
+                }
                 _ => "other",
             };
             obj.set_orientation(orientation);
@@ -473,6 +482,7 @@ impl LpPrint {
             .title(gettext("Print Image"))
             .build();
 
+        let has_print_setup = print_setup.is_some();
         let print_settings = if let Some(print_setup) = print_setup {
             print_dialog.set_page_setup(&print_setup.page_setup());
 
@@ -481,16 +491,23 @@ impl LpPrint {
             gtk::PrintSettings::new()
         };
 
-        print_dialog.set_print_settings(&print_settings);
+        if !has_print_setup && file.path().is_some() {
+            let uri = file.uri();
+            print_settings.set(gtk::PRINT_SETTINGS_OUTPUT_URI, Some(&format!("{uri}.pdf")));
+        }
 
-        let uri = file.uri();
-        print_settings.set(gtk::PRINT_SETTINGS_OUTPUT_URI, Some(&format!("{uri}.pdf")));
+        print_dialog.set_print_settings(&print_settings);
 
         glib::spawn_future_local(async move {
             let print_setup = match print_dialog.setup_future(Some(&parent)).await {
                 Err(err) => {
-                    // TODO: show error
-                    tracing::warn!("Failed to print: {err}");
+                    if !err.matches(gtk::DialogError::Dismissed) {
+                        tracing::warn!("Failed to print: {err}");
+                        parent.window_show_toast(
+                            &gettext("Failed to print image"),
+                            adw::ToastPriority::High,
+                        );
+                    }
                     return;
                 }
                 Ok(print_setup) => print_setup,
@@ -523,30 +540,32 @@ impl LpPrint {
         let (x_pixels, y_pixels) = image.image_size();
         let metadata = image.metadata();
 
-        if let Some(physical_size) = metadata.physical_size().map(|x| x.dpi()).or_else(|| {
-            metadata
-                .pixel_density()
-                .map(|x| x.physical_size(x_pixels as u32, y_pixels as u32))
-        }) {
+        if x_pixels > 0
+            && y_pixels > 0
+            && let Some(physical_size) = metadata.physical_size().map(|x| x.dpi()).or_else(|| {
+                metadata
+                    .pixel_density()
+                    .map(|x| x.dpi().physical_size(x_pixels as u32, y_pixels as u32))
+            })
+        {
             let dpi = self.dpi();
+            let x = (physical_size.x.value() * dpi).round();
+            let y = (physical_size.y.value() * dpi).round();
 
-            (
-                (physical_size.x.value() * dpi).round(),
-                (physical_size.y.value() * dpi).round(),
-            )
-        } else {
-            let (w, h) = image.image_size();
-
-            (w as f64, h as f64)
+            if x.is_finite() && x > 0. && y.is_finite() && y > 0. {
+                return (x, y);
+            }
         }
+
+        ((x_pixels as f64).max(1.), (y_pixels as f64).max(1.))
     }
 
     pub fn print_settings(&self) -> gtk::PrintSettings {
         self.print_setup().print_settings()
     }
 
-    pub fn file(&self) -> gio::File {
-        self.image().file().unwrap()
+    pub fn file(&self) -> Option<gio::File> {
+        self.image().file()
     }
 
     /// Returns `true` if the current update is caused by user input
@@ -585,7 +604,12 @@ impl LpPrint {
     }
 
     pub fn dpi(&self) -> f64 {
-        self.print_settings().resolution() as f64
+        let dpi = self.print_settings().resolution() as f64;
+        if dpi.is_finite() && dpi >= 1.0 {
+            dpi
+        } else {
+            300.0
+        }
     }
 
     fn indirect_disable_fill_space(&self) {
@@ -613,7 +637,7 @@ impl LpPrint {
             let (orig_width, orig_height) = self.original_size();
             let width = self
                 .size_unit()
-                .round(imp.height.value() * orig_width / orig_height);
+                .round(imp.height.value() * orig_width.max(1.) / orig_height.max(1.));
             imp.width.set_value(width);
 
             self.draw_preview();
@@ -634,28 +658,33 @@ impl LpPrint {
 
     /// Returns user selected image width in pixels
     pub fn user_width(&self) -> f64 {
-        f64::max(1., self.imp().width.value() / self.width_unit_factor())
+        let factor = self.width_unit_factor();
+        if factor > 0. {
+            f64::max(1., self.imp().width.value() / factor)
+        } else {
+            1.
+        }
     }
 
     /// Returns user selected image height in pixels
     pub fn user_height(&self) -> f64 {
         let (_, orig_height) = self.original_size();
 
-        f64::max(1., orig_height * self.user_scale())
+        f64::max(1., orig_height.max(1.) * self.user_scale())
     }
 
     /// Returns scaling of the original image based on selected image size
     pub fn user_scale(&self) -> f64 {
         let (orig_width, _) = self.original_size();
 
-        self.user_width() / orig_width
+        self.user_width() / orig_width.max(1.)
     }
 
     /// Returns scaling of the original image based on selected image size
     pub fn user_scale_original(&self) -> f64 {
         let (orig_width, _) = self.image().image_size();
 
-        self.user_width() / orig_width as f64
+        self.user_width() / (orig_width as f64).max(1.)
     }
 
     pub fn on_margin_changed(&self) {
@@ -672,7 +701,12 @@ impl LpPrint {
 
     /// Returns user selected left margin in pixels
     pub fn user_margin_horizontal(&self) -> f64 {
-        self.imp().margin_horizontal.value() / self.margin_unit_factor()
+        let factor = self.margin_unit_factor();
+        if factor > 0. {
+            self.imp().margin_horizontal.value() / factor
+        } else {
+            0.
+        }
     }
 
     /// Returns left margin that positions the image according to user settings
@@ -698,7 +732,12 @@ impl LpPrint {
 
     /// Returns user selected top margin in pixels
     pub fn user_margin_vertical(&self) -> f64 {
-        self.imp().margin_vertical.value() / self.margin_unit_factor()
+        let factor = self.margin_unit_factor();
+        if factor > 0. {
+            self.imp().margin_vertical.value() / factor
+        } else {
+            0.
+        }
     }
 
     pub fn effective_margin_top(&self) -> f64 {
@@ -713,7 +752,7 @@ impl LpPrint {
 
     /// Redraws the preview widget child
     fn draw_preview(&self) {
-        self.imp().preview.queue_resize();
+        self.imp().preview.queue_allocate();
     }
 
     /// Sets the allowed ranges for the spin button based on current unit
@@ -730,27 +769,33 @@ impl LpPrint {
             self.page_setup().bottom_margin(gtk::Unit::Inch),
         ) * self.dpi();
 
-        imp.margin_horizontal.set_range(
-            margin_unit.ceil(min_horizontal_margin * self.margin_unit_factor()),
-            margin_unit.floor((self.paper_width() / 2.) * self.margin_unit_factor()),
-        );
-        imp.margin_vertical.set_range(
-            margin_unit.ceil(min_vertical_margin * self.margin_unit_factor()),
-            margin_unit.floor((self.paper_height() / 2.) * self.margin_unit_factor()),
-        );
+        let margin_h_min = margin_unit.ceil(min_horizontal_margin * self.margin_unit_factor());
+        let margin_h_max = margin_unit
+            .floor((self.paper_width() / 2.) * self.margin_unit_factor())
+            .max(margin_h_min);
+        imp.margin_horizontal.set_range(margin_h_min, margin_h_max);
+
+        let margin_v_min = margin_unit.ceil(min_vertical_margin * self.margin_unit_factor());
+        let margin_v_max = margin_unit
+            .floor((self.paper_height() / 2.) * self.margin_unit_factor())
+            .max(margin_v_min);
+        imp.margin_vertical.set_range(margin_v_min, margin_v_max);
 
         let size_unit = self.size_unit();
         let max_width = self.fill_space_width();
         let max_height = self.fill_space_height();
 
-        imp.width.set_range(
-            size_unit.ceil(self.width_unit_factor()),
-            size_unit.floor(max_width * self.width_unit_factor()),
-        );
-        imp.height.set_range(
-            size_unit.ceil(self.width_unit_factor()),
-            size_unit.floor(max_height * self.height_unit_factor()),
-        );
+        let width_min = size_unit.ceil(self.width_unit_factor());
+        let width_max = size_unit
+            .floor(max_width * self.width_unit_factor())
+            .max(width_min);
+        imp.width.set_range(width_min, width_max);
+
+        let height_min = size_unit.ceil(self.height_unit_factor());
+        let height_max = size_unit
+            .floor(max_height * self.height_unit_factor())
+            .max(height_min);
+        imp.height.set_range(height_min, height_max);
     }
 
     /// Returns width that makes the image fill the page
@@ -759,7 +804,7 @@ impl LpPrint {
 
         let height = self.paper_height() - 2. * self.user_margin_vertical();
         let (orig_width, orig_height) = self.original_size();
-        let width2 = height * orig_width / orig_height;
+        let width2 = height * orig_width.max(1.) / orig_height.max(1.);
 
         f64::min(width1, width2)
     }
@@ -768,7 +813,7 @@ impl LpPrint {
     fn fill_space_height(&self) -> f64 {
         let (orig_width, orig_height) = self.original_size();
 
-        self.fill_space_width() * orig_height / orig_width
+        self.fill_space_width() * orig_height.max(1.) / orig_width.max(1.)
     }
 
     /// Updates width according to margins if fill space is activated
@@ -810,16 +855,25 @@ impl LpPrint {
         let (orig_width, orig_height) = self.original_size();
 
         let unit = self.size_unit();
-        let width_factor = unit.factor(self.dpi(), orig_width);
-        let height_factor = unit.factor(self.dpi(), orig_height);
+        let width_factor = unit.factor(self.dpi(), orig_width.max(1.));
+        let height_factor = unit.factor(self.dpi(), orig_height.max(1.));
 
-        let width = imp.width.value() * width_factor / self.width_unit_factor();
-        let height = imp.height.value() * height_factor / self.height_unit_factor();
+        let prev_width_factor = self.width_unit_factor();
+        let prev_height_factor = self.height_unit_factor();
+        let width = if prev_width_factor > 0. {
+            imp.width.value() * width_factor / prev_width_factor
+        } else {
+            orig_width * width_factor
+        };
+        let height = if prev_height_factor > 0. {
+            imp.height.value() * height_factor / prev_height_factor
+        } else {
+            orig_height * height_factor
+        };
 
         self.set_width_unit_factor(width_factor);
         self.set_height_unit_factor(height_factor);
 
-        let _ui_updates_disabled = self.disable_ui_updates();
         self.set_ranges();
 
         imp.width.set_digits(unit.digits());
@@ -839,7 +893,12 @@ impl LpPrint {
         let unit = self.margin_unit();
         let unit_factor = unit.factor(self.dpi(), 1.);
 
-        let update_factor = unit_factor / self.margin_unit_factor();
+        let prev_factor = self.margin_unit_factor();
+        let update_factor = if prev_factor > 0. {
+            unit_factor / prev_factor
+        } else {
+            1.
+        };
         let margin_horizontal = imp.margin_horizontal.value() * update_factor;
         let margin_vertical = imp.margin_vertical.value() * update_factor;
 
@@ -900,7 +959,13 @@ impl LpPrint {
 
             let draw_result = match result {
                 Err(err) => {
-                    tracing::warn!("Print error: {err}");
+                    if !err.matches(gtk::DialogError::Dismissed) {
+                        tracing::warn!("Print error: {err}");
+                        obj.parent_window().window_show_toast(
+                            &gettext("Failed to print image"),
+                            adw::ToastPriority::High,
+                        );
+                    }
                     return;
                 }
                 Ok(output_stream) => obj.draw_page(output_stream).await,
@@ -908,32 +973,58 @@ impl LpPrint {
 
             if let Err(err) = draw_result {
                 tracing::warn!("Print error: {err}");
+                obj.parent_window().window_show_toast(
+                    &gettext("Failed to print image"),
+                    adw::ToastPriority::High,
+                );
             }
         });
     }
 
     /// Draw PDF for printing
     async fn draw_page(&self, output_stream: gio::OutputStream) -> anyhow::Result<()> {
+        const MAX_SURFACE_DIM: i32 = 32767;
+
         tracing::debug!("Drawing image to print");
         let image = self.image();
 
-        let (orig_width, orig_height) = self.original_size();
-
-        let texture_scale = self.user_width() / orig_width;
+        let user_width = self.user_width();
+        let user_height = self.user_height();
 
         let texture = if image.metadata().is_svg() {
             // Render SVG to exact needed sizes
-            decoder::formats::Svg::render_print(
-                &image.file().unwrap(),
-                (orig_width * texture_scale) as i32,
-                (orig_height * texture_scale) as i32,
-            )
-            .await?
+            let file = image.file().context("Image has no file")?;
+            let width = user_width.round();
+            let height = user_height.round();
+            if !width.is_finite() || !height.is_finite() || width < 1.0 || height < 1.0 {
+                anyhow::bail!("Invalid print dimensions: {width}x{height}");
+            }
+            let scale_cap = (MAX_SURFACE_DIM as f64 / width)
+                .min(MAX_SURFACE_DIM as f64 / height)
+                .min(1.0);
+            let svg_width = ((width * scale_cap).round() as i32).clamp(1, MAX_SURFACE_DIM);
+            let svg_height = ((height * scale_cap).round() as i32).clamp(1, MAX_SURFACE_DIM);
+
+            decoder::formats::Svg::render_print(&file, svg_width, svg_height).await?
         } else {
-            image.print_data(texture_scale).unwrap()
+            let (raw_width, raw_height) = image.image_size();
+            if raw_width <= 0 || raw_height <= 0 {
+                anyhow::bail!("Invalid image dimensions: {raw_width}x{raw_height}");
+            }
+            let mut texture_scale = self.user_scale_original();
+            if !texture_scale.is_finite() || texture_scale <= 0.0 {
+                anyhow::bail!("Invalid print scale: {texture_scale}");
+            }
+            let max_scale =
+                (MAX_SURFACE_DIM as f64 / raw_width as f64).min(MAX_SURFACE_DIM as f64 / raw_height as f64);
+            texture_scale = texture_scale.min(max_scale);
+
+            image
+                .print_data(texture_scale)
+                .context("Failed to render image for printing")?
         };
 
-        let image_surface = {
+        let (image_surface, surface_width, surface_height) = {
             let mut downloader = gdk::TextureDownloader::new(&texture);
             downloader.set_format(gdk::MemoryFormat::B8g8r8a8Premultiplied);
 
@@ -942,31 +1033,56 @@ impl LpPrint {
 
             let width = texture.width();
             let height = texture.height();
+            if !(1..=MAX_SURFACE_DIM).contains(&width) || !(1..=MAX_SURFACE_DIM).contains(&height) {
+                anyhow::bail!("Invalid rendered print surface dimensions: {width}x{height}");
+            }
+            let stride = i32::try_from(stride).context("Invalid surface stride")?;
 
-            cairo::ImageSurface::create_for_data(
+            let surface = cairo::ImageSurface::create_for_data(
                 data,
                 cairo::Format::ARgb32,
                 width,
                 height,
-                stride as i32,
+                stride,
             )
-            .unwrap()
+            .context("Failed to create Cairo image surface for printing")?;
+
+            (surface, width, height)
         };
 
-        let paper_width = self.page_setup().paper_width(gtk::Unit::Inch) * self.dpi();
-        let paper_height = self.page_setup().paper_height(gtk::Unit::Inch) * self.dpi();
+        let dpi = self.dpi();
+        let paper_width = self.page_setup().paper_width(gtk::Unit::Points);
+        let paper_height = self.page_setup().paper_height(gtk::Unit::Points);
+        if !paper_width.is_finite()
+            || !paper_height.is_finite()
+            || paper_width <= 0.0
+            || paper_height <= 0.0
+        {
+            anyhow::bail!("Invalid paper dimensions: {paper_width}x{paper_height}");
+        }
 
         let cairo_surface =
             cairo::PdfSurface::for_stream(paper_width, paper_height, output_stream.into_write())?;
 
         let cairo_context = cairo::Context::new(&cairo_surface)?;
+        cairo_context.scale(72.0 / dpi, 72.0 / dpi);
 
         let margin_left = self.effective_margin_left();
         let margin_top = self.effective_margin_top();
 
-        cairo_context.set_source_surface(image_surface, margin_left, margin_top)?;
+        if user_width > MAX_SURFACE_DIM as f64 || user_height > MAX_SURFACE_DIM as f64 {
+            cairo_context.translate(margin_left, margin_top);
+            cairo_context.scale(
+                user_width / surface_width as f64,
+                user_height / surface_height as f64,
+            );
+            cairo_context.set_source_surface(&image_surface, 0.0, 0.0)?;
+        } else {
+            cairo_context.set_source_surface(&image_surface, margin_left, margin_top)?;
+        }
 
         cairo_context.paint()?;
+        drop(cairo_context);
         cairo_surface.finish_output_stream().map_err(|x| x.error)?;
 
         Ok(())

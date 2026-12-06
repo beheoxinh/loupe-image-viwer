@@ -6,8 +6,38 @@
         <property name="title" translatable="yes" context="shortcut window">General Shortcuts</property>
         <child>
           <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">Open Files</property>
+            <property name="accelerator">&lt;Ctrl&gt;O</property>
+          </object>
+        </child>
+        <child>
+          <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">Open Image with Other App</property>
+            <property name="accelerator">&lt;Ctrl&gt;&lt;Shift&gt;O</property>
+          </object>
+        </child>
+        <child>
+          <object class="AdwShortcutsItem">
             <property name="title" translatable="yes" context="shortcut window">Copy Image or Selected Text to Clipboard</property>
             <property name="accelerator">&lt;Ctrl&gt;C</property>
+          </object>
+        </child>
+        <child>
+          <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">Print Image</property>
+            <property name="accelerator">&lt;Ctrl&gt;P</property>
+          </object>
+        </child>
+        <child>
+          <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">Set as Background</property>
+            <property name="accelerator">&lt;Ctrl&gt;F8</property>
+          </object>
+        </child>
+        <child>
+          <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">Edit in External App</property>
+            <property name="accelerator">&lt;Ctrl&gt;E</property>
           </object>
         </child>
         <child>
@@ -24,14 +54,8 @@
         </child>
         <child>
           <object class="AdwShortcutsItem">
-            <property name="title" translatable="yes" context="shortcut window">Open Image with Other App</property>
-            <property name="accelerator">&lt;Ctrl&gt;&lt;Shift&gt;O</property>
-          </object>
-        </child>
-        <child>
-          <object class="AdwShortcutsItem">
-            <property name="title" translatable="yes" context="shortcut window">Set as Background</property>
-            <property name="accelerator">&lt;Ctrl&gt;F8</property>
+            <property name="title" translatable="yes" context="shortcut window">Preferences</property>
+            <property name="action-name">app.preferences</property>
           </object>
         </child>
         <child>
@@ -73,28 +97,28 @@
           <object class="AdwShortcutsItem">
             <property name="direction">GTK_TEXT_DIR_LTR</property>
             <property name="title" translatable="yes" context="shortcut window">Next Image</property>
-            <property name="accelerator">Right</property>
+            <property name="accelerator">Right Page_Up</property>
           </object>
         </child>
         <child>
           <object class="AdwShortcutsItem">
             <property name="direction">GTK_TEXT_DIR_LTR</property>
             <property name="title" translatable="yes" context="shortcut window">Previous Image</property>
-            <property name="accelerator">Left</property>
+            <property name="accelerator">Left Page_Down</property>
           </object>
         </child>
         <child>
           <object class="AdwShortcutsItem">
             <property name="direction">GTK_TEXT_DIR_RTL</property>
             <property name="title" translatable="yes" context="shortcut window">Next Image</property>
-            <property name="accelerator">Left</property>
+            <property name="accelerator">Left Page_Down</property>
           </object>
         </child>
         <child>
           <object class="AdwShortcutsItem">
             <property name="direction">GTK_TEXT_DIR_RTL</property>
             <property name="title" translatable="yes" context="shortcut window">Previous Image</property>
-            <property name="accelerator">Right</property>
+            <property name="accelerator">Right Page_Up</property>
           </object>
         </child>
         <child>
@@ -161,6 +185,12 @@
             <property name="accelerator">&lt;Ctrl&gt;2 2</property>
           </object>
         </child>
+        <child>
+          <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">300% Scale</property>
+            <property name="accelerator">&lt;Ctrl&gt;3 3</property>
+          </object>
+        </child>
       </object>
     </child>
     <child>
@@ -195,6 +225,12 @@
     <child>
       <object class="AdwShortcutsSection">
         <property name="title" translatable="yes" context="shortcut window">View</property>
+        <child>
+          <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">Reload Image</property>
+            <property name="accelerator">F5</property>
+          </object>
+        </child>
         <child>
           <object class="AdwShortcutsItem">
             <property name="title" translatable="yes" context="shortcut window">Toggle Fullscreen</property>
@@ -250,6 +286,60 @@
         </child>
         <child>
           <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">Undo</property>
+            <property name="accelerator">&lt;Ctrl&gt;Z</property>
+          </object>
+        </child>
+        <child>
+          <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">Redo</property>
+            <property name="accelerator">&lt;Ctrl&gt;&lt;Shift&gt;Z &lt;Ctrl&gt;Y</property>
+          </object>
+        </child>
+        <child>
+          <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">Cut Selection</property>
+            <property name="accelerator">&lt;Ctrl&gt;X</property>
+          </object>
+        </child>
+        <child>
+          <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">Copy to Clipboard</property>
+            <property name="accelerator">&lt;Ctrl&gt;C</property>
+          </object>
+        </child>
+        <child>
+          <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">Paste from Clipboard</property>
+            <property name="accelerator">&lt;Ctrl&gt;V</property>
+          </object>
+        </child>
+        <child>
+          <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">Select All</property>
+            <property name="accelerator">&lt;Ctrl&gt;A</property>
+          </object>
+        </child>
+        <child>
+          <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">Delete Selection</property>
+            <property name="accelerator">Delete</property>
+          </object>
+        </child>
+        <child>
+          <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">Clear Selection</property>
+            <property name="accelerator">Escape</property>
+          </object>
+        </child>
+        <child>
+          <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">Crop to Selection</property>
+            <property name="accelerator">&lt;Ctrl&gt;&lt;Shift&gt;X</property>
+          </object>
+        </child>
+        <child>
+          <object class="AdwShortcutsItem">
             <property name="title" translatable="yes" context="shortcut window">Rotate Clockwise</property>
             <property name="accelerator">&lt;Ctrl&gt;R</property>
           </object>
@@ -262,20 +352,133 @@
         </child>
         <child>
           <object class="AdwShortcutsItem">
-            <property name="title" translatable="yes" context="shortcut window">Mirror Horizontally</property>
+            <property name="title" translatable="yes" context="shortcut window">Flip Horizontal</property>
+            <property name="accelerator">&lt;Ctrl&gt;&lt;Shift&gt;H</property>
+          </object>
+        </child>
+        <child>
+          <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">Flip Vertical</property>
+            <property name="accelerator">&lt;Ctrl&gt;&lt;Shift&gt;V</property>
+          </object>
+        </child>
+        <child>
+          <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">Zoom In Canvas</property>
+            <property name="accelerator">&lt;Ctrl&gt;plus</property>
+          </object>
+        </child>
+        <child>
+          <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">Zoom Out Canvas</property>
+            <property name="accelerator">&lt;Ctrl&gt;minus</property>
+          </object>
+        </child>
+        <child>
+          <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">Reset Canvas Zoom</property>
+            <property name="accelerator">&lt;Ctrl&gt;0</property>
+          </object>
+        </child>
+        <child>
+          <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">Apply Text</property>
+            <property name="accelerator">&lt;Ctrl&gt;Return</property>
+          </object>
+        </child>
+        <child>
+          <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">Cancel Text</property>
+            <property name="accelerator">Escape</property>
+          </object>
+        </child>
+      </object>
+    </child>
+    <child>
+      <object class="AdwShortcutsSection">
+        <property name="title" translatable="yes" context="shortcut window">Drawing Tools</property>
+        <child>
+          <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">Select Area</property>
+            <property name="accelerator">S</property>
+          </object>
+        </child>
+        <child>
+          <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">Move Selection</property>
+            <property name="accelerator">M</property>
+          </object>
+        </child>
+        <child>
+          <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">Pick Color</property>
+            <property name="accelerator">I</property>
+          </object>
+        </child>
+        <child>
+          <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">Pencil</property>
+            <property name="accelerator">P</property>
+          </object>
+        </child>
+        <child>
+          <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">Brush</property>
+            <property name="accelerator">B</property>
+          </object>
+        </child>
+        <child>
+          <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">Eraser</property>
+            <property name="accelerator">E</property>
+          </object>
+        </child>
+        <child>
+          <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">Highlighter</property>
             <property name="accelerator">H</property>
           </object>
         </child>
         <child>
           <object class="AdwShortcutsItem">
-            <property name="title" translatable="yes" context="shortcut window">Mirror Vertically</property>
-            <property name="accelerator">V</property>
+            <property name="title" translatable="yes" context="shortcut window">Line</property>
+            <property name="accelerator">L</property>
           </object>
         </child>
         <child>
           <object class="AdwShortcutsItem">
-            <property name="title" translatable="yes" context="shortcut window">Apply Crop</property>
-            <property name="accelerator">&lt;Ctrl&gt;Return</property>
+            <property name="title" translatable="yes" context="shortcut window">Arrow</property>
+            <property name="accelerator">A</property>
+          </object>
+        </child>
+        <child>
+          <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">Rectangle</property>
+            <property name="accelerator">R</property>
+          </object>
+        </child>
+        <child>
+          <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">Rounded Rectangle</property>
+            <property name="accelerator">D</property>
+          </object>
+        </child>
+        <child>
+          <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">Ellipse</property>
+            <property name="accelerator">O</property>
+          </object>
+        </child>
+        <child>
+          <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">Text</property>
+            <property name="accelerator">T</property>
+          </object>
+        </child>
+        <child>
+          <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">Fill Area</property>
+            <property name="accelerator">F</property>
           </object>
         </child>
       </object>

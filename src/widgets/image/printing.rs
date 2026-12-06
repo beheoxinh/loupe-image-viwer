@@ -19,6 +19,16 @@ use super::*;
 
 impl LpImage {
     pub fn print_data(&self, scale: f64) -> Option<gdk::Texture> {
+        if !scale.is_finite() || scale <= 0. {
+            return None;
+        }
+
+        let imp = self.imp();
+        let frame_buffer = imp.active_frame_buffer();
+        if frame_buffer.is_empty() {
+            return None;
+        }
+
         let orientation = self.metadata().orientation();
 
         let render_options = tiling::RenderOptions {
@@ -29,17 +39,14 @@ impl LpImage {
 
         let snapshot = gtk::Snapshot::new();
 
-        self.imp().snapshot_rotate_mirror(
+        imp.snapshot_rotate_mirror(
             &snapshot,
-            -(orientation.rotate().degrees() as f32),
+            orientation.rotate().degrees() as f64,
             orientation.mirror(),
             scale,
         );
 
-        self.imp()
-            .frame_buffer
-            .load()
-            .add_to_snapshot(&snapshot, scale, &render_options);
+        frame_buffer.add_to_snapshot(&snapshot, scale, &render_options);
 
         let node = snapshot.to_node()?;
 

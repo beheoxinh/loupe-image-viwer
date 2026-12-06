@@ -51,7 +51,6 @@ Simplified widget arrangement including the most important widgets.
 
 use gettextrs::*;
 use gtk::gio::prelude::*;
-use gtk::gio::{self};
 
 pub mod about;
 pub mod application;
@@ -103,8 +102,12 @@ pub fn main() -> glib::ExitCode {
     unsafe {
         setlocale(LocaleCategory::LcAll, "");
     }
-    bindtextdomain("loupe", config::LOCALEDIR).unwrap();
-    textdomain("loupe").unwrap();
+    if let Err(err) = bindtextdomain("loupe", config::LOCALEDIR) {
+        tracing::error!("Failed to bind textdomain: {err}");
+    }
+    if let Err(err) = textdomain("loupe") {
+        tracing::error!("Failed to set textdomain: {err}");
+    }
 
     tracing::trace!("gettext initialized");
 

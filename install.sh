@@ -137,7 +137,7 @@ if [ "$UNINSTALL" -eq 1 ]; then
 
     rm -f "$SAVED_LOG"
     rmdir "$STATE_DIR" 2>/dev/null || true
-    pkill -x loupe 2>/dev/null || true
+    pkill -u "$(id -u)" -x loupe 2>/dev/null || true
     refresh_caches
 
     log "Đã gỡ. Từ giờ 'loupe' sẽ dùng lại bản hệ thống (/usr/bin/loupe)."
@@ -155,10 +155,11 @@ command -v meson        >/dev/null 2>&1 || MISSING+=(meson)
 command -v ninja        >/dev/null 2>&1 || MISSING+=(ninja-build)
 command -v msgfmt       >/dev/null 2>&1 || MISSING+=(gettext)
 command -v itstool      >/dev/null 2>&1 || MISSING+=(itstool)
-pkg_exists gtk4                   || MISSING+=(gtk4-devel)
-pkg_exists libadwaita-1           || MISSING+=(libadwaita-devel)
-pkg_exists gweather4              || MISSING+=(libgweather-devel)
-pkg_exists libseccomp             || MISSING+=(libseccomp-devel)
+command -v glib-compile-schemas >/dev/null 2>&1 || MISSING+=(glib2-devel)
+pkg_exists "gtk4 >= 4.16.0"       || MISSING+=(gtk4-devel)
+pkg_exists "libadwaita-1 >= 1.8.0" || MISSING+=(libadwaita-devel)
+pkg_exists "gweather4 >= 4.0.0"   || MISSING+=(libgweather-devel)
+pkg_exists "libseccomp >= 2.5.0"  || MISSING+=(libseccomp-devel)
 
 if [ "${#MISSING[@]}" -gt 0 ]; then
     mapfile -t MISSING < <(printf '%s\n' "${MISSING[@]}" | sort -u)
@@ -211,9 +212,9 @@ fi
 # ---------------------------------------------------------------------------
 # Install
 # ---------------------------------------------------------------------------
-if pgrep -x loupe >/dev/null 2>&1; then
+if pgrep -u "$(id -u)" -x loupe >/dev/null 2>&1; then
     log "Dừng Loupe đang chạy để bản mới được dùng..."
-    pkill -x loupe 2>/dev/null || true
+    pkill -u "$(id -u)" -x loupe 2>/dev/null || true
     sleep 1
 fi
 
@@ -240,8 +241,15 @@ if [ -n "$FOUND" ] && [ "$(realpath -m -- "$FOUND")" != "$(realpath -m -- "$INST
     warn "PATH đang trỏ tới $FOUND. Hãy đặt $PREFIX/bin trước /usr/bin trong PATH."
 fi
 
-if [ -f "$PREFIX/share/dbus-1/services/org.gnome.Loupe.service" ]; then
-    log "D-Bus service: $PREFIX/share/dbus-1/services/org.gnome.Loupe.service"
+app_id="org.gnome.Loupe"
+for svc in "$BUILD_DIR"/data/org.gnome.Loupe*.service; do
+    if [ -f "$svc" ]; then
+        app_id="$(basename "$svc" .service)"
+        break
+    fi
+done
+if [ -f "$PREFIX/share/dbus-1/services/${app_id}.service" ]; then
+    log "D-Bus service: $PREFIX/share/dbus-1/services/${app_id}.service"
 fi
 
 if [ "$RUN_AFTER" -eq 1 ]; then

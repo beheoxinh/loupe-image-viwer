@@ -136,6 +136,7 @@
                     <property name="use-markup">False</property>
                     <style>
                       <class name="numeric" />
+                      <class name="property" />
                     </style>
                     <child type="suffix">
                       <object class="GtkButton">
@@ -159,9 +160,6 @@
                         </style>
                       </object>
                     </child>
-                    <style>
-                      <class name="property" />
-                    </style>
                   </object>
                 </child>
                 <child>

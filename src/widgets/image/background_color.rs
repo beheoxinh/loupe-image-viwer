@@ -18,6 +18,18 @@
 
 use super::*;
 
+fn srgb_linear(v: f32) -> f32 {
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn relative_luminance_rgb(r: f32, g: f32, b: f32) -> f32 {
+    0.2126 * srgb_linear(r) + 0.7152 * srgb_linear(g) + 0.0722 * srgb_linear(b)
+}
+
 impl imp::LpImage {
     /// Returns the background color that should be used with this image
     ///
@@ -50,12 +62,44 @@ impl imp::LpImage {
         }
     }
 
+    pub(super) fn spawn_background_color_guess(&self, expected_load_id: u64) {
+        if self.load_id.get() != expected_load_id
+            || self.bg_guess_in_flight.get()
+            || self.fixed_background_color.borrow().is_some()
+        {
+            return;
+        }
+
+        let guess_id = self.bg_guess_id.get().wrapping_add(1);
+        self.bg_guess_id.set(guess_id);
+        self.bg_guess_in_flight.set(true);
+
+        let obj = self.obj().to_owned();
+        glib::spawn_future_local(async move {
+            let imp = obj.imp();
+            let color = imp.background_color_guess(expected_load_id).await;
+            if imp.load_id.get() == expected_load_id && imp.bg_guess_id.get() == guess_id {
+                imp.bg_guess_in_flight.set(false);
+                if let Some(color) = color {
+                    imp.set_background_color(Some(color));
+                    if obj.is_mapped() {
+                        obj.queue_draw();
+                    }
+                }
+            }
+        });
+    }
+
     /// Returns a background color that should give suitable contrast with
     /// transparent images
     ///
     /// For non-transparent images this always returns
     /// `BACKGROUND_COLOR_DEFAULT`
-    pub async fn background_color_guess(&self) -> Option<gdk::RGBA> {
+    pub async fn background_color_guess(&self, expected_load_id: u64) -> Option<gdk::RGBA> {
+        if self.load_id.get() != expected_load_id {
+            return None;
+        }
+
         let obj = self.obj();
 
         tracing::debug!("Determining background color");
@@ -72,6 +116,14 @@ impl imp::LpImage {
 
         let (width, height) = self.untransformed_dimensions();
         let max_size = i32::max(width, height);
+        if max_size <= 0 {
+            return None;
+        }
+
+        let frame_buffer = self.frame_buffer.load();
+        if frame_buffer.is_empty() {
+            return None;
+        }
 
         // Only use max 200px size scaled image for analysis
         let zoom = f64::min(1., 201. / max_size as f64);
@@ -82,9 +134,7 @@ impl imp::LpImage {
             background_color: None,
             scaling: 1.,
         };
-        self.frame_buffer
-            .load()
-            .add_to_snapshot(&snapshot, zoom, &render_options);
+        frame_buffer.add_to_snapshot(&snapshot, zoom, &render_options);
 
         let node = snapshot.to_node()?;
 
@@ -100,7 +150,12 @@ impl imp::LpImage {
         let alternate_color = Self::alternate_background_color();
         let default_color = Self::default_background_color();
 
-        gio::spawn_blocking(move || {
+        let color = gio::spawn_blocking(move || {
+            let bg_r = default_color.red();
+            let bg_g = default_color.green();
+            let bg_b = default_color.blue();
+            let bg_lum = relative_luminance_rgb(bg_r, bg_g, bg_b);
+
             let mut has_transparency = false;
             let mut bytes_iter = bytes.iter();
             // Number of transparent pixels
@@ -129,13 +184,19 @@ impl imp::LpImage {
                     if *a == 0 {
                         completely_transparent += 1;
                     } else {
-                        let fg = gdk::RGBA::new(
-                            *r as f32 / 255.,
-                            *g as f32 / 255.,
-                            *b as f32 / 255.,
-                            *a as f32 / 255.,
-                        );
-                        let contrast = crate::util::contrast_ratio(&default_color, &fg);
+                        let alpha = *a as f32 / 255.;
+                        let inv_alpha = 1. - alpha;
+                        let fg_r = (*r as f32 / 255.) * alpha + bg_r * inv_alpha;
+                        let fg_g = (*g as f32 / 255.) * alpha + bg_g * inv_alpha;
+                        let fg_b = (*b as f32 / 255.) * alpha + bg_b * inv_alpha;
+                        let fg_lum = relative_luminance_rgb(fg_r, fg_g, fg_b);
+
+                        let (l1, l2) = if bg_lum >= fg_lum {
+                            (bg_lum, fg_lum)
+                        } else {
+                            (fg_lum, bg_lum)
+                        };
+                        let contrast = (l1 + 0.05) / (l2 + 0.05);
 
                         if contrast < BACKGROUND_GUESS_LOW_CONTRAST_RATIO {
                             bad_contrast += 1;
@@ -143,7 +204,7 @@ impl imp::LpImage {
                     }
                 }
 
-                let advance_by = stride - 4 * texture.width() as usize;
+                let advance_by = stride.saturating_sub(4 * texture.width() as usize);
 
                 if advance_by > 0 {
                     bytes_iter.nth(advance_by - 1);
@@ -173,12 +234,19 @@ impl imp::LpImage {
             }
         })
         .await
-        .ok()?
+        .ok()??;
+
+        if self.load_id.get() != expected_load_id {
+            return None;
+        }
+
+        Some(color)
     }
 }
 
 impl LpImage {
     pub fn set_fixed_background_color(&self, color: Option<gdk::RGBA>) {
         self.imp().fixed_background_color.replace(color);
+        self.queue_draw();
     }
 }

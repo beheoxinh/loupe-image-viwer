@@ -21,6 +21,7 @@ impl LpImage {
     /// Stepwise scrolls inside an image when zoomed in
     pub fn pan(&self, direction: &gtk::PanDirection) {
         let imp = self.imp();
+        imp.cancel_deceleration();
 
         let sign = match direction {
             gtk::PanDirection::Left | gtk::PanDirection::Up => -1.,

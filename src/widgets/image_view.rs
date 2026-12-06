@@ -105,6 +105,7 @@ mod imp {
         trash_restore: RefCell<Option<gio::File>>,
 
         pub(super) model: RefCell<LpFileModel>,
+        pub(super) load_generation: Cell<u64>,
         pub(super) preserve_content: Cell<bool>,
 
         pub(super) current_image_signals: OnceCell<glib::SignalGroup>,
@@ -191,10 +192,16 @@ mod imp {
                             percent = percent.replace('.', &decimal);
                         }
 
-                        view.imp()
-                            .zoom_value
-                            .set_text(&gettext_f("{} %", [percent]));
-                        view.imp().zoom_value.select_region(0, -1);
+                        let imp = view.imp();
+                        imp.zoom_value.set_text(&gettext_f("{} %", [percent]));
+                        if imp.zoom_menu_button.is_active()
+                            || imp
+                                .zoom_menu_button
+                                .popover()
+                                .is_some_and(|p| p.is_visible())
+                        {
+                            imp.zoom_value.select_region(0, -1);
+                        }
                     }
                 ),
             );
@@ -204,7 +211,11 @@ mod imp {
                 .unwrap()
                 .connect_insert_text(move |entry, ins, pos| {
                     let mut text = entry.text().to_string();
-                    text.insert_str(*pos as usize, ins);
+                    let byte_pos = text
+                        .char_indices()
+                        .nth((*pos).max(0) as usize)
+                        .map_or(text.len(), |(i, _)| i);
+                    text.insert_str(byte_pos, ins);
                     text = text.replace('%', "");
                     text = text.trim().to_string();
 
@@ -318,20 +329,29 @@ mod imp {
                 obj,
                 #[upgrade_or_default]
                 move |gesture, _, _| {
-                    let is_scrollable = obj
-                        .current_page()
-                        .map(|p| p.image().is_hscrollable() || p.image().is_vscrollable());
+                    let Some(page) = obj.current_page() else {
+                        gesture.set_state(gtk::EventSequenceState::Denied);
+                        return None;
+                    };
+                    let image = page.image();
+                    let is_scrollable = image.is_hscrollable() || image.is_vscrollable();
 
-                    if is_scrollable == Some(true)
+                    if !image.is_loaded()
+                        || image.is_error()
+                        || is_scrollable
                         || gesture.device().map(|x| x.source())
                             == Some(gdk::InputSource::Touchscreen)
                     {
-                        // Do scrolling if scrollable and no drag and drop on touchscreen
+                        // Do scrolling if scrollable, do not drag unloaded/error pages,
+                        // and no drag and drop on touchscreen
                         gesture.set_state(gtk::EventSequenceState::Denied);
                         None
-                    } else {
+                    } else if let Some(content_provider) = page.content_provider() {
                         gesture.set_state(gtk::EventSequenceState::Claimed);
-                        obj.current_page().and_then(|p| p.content_provider())
+                        Some(content_provider)
+                    } else {
+                        gesture.set_state(gtk::EventSequenceState::Denied);
+                        None
                     }
                 }
             ));
@@ -437,7 +457,7 @@ mod imp {
 glib::wrapper! {
     pub struct LpImageView(ObjectSubclass<imp::LpImageView>)
         @extends gtk::Widget, adw::Bin,
-        @implements gtk::Buildable, gtk::ConstraintTarget, gtk::Orientable, gtk::Accessible;
+        @implements gtk::Buildable, gtk::ConstraintTarget, gtk::Accessible;
 }
 
 impl LpImageView {
@@ -457,19 +477,25 @@ impl LpImageView {
     }
 
     fn load_files(&self, files: Vec<gio::File>) {
+        let generation = self.imp().load_generation.get().wrapping_add(1);
+        self.imp().load_generation.set(generation);
+
         if let Some(first) = files.first().cloned() {
             glib::spawn_future_local(glib::clone!(
                 #[strong(rename_to=obj)]
                 self,
                 async move {
-                    let sliding_view = obj.sliding_view().editor();
-
                     let model = LpFileModel::from_files(files).await;
+                    if obj.imp().load_generation.get() != generation {
+                        return;
+                    }
                     obj.set_model(model);
                     let page = obj.new_image_page(&first);
 
+                    let sliding_view = obj.sliding_view().editor();
                     sliding_view.clear_lazy();
                     sliding_view.append(&page);
+                    drop(sliding_view);
                     obj.update_sliding_view(&first);
                 }
             ));
@@ -483,6 +509,9 @@ impl LpImageView {
     // file we pass. This model will update with changes to the directory,
     // and in turn we'll update our `adw::Carousel`.
     fn load_file(&self, file: gio::File) {
+        let generation = self.imp().load_generation.get().wrapping_add(1);
+        self.imp().load_generation.set(generation);
+
         let directory = file.parent();
 
         let is_same_directory = if let (Some(d1), Some(d2)) = (&directory, self.model().directory())
@@ -503,14 +532,26 @@ impl LpImageView {
             self,
             async move {
                 let model = LpFileModel::from_file(file.clone()).await;
-                obj.set_model(model);
+                if obj.imp().load_generation.get() != generation {
+                    return;
+                }
+                obj.set_model(model.clone());
                 tracing::debug!("New model created");
+
+                let page = obj.new_image_page(&file);
+                let sliding_view = obj.sliding_view().editor();
+                sliding_view.clear_lazy();
+                sliding_view.append(&page);
+                drop(sliding_view);
 
                 obj.update_sliding_view(&file);
 
                 // List other files in directory
                 if let Some(directory) = directory {
-                    if let Err(err) = obj.model().load_directory(directory.clone()).await {
+                    if let Err(err) = model.load_directory(directory.clone()).await {
+                        if obj.model() != model {
+                            return;
+                        }
                         tracing::warn!("Failed to load directory: {}", err.root_cause());
                         obj.window_show_toast(
                             &format!("{} {}", err, err.root_cause()),
@@ -519,7 +560,17 @@ impl LpImageView {
                         return;
                     }
 
-                    obj.update_sliding_view(&file);
+                    if obj.model() != model {
+                        return;
+                    }
+
+                    if let Some(delayed) = obj.delayed_current_file()
+                        && model.contains_file(&delayed)
+                    {
+                        obj.navigate_to_file(&delayed);
+                    } else {
+                        obj.update_sliding_view(&obj.current_file().unwrap_or(file));
+                    }
                 }
             }
         ));
@@ -555,10 +606,13 @@ impl LpImageView {
     fn navigate_to_file(&self, new_file: &gio::File) {
         let sliding_view = self.sliding_view();
 
-        if self
-            .current_file()
-            .is_some_and(|current_file| current_file.equal(new_file))
+        if let Some(current_page) = self.current_page()
+            && current_page.file().equal(new_file)
         {
+            self.set_delayed_current_file(gio::File::NONE);
+            glib::spawn_future_local(async move {
+                current_page.image().reload().await;
+            });
             return;
         }
 
@@ -635,7 +689,7 @@ impl LpImageView {
     }
 
     fn scroll_sliding_view(&self, file: &gio::File, animated: bool) {
-        let Some(current_page) = self.sliding_view().pages().swap_remove(&file.uri()) else {
+        let Some(current_page) = self.sliding_view().get(file) else {
             tracing::error!(
                 "Current path not available in sliding_view for scrolling: {}",
                 file.uri()
@@ -706,6 +760,26 @@ impl LpImageView {
             }
         ));
 
+        page.image().connect_is_deleted_notify(glib::clone!(
+            #[weak(rename_to = obj)]
+            self,
+            move |image| {
+                if image.is_deleted()
+                    && obj.model().directory().is_none()
+                    && let Some(file) = image.file()
+                    && obj.model().remove(&file).is_some()
+                {
+                    if obj.current_file().is_some_and(|f| f.equal(&file)) {
+                        obj.sliding_view().scroll_to_neighbor();
+                    } else if let Some(current_file) = obj.current_file()
+                        && !obj.imp().preserve_content.get()
+                    {
+                        obj.update_sliding_view(&current_file);
+                    }
+                }
+            }
+        ));
+
         page
     }
 
@@ -730,15 +804,9 @@ impl LpImageView {
             return;
         }
 
-        let Some(current_file) = self.current_file() else {
-            return;
-        };
-
+        // Handle delayed navigation before checking current_file() so overwriting
+        // the sole image in a directory does not strand the view on status_page.
         match file_event {
-            FileEvent::Removed(removed) if removed == &current_file.uri() => {
-                self.sliding_view().scroll_to_neighbor();
-                return;
-            }
             FileEvent::Moved(src, target) => {
                 let target_file = gio::File::for_uri(target);
                 // Set new filename for image
@@ -750,6 +818,7 @@ impl LpImageView {
                     && target_file.equal(&delayed_current_file)
                 {
                     self.navigate_to_file(&delayed_current_file);
+                    return;
                 }
             }
             FileEvent::New(new) => {
@@ -758,10 +827,22 @@ impl LpImageView {
                     let new_file = gio::File::for_uri(new);
                     if new_file.equal(&delayed_current_file) {
                         self.navigate_to_file(&delayed_current_file);
+                        return;
                     }
                 }
             }
             _ => {}
+        }
+
+        let Some(current_file) = self.current_file() else {
+            return;
+        };
+
+        if let FileEvent::Removed(removed) = file_event
+            && removed == &current_file.uri()
+        {
+            self.sliding_view().scroll_to_neighbor();
+            return;
         }
 
         if !self.imp().preserve_content.get() {
@@ -904,8 +985,9 @@ impl LpImageView {
         let content_provider = self
             .current_page()
             .context("No current page")?
-            .content_provider();
-        clipboard.set_content(content_provider.as_ref())?;
+            .content_provider()
+            .context("No content provider")?;
+        clipboard.set_content(Some(&content_provider))?;
 
         Ok(())
     }
@@ -933,7 +1015,11 @@ impl LpImageView {
         value = value.replace('%', "");
         value = value.trim().to_string();
 
-        value.parse::<f64>().ok().map(|x| x / 100.)
+        value
+            .parse::<f64>()
+            .ok()
+            .map(|x| x / 100.)
+            .filter(|val| val.is_finite() && *val > 0.0)
     }
 
     fn update_scrollbar_styles(&self) {

@@ -19,7 +19,6 @@
 use decoder::DecoderError;
 
 use super::*;
-use crate::widgets::LpEditWindow;
 
 impl imp::LpImage {
     // Set filename when (re)loading image
@@ -70,12 +69,18 @@ impl imp::LpImage {
                 ));
             }
 
-            self.file_monitor.replace(monitor.ok());
+            if let Some(old_monitor) = self.file_monitor.replace(monitor.ok()) {
+                old_monitor.cancel();
+            }
         }
     }
 
     /// Called when decoder sends update
-    pub fn update(&self, update: DecoderUpdate) {
+    pub fn update(&self, update: DecoderUpdate, expected_load_id: u64) {
+        if self.load_id.get() != expected_load_id {
+            return;
+        }
+
         let obj = self.obj();
 
         let span = tracing::debug_span!("update", image = obj.basename());
@@ -91,7 +96,7 @@ impl imp::LpImage {
                 glib::spawn_future_local(glib::clone!(
                     #[weak(rename_to=obj)]
                     self,
-                    async move { obj.check_editable().await },
+                    async move { obj.check_editable(expected_load_id).await },
                 ));
             }
             DecoderUpdate::Dimensions => {
@@ -112,26 +117,17 @@ impl imp::LpImage {
                     new_tiles
                 });
                 if self.background_color.borrow().is_none() {
-                    glib::spawn_future_local(glib::clone!(
-                        #[weak]
-                        obj,
-                        async move {
-                            let imp = obj.imp();
-
-                            let color = imp.background_color_guess().await;
-                            imp.set_background_color(color);
-                            if obj.is_mapped() {
-                                obj.queue_draw();
-                            }
-                        }
-                    ));
+                    self.spawn_background_color_guess(expected_load_id);
                 }
             }
             DecoderUpdate::Animated => {
                 if self.still.get() {
-                    // Just load the first frame
-                    self.frame_buffer.next_frame();
+                    // Only advance past an empty front frame if present
+                    if self.frame_buffer.load().is_empty() {
+                        self.frame_buffer.next_frame();
+                    }
                 } else {
+                    self.stop_animation();
                     let callback_id = obj.add_tick_callback(glib::clone!(
                         #[weak(rename_to = obj)]
                         self,
@@ -152,6 +148,13 @@ impl imp::LpImage {
         }
     }
 
+    pub(super) fn stop_animation(&self) {
+        if let Some(id) = self.tick_callback.take() {
+            id.remove();
+        }
+        self.last_animated_frame.set(None);
+    }
+
     /// Roughly called for every frame if image is visible
     ///
     /// We handle advancing to the next frame for animated GIFs etc here.
@@ -166,7 +169,7 @@ impl imp::LpImage {
 
         let duration = if let Some(last_animated_frame) = self.last_animated_frame.get() {
             let elapsed = clock.frame_time() - last_animated_frame;
-            std::time::Duration::from_micros(elapsed as u64)
+            std::time::Duration::from_micros(u64::try_from(elapsed).unwrap_or(0))
         } else {
             self.last_animated_frame.set(Some(clock.frame_time()));
             std::time::Duration::ZERO
@@ -176,10 +179,11 @@ impl imp::LpImage {
         if let Some(delay) = self.frame_buffer.frame_timeout(duration) {
             // Just draw since frame_timeout updated to new frame
             obj.queue_draw();
-            // Adjust the time when the frame was shown by how much anwanted delay we
+            // Adjust the time when the frame was shown by how much unwanted delay we
             // accumulated
+            let delay_micros = i64::try_from(delay.as_micros()).unwrap_or(i64::MAX);
             self.last_animated_frame
-                .set(Some(clock.frame_time() - delay.as_micros() as i64));
+                .set(Some(clock.frame_time().saturating_sub(delay_micros)));
             if let Some(decoder) = self.decoder.borrow().as_ref() {
                 // Decode new frame and load it into buffer
                 decoder.fill_frame_buffer();
@@ -196,7 +200,10 @@ impl imp::LpImage {
 
     pub(super) fn request_tiles(&self) {
         if let Some(decoder) = self.decoder.borrow().as_ref()
-            && self.zoom_animation().state() != adw::AnimationState::Playing
+            && self
+                .zoom_animation
+                .get()
+                .is_none_or(|anim| anim.state() != adw::AnimationState::Playing)
         {
             // Force minimum tile size of 1000x1000 since with smaller
             // tiles the tiled rendering advantage disappears
@@ -265,12 +272,19 @@ impl imp::LpImage {
                     obj.load(&file).await;
                 });
             }
+            gio::FileMonitorEvent::AttributeChanged => {
+                tracing::debug!("Image attributes changed {}", file_a.uri());
+                glib::spawn_future_local(async move {
+                    obj.imp().reload_file_info().await;
+                });
+            }
             gio::FileMonitorEvent::Deleted
             | gio::FileMonitorEvent::MovedOut
             | gio::FileMonitorEvent::Unmounted => {
                 tracing::debug!("File no longer available: {event:?} {}", file_a.uri());
-                self.is_deleted.set(true);
-                self.obj().notify_is_deleted();
+                if !self.is_deleted.replace(true) {
+                    self.obj().notify_is_deleted();
+                }
             }
             _ => {}
         }
@@ -293,20 +307,30 @@ impl imp::LpImage {
         }
     }
 
-    async fn check_editable(&self) {
-        let obj = self.obj();
+    async fn check_editable(&self, expected_load_id: u64) {
+        if self.load_id.get() != expected_load_id {
+            return;
+        }
 
-        if let Some(mime_type) = obj.metadata().mime_type()
-            && let Ok(supported_formats) = glycin::config::Config::cached()
+        let obj = self.obj();
+        let mime_type = obj.metadata().mime_type();
+
+        if let Some(mime_type) = mime_type {
+            let mime = glycin::MimeType::new(mime_type);
+            let is_editable = glycin::config::Config::cached()
                 .await
-                .editor(&mime_type.as_str().into())
-            && LpEditWindow::REQUIRED_OPERATIONS
-                .iter()
-                .all(|x| supported_formats.operations().contains(x))
-        {
-            self.editable.set(true);
-            obj.notify_editable();
-        };
+                .loader(&mime)
+                .is_ok();
+
+            if self.load_id.get() != expected_load_id {
+                return;
+            }
+
+            if is_editable && !self.editable.get() {
+                self.editable.set(true);
+                obj.notify_editable();
+            }
+        }
     }
 }
 
@@ -327,34 +351,81 @@ impl LpImage {
         let imp = self.imp();
         tracing::debug!("Loading file {}", file.uri());
 
-        if imp.rotation_animation().state() == adw::AnimationState::Playing {
+        if imp
+            .rotation_animation
+            .get()
+            .is_some_and(|a| a.state() == adw::AnimationState::Playing)
+        {
             tracing::debug!("Queueing image reload due to playing rotate animation.");
-            self.imp().queued_reload.replace(Some(file.clone()));
+            imp.queued_reload.replace(Some(file.clone()));
             return;
         }
 
-        imp.metadata.replace(Metadata::default());
-        self.imp().emmit_metadata_changed();
-        self.imp().set_file_loaded(file).await;
+        let my_load_id = imp.load_id.get().wrapping_add(1);
+        imp.load_id.set(my_load_id);
 
-        let tiles = &self.imp().frame_buffer;
+        if let Some(prev_cancellable) = imp.load_cancellable.take() {
+            prev_cancellable.cancel();
+        }
+        let cancellable = gio::Cancellable::new();
+        imp.load_cancellable.replace(Some(cancellable.clone()));
+
+        imp.stop_animation();
+        imp.decoder.take();
+        imp.bg_guess_in_flight.set(false);
+        imp.bg_guess_id.set(imp.bg_guess_id.get().wrapping_add(1));
+
+        imp.set_loaded(false);
+        self.set_specific_error(None);
+        if imp.editable.replace(false) {
+            self.notify_editable();
+        }
+        if imp.is_deleted.replace(false) {
+            self.notify_is_deleted();
+        }
+
+        imp.metadata.replace(Metadata::default());
+        imp.emmit_metadata_changed();
+        imp.set_file_loaded(file).await;
+
+        if imp.load_id.get() != my_load_id {
+            tracing::debug!("Load {my_load_id} superseded before decoder creation");
+            return;
+        }
+
+        let tiles = &imp.frame_buffer;
 
         // Delete all stored textures for reloads
         let previous_frame_buffer = tiles.reset();
-        // Store previos frames to show until new texture is loaded
-        self.imp()
-            .previous_frame_buffer
-            .swap(previous_frame_buffer.load_full());
+        // Store previous frames to show until new texture is loaded
+        if !previous_frame_buffer.load().is_empty() {
+            imp.previous_frame_buffer
+                .swap(previous_frame_buffer.load_full());
+        }
         // Reset background color for reloads
         imp.set_background_color(None);
 
-        let (decoder, decoder_update) = Decoder::new(file.clone(), tiles.clone()).await;
+        let mime_type = self.metadata().mime_type();
+        let (decoder, decoder_update) =
+            Decoder::new(file.clone(), mime_type, tiles.clone(), cancellable).await;
+
+        if imp.load_id.get() != my_load_id {
+            tracing::debug!("Load {my_load_id} superseded during decoder creation");
+            return;
+        }
 
         let weak_obj = self.downgrade();
         glib::spawn_future_local(async move {
             while let Ok(update) = decoder_update.recv().await {
                 if let Some(obj) = weak_obj.upgrade() {
-                    obj.imp().update(update);
+                    let imp = obj.imp();
+                    if imp.load_id.get() != my_load_id {
+                        tracing::debug!("Ignoring stale decoder update for load {my_load_id}");
+                        break;
+                    }
+                    imp.update(update, my_load_id);
+                } else {
+                    break;
                 }
             }
             tracing::debug!("Stopped listening to decoder since sender is gone");
@@ -370,8 +441,7 @@ impl LpImage {
     pub fn set_specific_error(&self, error: Option<DecoderError>) {
         let imp = self.imp();
 
-        // Keeping first error instead of replacing with new error or return
-        if error.is_some() == self.is_error() {
+        if error.is_none() && !self.is_error() {
             return;
         }
 
@@ -380,7 +450,9 @@ impl LpImage {
         self.notify_is_error();
 
         if is_err {
+            imp.stop_animation();
             imp.set_loaded(false);
+            imp.previous_frame_buffer.reset();
         }
     }
 }

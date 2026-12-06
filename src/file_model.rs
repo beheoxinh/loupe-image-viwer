@@ -16,8 +16,8 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::cell::{OnceCell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::LazyLock;
 use std::time::Instant;
 
@@ -43,7 +43,7 @@ impl Entry {
     async fn new(
         file: gio::File,
         info: Option<gio::FileInfo>,
-        collation_key_cache: &mut HashMap<glib::GString, glib::FilenameCollationKey>,
+        collation_key_cache: &mut HashMap<glib::GString, Option<glib::FilenameCollationKey>>,
     ) -> Self {
         let mut sort = VecDeque::new();
         let mut frac_file = file.clone();
@@ -56,7 +56,10 @@ impl Entry {
             let uri = frac_file.uri();
 
             let key = if let Some(cached_key) = collation_key_cache.get(&uri) {
-                cached_key.clone()
+                match cached_key {
+                    Some(key) => key.clone(),
+                    None => break,
+                }
             } else {
                 let file_info = if let Some(file_info) = available_file_info {
                     file_info
@@ -77,12 +80,13 @@ impl Entry {
                         // on local SMB). Only cache keys resulting from queries in this function
                         // since these will be path segments that can be (and are likely to) be
                         // repeated.
-                        collation_key_cache.insert(uri, key.clone());
+                        collation_key_cache.insert(uri, Some(key.clone()));
                         key
                     }
 
                     Err(err) => {
                         tracing::error!("Failed to obtain information for sorting '{uri}': {err}",);
+                        collation_key_cache.insert(uri, None);
                         break;
                     }
                 }
@@ -102,6 +106,18 @@ impl Entry {
     }
 }
 
+struct LoadingGuard<'a>(&'a imp::LpFileModel);
+
+impl Drop for LoadingGuard<'_> {
+    fn drop(&mut self) {
+        let count = self.0.loading_directory.get().saturating_sub(1);
+        self.0.loading_directory.set(count);
+        if count == 0 {
+            self.0.removed_uris.borrow_mut().clear();
+        }
+    }
+}
+
 mod imp {
     use super::*;
 
@@ -110,9 +126,12 @@ mod imp {
         /// Use and IndexMap such that we can put the elements into an arbitrary
         /// order while still having fast hash access via file URI.
         pub(super) files: RefCell<IndexMap<GString, Entry>>,
-        pub(super) directory: OnceCell<gio::File>,
+        pub(super) directory: RefCell<Option<gio::File>>,
         /// Track file changes.
-        pub(super) monitor: OnceCell<gio::FileMonitor>,
+        pub(super) monitor: RefCell<Option<gio::FileMonitor>>,
+        pub(super) loading_directory: Cell<usize>,
+        pub(super) removed_uris: RefCell<HashSet<GString>>,
+        pub(super) uri_generations: RefCell<HashMap<GString, u64>>,
     }
 
     #[glib::object_subclass]
@@ -122,6 +141,12 @@ mod imp {
     }
 
     impl ObjectImpl for LpFileModel {
+        fn dispose(&self) {
+            if let Some(monitor) = self.monitor.borrow_mut().take() {
+                monitor.cancel();
+            }
+        }
+
         fn signals() -> &'static [Signal] {
             static SIGNALS: LazyLock<Vec<Signal>> = LazyLock::new(|| {
                 vec![
@@ -173,7 +198,14 @@ impl LpFileModel {
     /// This can be used if there are already files present
     pub async fn load_directory(&self, directory: gio::File) -> anyhow::Result<()> {
         let instant = Instant::now();
-        self.imp().directory.set(directory.clone()).unwrap();
+        let imp = self.imp();
+
+        if let Some(prev_monitor) = imp.monitor.borrow_mut().take() {
+            prev_monitor.cancel();
+        }
+        imp.directory.replace(Some(directory.clone()));
+        imp.loading_directory.set(imp.loading_directory.get() + 1);
+        let _loading_guard = LoadingGuard(imp);
 
         let monitor =
             directory.monitor_directory(gio::FileMonitorFlags::WATCH_MOVES, gio::Cancellable::NONE);
@@ -186,7 +218,7 @@ impl LpFileModel {
                         obj.file_monitor_cb(event, file_a, file_b);
                     }
                 ));
-                self.imp().monitor.set(monitor).unwrap();
+                imp.monitor.replace(Some(monitor));
             }
             Err(err) => {
                 tracing::info!("Cannot monitor directory: {err}");
@@ -211,45 +243,28 @@ impl LpFileModel {
             .context(gettext("Could not list other files in directory."))?;
 
         let mut collation_key_cache = Default::default();
+        // Precompute ancestor collation keys once for all children in this directory
+        let dir_entry = Entry::new(directory.clone(), None, &mut collation_key_cache).await;
 
         loop {
-            let info = enumerator.next_files_future(1, glib::Priority::LOW).await;
-            match info {
+            match enumerator.next_files_future(128, glib::Priority::LOW).await {
                 Err(err) => {
                     tracing::warn!("Unreadable entry in directory: {err}");
                     break;
                 }
-                Ok(mut info) => {
-                    if let Some(info) = info.pop() {
-                        // GVfs smb does not provide a CONTENT_TYPE if the content type is
-                        // ambiguous. This happens for png/apng. Since we
-                        // only need to know if something is probably an
-                        // image, we can use the FAST_CONTENT_TYPE in these cases.
-                        let content_type =
-                            info.attribute_string(gio::FILE_ATTRIBUTE_STANDARD_FAST_CONTENT_TYPE);
-
-                        if let Some(content_type) =
-                            content_type.and_then(|x| gio::content_type_get_mime_type(&x))
-                        {
-                            let hidden =
-                                if info.has_attribute(gio::FILE_ATTRIBUTE_STANDARD_IS_HIDDEN) {
-                                    info.is_hidden()
-                                } else {
-                                    false
-                                };
-
-                            // Filter out non-images types. The final decision if images are
-                            // supported/kept will later be done by glycin when starting to load the
-                            // images. Usually by inspecting the magic bytes.
-                            if content_type.starts_with("image/") && !hidden {
-                                let file = directory.child(info.name());
-                                let entry =
-                                    Entry::new(file, Some(info), &mut collation_key_cache).await;
-                                new_files.insert(entry.file.uri(), entry);
-                            }
+                Ok(infos) if infos.is_empty() => break,
+                Ok(infos) => {
+                    for info in infos {
+                        // Filter out non-images types and hidden files. The final decision if
+                        // images are supported/kept will later be done by glycin when starting to
+                        // load the images. Usually by inspecting the magic bytes.
+                        if Self::is_visible_image(&info) {
+                            let file = directory.child(info.name());
+                            let mut sort = dir_entry.sort.clone();
+                            sort.push_back(glib::FilenameCollationKey::from(info.display_name()));
+                            let entry = Entry { sort, file };
+                            new_files.insert(entry.file.uri(), entry);
                         }
-                    } else {
-                        break;
                     }
                 }
             }
@@ -258,8 +273,11 @@ impl LpFileModel {
         {
             // Here we use a nested scope so that the mutable borrow only lasts as long as
             // we need it
+            let removed = imp.removed_uris.borrow();
+            new_files.retain(|uri, _| !removed.contains(uri));
+            drop(removed);
 
-            let mut files = self.imp().files.borrow_mut();
+            let mut files = imp.files.borrow_mut();
             for (uri, file) in files.iter() {
                 new_files.insert(uri.clone(), file.clone());
             }
@@ -278,7 +296,7 @@ impl LpFileModel {
     }
 
     pub fn directory(&self) -> Option<gio::File> {
-        self.imp().directory.get().cloned()
+        self.imp().directory.borrow().clone()
     }
 
     pub fn index_of(&self, file: &gio::File) -> Option<usize> {
@@ -337,7 +355,7 @@ impl LpFileModel {
             .borrow()
             .iter()
             .skip(index.saturating_sub(n))
-            .take(2 * n + 1 - reduce)
+            .take(n.saturating_mul(2).saturating_add(1).saturating_sub(reduce))
             .map(|(k, v)| (k.clone(), v.file.clone()))
             .collect())
     }
@@ -358,10 +376,12 @@ impl LpFileModel {
     }
 
     pub fn remove(&self, file: &gio::File) -> Option<gio::File> {
+        let uri = file.uri();
+        self.mark_removed(&uri);
         self.imp()
             .files
             .borrow_mut()
-            .shift_remove(&file.uri())
+            .shift_remove(&uri)
             .map(|x| x.file)
     }
 
@@ -370,23 +390,84 @@ impl LpFileModel {
         files.sort_by(|_, x, _, y| x.sort.cmp(&y.sort));
     }
 
-    /// Determines if a file is added
-    fn is_image(info: &gio::FileInfo) -> bool {
-        info.content_type()
-            .map(|t| t.to_string())
-            .filter(|t| t.starts_with("image/"))
-            .is_some()
+    /// Insert a single entry into an already-sorted `IndexMap`
+    fn insert_sorted(files: &mut IndexMap<GString, Entry>, uri: GString, entry: Entry) -> bool {
+        if let Some(existing) = files.get_mut(&uri) {
+            if existing.sort == entry.sort {
+                *existing = entry;
+            } else {
+                files.shift_remove(&uri);
+                let idx = files.partition_point(|_, x| x.sort < entry.sort);
+                files.shift_insert(idx, uri, entry);
+            }
+            false
+        } else {
+            let idx = files.partition_point(|_, x| x.sort < entry.sort);
+            files.shift_insert(idx, uri, entry);
+            true
+        }
     }
 
-    fn is_image_file(file: &gio::File) -> bool {
-        let Ok(info) =
-            util::query_attributes(file, vec![gio::FILE_ATTRIBUTE_STANDARD_CONTENT_TYPE])
-        else {
-            tracing::warn!("Could not query file info: {}", file.uri());
+    /// Determines if a `FileInfo` represents a visible image file
+    fn is_visible_image(info: &gio::FileInfo) -> bool {
+        // GVfs smb does not provide a CONTENT_TYPE if the content type is
+        // ambiguous. This happens for png/apng. Since we
+        // only need to know if something is probably an
+        // image, we can use the FAST_CONTENT_TYPE in these cases.
+        let content_type = info.attribute_string(gio::FILE_ATTRIBUTE_STANDARD_FAST_CONTENT_TYPE);
+        let Some(mime_type) = content_type.and_then(|x| gio::content_type_get_mime_type(&x)) else {
             return false;
         };
+        let hidden = if info.has_attribute(gio::FILE_ATTRIBUTE_STANDARD_IS_HIDDEN) {
+            info.is_hidden()
+        } else {
+            false
+        };
 
-        Self::is_image(&info)
+        mime_type.starts_with("image/") && !hidden
+    }
+
+    async fn query_visible_image_info(file: &gio::File) -> Option<gio::FileInfo> {
+        let info = util::query_attributes_future(
+            file,
+            vec![
+                gio::FILE_ATTRIBUTE_STANDARD_FAST_CONTENT_TYPE,
+                gio::FILE_ATTRIBUTE_STANDARD_IS_HIDDEN,
+                gio::FILE_ATTRIBUTE_STANDARD_DISPLAY_NAME,
+            ],
+        )
+        .await
+        .inspect_err(|err| tracing::warn!("Could not query file info '{}': {err}", file.uri()))
+        .ok()?;
+
+        Self::is_visible_image(&info).then_some(info)
+    }
+
+    fn mark_removed(&self, uri: &GString) {
+        let imp = self.imp();
+        let mut gens = imp.uri_generations.borrow_mut();
+        let next_gen = gens.get(uri).copied().unwrap_or(0).wrapping_add(1);
+        gens.insert(uri.clone(), next_gen);
+        drop(gens);
+
+        if imp.loading_directory.get() > 0 {
+            imp.removed_uris.borrow_mut().insert(uri.clone());
+        }
+    }
+
+    fn mark_added(&self, uri: &GString) -> u64 {
+        let imp = self.imp();
+        if imp.loading_directory.get() > 0 {
+            imp.removed_uris.borrow_mut().remove(uri);
+        }
+        let mut gens = imp.uri_generations.borrow_mut();
+        let next_gen = gens.get(uri).copied().unwrap_or(0).wrapping_add(1);
+        gens.insert(uri.clone(), next_gen);
+        next_gen
+    }
+
+    fn is_current_generation(&self, uri: &GString, generation: u64) -> bool {
+        self.imp().uri_generations.borrow().get(uri).copied() == Some(generation)
     }
 
     /// Signal that notifies about added/removed files
@@ -410,17 +491,15 @@ impl LpFileModel {
         self.emit_by_name::<()>("changed", &[&file_event.to_variant()]);
     }
 
-    /// Insert a file
-    async fn insert(&self, file: gio::File) -> bool {
-        let obj = self.clone();
-        let entry = Entry::new(file.clone(), None, &mut Default::default()).await;
-        let mut files = obj.imp().files.borrow_mut();
-        let changed = files.insert(file.uri(), entry).is_none();
-        if changed {
-            Self::sort(&mut files);
-            drop(files);
+    /// Insert a file into the sorted map using binary search
+    async fn insert(&self, file: gio::File, info: Option<gio::FileInfo>, generation: u64) -> bool {
+        let uri = file.uri();
+        let entry = Entry::new(file, info, &mut Default::default()).await;
+        if !self.is_current_generation(&uri, generation) {
+            return false;
         }
-        changed
+        let mut files = self.imp().files.borrow_mut();
+        Self::insert_sorted(&mut files, uri, entry)
     }
 
     fn file_monitor_cb(
@@ -433,14 +512,15 @@ impl LpFileModel {
         match event {
             gio::FileMonitorEvent::Created
             | gio::FileMonitorEvent::MovedIn
-            | gio::FileMonitorEvent::ChangesDoneHint
-                if Self::is_image_file(file_a) =>
-            {
-                // ^^^^
+            | gio::FileMonitorEvent::ChangesDoneHint => {
                 // Changing file content could theoretically make it an image
                 // by adding a magic byte
+                let is_changes_done_hint = matches!(event, gio::FileMonitorEvent::ChangesDoneHint);
+                if is_changes_done_hint && self.contains_file(file_a) {
+                    return;
+                }
 
-                tracing::debug!("File added: {uri_a}");
+                let generation = self.mark_added(&uri_a);
 
                 glib::spawn_future_local(glib::clone!(
                     #[strong(rename_to=obj)]
@@ -448,8 +528,19 @@ impl LpFileModel {
                     #[strong]
                     file_a,
                     async move {
-                        let changed = obj.insert(file_a.clone()).await;
+                        let Some(info) = Self::query_visible_image_info(&file_a).await else {
+                            return;
+                        };
+                        if !obj.is_current_generation(&uri_a, generation) {
+                            return;
+                        }
+                        if is_changes_done_hint && obj.contains_file(&file_a) {
+                            return;
+                        }
+
+                        let changed = obj.insert(file_a, Some(info), generation).await;
                         if changed {
+                            tracing::debug!("File added: {uri_a}");
                             obj.emmit_changed(&FileEvent::New(uri_a.to_string()));
                         }
                     }
@@ -458,44 +549,62 @@ impl LpFileModel {
             gio::FileMonitorEvent::Deleted
             | gio::FileMonitorEvent::MovedOut
             | gio::FileMonitorEvent::Unmounted => {
-                tracing::debug!("File removed: {}", file_a.uri());
+                tracing::debug!("File removed: {uri_a}");
+                self.mark_removed(&uri_a);
                 let removed = self
                     .imp()
                     .files
                     .borrow_mut()
-                    .shift_remove(&file_a.uri())
+                    .shift_remove(&uri_a)
                     .is_some();
                 if removed {
-                    self.emmit_changed(&FileEvent::Removed(file_a.uri().to_string()));
+                    self.emmit_changed(&FileEvent::Removed(uri_a.to_string()));
                 }
             }
             gio::FileMonitorEvent::Renamed => {
                 if let Some(file_b) = file_b {
-                    {
-                        let uri_b = file_b.uri();
-                        tracing::debug!("File moved from '{uri_a}' to '{uri_b}'");
-                        let mut changed =
-                            self.imp().files.borrow_mut().shift_remove(&uri_a).is_some();
+                    let uri_b = file_b.uri();
+                    tracing::debug!("File moved from '{uri_a}' to '{uri_b}'");
+                    self.mark_removed(&uri_a);
+                    let removed_a = self
+                        .imp()
+                        .files
+                        .borrow_mut()
+                        .shift_remove(&uri_a)
+                        .is_some();
+                    let gen_b = self.mark_added(&uri_b);
 
-                        if Self::is_image_file(file_b) {
-                            glib::spawn_future_local(glib::clone!(
-                                #[strong(rename_to=obj)]
-                                self,
-                                #[strong]
-                                file_b,
-                                async move {
-                                    changed |= obj.insert(file_b.clone()).await;
+                    glib::spawn_future_local(glib::clone!(
+                        #[strong(rename_to=obj)]
+                        self,
+                        #[strong]
+                        file_b,
+                        async move {
+                            let info_b = Self::query_visible_image_info(&file_b).await;
+                            if !obj.is_current_generation(&uri_b, gen_b) {
+                                if removed_a {
+                                    obj.emmit_changed(&FileEvent::Removed(uri_a.to_string()));
+                                }
+                                return;
+                            }
 
-                                    if changed {
+                            if let Some(info_b) = info_b {
+                                let inserted_b = obj.insert(file_b, Some(info_b), gen_b).await;
+                                if obj.is_current_generation(&uri_b, gen_b) {
+                                    if removed_a || inserted_b {
                                         obj.emmit_changed(&FileEvent::Moved(
                                             uri_a.to_string(),
                                             uri_b.to_string(),
                                         ));
                                     }
+                                } else if removed_a {
+                                    obj.emmit_changed(&FileEvent::Removed(uri_a.to_string()));
                                 }
-                            ));
+                            } else if removed_a {
+                                obj.emmit_changed(&FileEvent::Removed(uri_a.to_string()));
+                            }
                         }
-                    }
+                    ));
                 }
             }
             _ => {}

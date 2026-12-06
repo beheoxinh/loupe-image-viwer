@@ -20,6 +20,7 @@
 //!
 //! This widget also handles showing the context menu.
 
+use std::cell::RefCell;
 use std::time::Duration;
 
 use adw::subclass::prelude::*;
@@ -68,6 +69,8 @@ mod imp {
         pub(super) right_click_gesture: TemplateChild<gtk::GestureClick>,
         #[template_child]
         pub(super) press_gesture: TemplateChild<gtk::GestureLongPress>,
+
+        pub(super) error_details: RefCell<String>,
     }
 
     #[glib::object_subclass]
@@ -140,7 +143,24 @@ mod imp {
                 #[weak]
                 obj,
                 move |_| {
-                    glib::spawn_future_local(async move { obj.show_error().await });
+                    if obj.image().is_error() {
+                        obj.show_error();
+                    } else if !obj.image().is_loaded() {
+                        obj.imp()
+                            .stack
+                            .set_visible_child(&*obj.imp().spinner_page);
+                    }
+                }
+            ));
+
+            self.error_more_info.connect_clicked(clone!(
+                #[weak]
+                obj,
+                move |_| {
+                    if let Some(root) = obj.root() {
+                        let details = obj.imp().error_details.borrow().clone();
+                        LpErrorDetails::new(&root, &details, ErrorType::Loader);
+                    }
                 }
             ));
 
@@ -166,7 +186,7 @@ mod imp {
 glib::wrapper! {
     pub struct LpImagePage(ObjectSubclass<imp::LpImagePage>)
         @extends gtk::Widget, adw::Bin,
-        @implements gtk::Buildable, gtk::ConstraintTarget, gtk::Orientable, gtk::Accessible;
+        @implements gtk::Buildable, gtk::ConstraintTarget, gtk::Accessible;
 }
 
 impl LpImagePage {
@@ -190,7 +210,10 @@ impl LpImagePage {
     }
 
     pub fn file(&self) -> gio::File {
-        self.image().file().unwrap()
+        self.image().file().unwrap_or_else(|| {
+            tracing::error!("LpImagePage accessed without initialized file");
+            gio::File::for_uri("")
+        })
     }
 
     pub fn scrolled_window(&self) -> gtk::ScrolledWindow {
@@ -204,84 +227,79 @@ impl LpImagePage {
     pub fn show_popover_at(&self, x: f64, y: f64) {
         let imp = self.imp();
 
-        let rect = gdk::Rectangle::new(x as i32, y as i32, 0, 0);
+        let point = imp
+            .image
+            .compute_point(
+                &*imp.image_stack_page,
+                &graphene::Point::new(x as f32, y as f32),
+            )
+            .unwrap_or_else(|| graphene::Point::new(x as f32, y as f32));
+
+        let rect = gdk::Rectangle::new(point.x().round() as i32, point.y().round() as i32, 0, 0);
 
         imp.popover.set_pointing_to(Some(&rect));
         imp.popover.popup();
     }
 
-    pub async fn show_error(&self) {
+    pub fn show_error(&self) {
         let imp = self.imp();
         let image = self.image();
 
         if let Some(error) = image.specific_error() {
-            let details;
-            let description;
-
-            match error {
-                DecoderError::NoLoadersConfigured(err) => {
+            let (description, details) = match error {
+                DecoderError::NoLoadersConfigured(err) => (
                     // Translators: {} is replaced with a version number
-                    description = gettext_f(
+                    gettext_f(
                         "No image loaders available. Maybe the “glycin-loaders” package with compatibility version “{}” is not installed.",
                         [format!("{}+", glycin::COMPAT_VERSION)],
-                    );
-
-                    details = err.to_string();
-                }
+                    ),
+                    err.to_string(),
+                ),
                 DecoderError::UnsupportedFormat(mime_type, err) => {
                     let content_type =
                         gio::content_type_from_mime_type(&mime_type).unwrap_or_default();
                     let mime_type_description =
                         gio::content_type_get_description(&content_type).to_string();
 
-                    description =
-                        if glycin::Loader::DEFAULT_MIME_TYPES.contains(&mime_type.as_str()) {
-                            // Translators: The first occurance of {} is replace with a description
-                            // of the format and the second with an id
-                            // (mime-type) of the format.
-                            gettext_f(
-                                "The image format “{} ({})” is known but not installed.",
-                                [&mime_type_description, &mime_type],
-                            )
-                        } else {
-                            // Translators: The first occurance of {} is replace with a description
-                            // of the format and the second with an id
-                            // (mime-type) of the format.
-                            gettext_f(
-                                "Unknown image format “{} ({}).”",
-                                [&mime_type_description, &mime_type],
-                            )
-                        };
+                    let desc = if glycin::Loader::DEFAULT_MIME_TYPES.contains(&mime_type.as_str()) {
+                        // Translators: The first occurance of {} is replace with a description
+                        // of the format and the second with an id
+                        // (mime-type) of the format.
+                        gettext_f(
+                            "The image format “{} ({})” is known but not installed.",
+                            [&mime_type_description, &mime_type],
+                        )
+                    } else {
+                        // Translators: The first occurance of {} is replace with a description
+                        // of the format and the second with an id
+                        // (mime-type) of the format.
+                        gettext_f(
+                            "Unknown image format “{} ({}).”",
+                            [&mime_type_description, &mime_type],
+                        )
+                    };
 
-                    details = err.to_string();
+                    (desc, err.to_string())
                 }
-                DecoderError::OutOfMemory(err) => {
-                    description =
-                        gettext("There is not enough free memory available to load this image.");
-                    details = err.to_string();
-                }
-                DecoderError::ImageSource(glib_err, err) => {
+                DecoderError::OutOfMemory(err) => (
+                    gettext("There is not enough free memory available to load this image."),
+                    err.to_string(),
+                ),
+                DecoderError::ImageSource(glib_err, err) => (
                     // Translators: The first occurance of {} is replace with a
                     // translated, more detailled error message.
-                    description =
-                        gettext_f("Failed to load image file: {}", [&glib_err.to_string()]);
-                    details = err.to_string();
-                }
-                DecoderError::Generic(err) => {
-                    description = gettext(
+                    gettext_f("Failed to load image file: {}", [&glib_err.to_string()]),
+                    err.to_string(),
+                ),
+                DecoderError::Generic(err) => (
+                    gettext(
                         "Either the image file is corrupted or it contains unsupported elements.",
-                    );
-                    details = err.to_string();
-                }
-            }
+                    ),
+                    err.to_string(),
+                ),
+            };
 
-            imp.error_more_info.connect_clicked(glib::clone!(
-                #[weak(rename_to = obj)]
-                self,
-                move |_| {
-                    LpErrorDetails::new(&obj.root().unwrap(), &details, ErrorType::Loader);
-                }
-            ));
+            *imp.error_details.borrow_mut() = details;
 
             imp.error_page.set_description(Some(&description));
 

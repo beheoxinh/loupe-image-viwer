@@ -89,13 +89,17 @@ mod imp {
             // winning, so `edit.css` is re-registered one step above the user
             // priority. Only `edit.css` is re-registered, not the whole
             // stylesheet, so the rest of the app keeps the normal cascade.
-            let provider = gtk::CssProvider::new();
-            provider.load_from_resource("/org/gnome/Loupe/edit.css");
-            gtk::style_context_add_provider_for_display(
-                &gdk::Display::default().expect("A display is required to start a GTK application"),
-                &provider,
-                gtk::STYLE_PROVIDER_PRIORITY_USER + 1,
-            );
+            if let Some(display) = gdk::Display::default() {
+                let provider = gtk::CssProvider::new();
+                provider.load_from_resource("/org/gnome/Loupe/edit.css");
+                gtk::style_context_add_provider_for_display(
+                    &display,
+                    &provider,
+                    gtk::STYLE_PROVIDER_PRIORITY_USER + 1,
+                );
+            } else {
+                tracing::warn!("No default GDK display found; skipping edit.css registration");
+            }
 
             LpShyBin::ensure_type();
             gtk::Window::set_default_icon_name(config::APP_ID);
@@ -114,6 +118,7 @@ mod imp {
             let application = self.obj();
             let win = LpWindow::new(&*application);
             win.image_view().set_images_from_files(files.to_vec());
+            win.present();
         }
     }
 
@@ -183,6 +188,15 @@ impl LpApplication {
 
     /// Show the application preferences, including the external editor choice.
     pub fn show_preferences(&self) {
+        let active_window = self.active_window();
+        if active_window
+            .as_ref()
+            .and_then(|w| w.downcast_ref::<adw::ApplicationWindow>())
+            .is_some_and(|w| w.visible_dialog().is_some())
+        {
+            return;
+        }
+
         let settings = self.settings();
 
         let names = gtk::StringList::new(&[]);
@@ -232,14 +246,16 @@ impl LpApplication {
             let Some(id) = app.id() else {
                 continue;
             };
-            if id.as_str() == config::APP_ID || !seen_ids.insert(id.to_string()) {
+            let base_id = id.strip_suffix(".desktop").unwrap_or(id.as_str());
+            if base_id == config::APP_ID || !seen_ids.insert(id.to_string()) {
                 continue;
             }
             if !(app.supports_files() || app.supports_uris()) {
                 continue;
             }
 
-            let categories = gio_unix::DesktopAppInfo::new(id.as_str())
+            let categories = app
+                .downcast_ref::<gio_unix::DesktopAppInfo>()
                 .and_then(|info| info.categories())
                 .map(|categories| categories.to_lowercase())
                 .unwrap_or_default();
@@ -310,10 +326,16 @@ impl LpApplication {
         }
 
         let current = settings.string("external-editor");
-        let selected = app_ids
-            .iter()
-            .position(|id| id.as_str() == current.as_str())
-            .unwrap_or(0) as u32;
+        let selected =
+            if let Some(pos) = app_ids.iter().position(|id| id.as_str() == current.as_str()) {
+                pos as u32
+            } else if !current.is_empty() {
+                names.append(&gettext_f("{} (Not installed)", [current.as_str()]));
+                app_ids.push(current.to_string());
+                (app_ids.len() - 1) as u32
+            } else {
+                0
+            };
 
         let row = adw::ComboRow::new();
         row.set_title(&gettext("Image Editor"));
@@ -363,7 +385,7 @@ impl LpApplication {
         let dialog = adw::PreferencesDialog::new();
         dialog.set_title(&gettext("Preferences"));
         dialog.add(&page);
-        dialog.present(self.active_window().as_ref());
+        dialog.present(active_window.as_ref());
     }
 
     pub fn show_help(&self) {

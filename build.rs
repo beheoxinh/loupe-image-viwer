@@ -22,14 +22,19 @@ fn walk(dir: &str) -> Vec<String> {
         return found;
     };
     for entry in entries.flatten() {
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with('.'))
+        {
+            continue;
+        }
         let path = entry.path();
         let Some(path) = path.to_str() else {
             continue;
         };
-        if path.starts_with('.') {
-            continue;
-        }
         if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            found.push(path.to_owned());
             found.extend(walk(path));
         } else {
             found.push(path.to_owned());

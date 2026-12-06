@@ -23,6 +23,7 @@
 use gettextrs::gettext;
 
 use crate::config;
+use crate::deps::*;
 
 pub async fn dialog() -> adw::AboutDialog {
     // Builders are a pattern that allow you to create
@@ -34,7 +35,7 @@ pub async fn dialog() -> adw::AboutDialog {
         .version(config::VERSION)
         .developer_name(gettext("The GNOME Project"))
         .website("https://apps.gnome.org/Loupe/")
-        .issue_url("https://gitlab.gnome.org/GNOME/loupe/-/issues/")
+        .issue_url("https://gitlab.gnome.org/GNOME/loupe/-/work_items")
         .support_url("https://discourse.gnome.org/tag/loupe")
         .developers([
             "Christopher Davis <christopherdavis@gnome.org>",
@@ -43,7 +44,7 @@ pub async fn dialog() -> adw::AboutDialog {
         .designers(["Allan Day", "Jakub Steiner", "Tobias Bernard"])
         // Translators: Replace "translator-credits" with your names, one name per line
         .translator_credits(gettext("translator-credits"))
-        .copyright(gettext("Copyright © 2020–2024 Christopher Davis et al."))
+        .copyright(gettext("Copyright © 2020–2026 Christopher Davis et al."))
         .license_type(gtk::License::Gpl30)
         .debug_info(debug_info().await)
         .build()
@@ -57,9 +58,11 @@ fn etc() -> std::path::PathBuf {
     }
 }
 
-fn os_release() -> String {
+async fn os_release() -> String {
     let os_release = etc().join("os-release");
-    std::fs::read_to_string(os_release).unwrap_or_default()
+    gio::spawn_blocking(move || std::fs::read_to_string(os_release).unwrap_or_default())
+        .await
+        .unwrap_or_default()
 }
 
 async fn debug_info() -> String {
@@ -71,7 +74,7 @@ async fn debug_info() -> String {
             ashpd::is_sandboxed(),
             std::env::var("container").unwrap_or_default()
         ),
-        format!("\n##### OS Information\n```\n{}\n```", os_release()),
+        format!("\n##### OS Information\n```\n{}\n```", os_release().await),
     ]
     .join("\n")
 }

@@ -12,7 +12,7 @@
   <project_group>GNOME</project_group>
   <summary>View and edit images</summary>
   <description>
-    <p>Explore images, view their metadata, and make quick edits by cropping, rotating, or flipping them.</p>
+    <p>Explore images, view their metadata, and edit them by drawing, annotating, applying filters, cropping, rotating, or flipping.</p>
   </description>
   <url type="homepage">https://apps.gnome.org/Loupe/</url>
   <url type="bugtracker">https://gitlab.gnome.org/GNOME/loupe/-/work_items</url>

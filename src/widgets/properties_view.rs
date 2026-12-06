@@ -18,14 +18,17 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 
 use adw::prelude::*;
 use adw::subclass::prelude::*;
 use glib::Properties;
 use gtk::CompositeTemplate;
+use gufo::common::orientation::Rotation;
+use gufo::common::physical_dimension::{self, PhysicalDimensionUnit};
 
 use crate::deps::*;
+use crate::metadata::Metadata;
 use crate::util::gettext::*;
 use crate::util::root::ParentWindow;
 use crate::util::{self};
@@ -34,8 +37,6 @@ use crate::widgets::image::LpImage;
 const FALLBACK: &str = "–";
 
 mod imp {
-    use gufo::common::physical_dimension::PhysicalDimensionUnit;
-
     use super::*;
 
     #[derive(Debug, Default, CompositeTemplate, Properties)]
@@ -45,6 +46,7 @@ mod imp {
         #[property(nullable, set = Self::set_image, get)]
         image: RefCell<Option<LpImage>>,
         image_signals: OnceCell<glib::SignalGroup>,
+        folder_query_id: Cell<u64>,
 
         #[template_child]
         folder: TemplateChild<adw::ActionRow>,
@@ -197,35 +199,134 @@ mod imp {
                 .get_or_init(glib::SignalGroup::new::<LpImage>)
         }
 
+        fn path_parent_name(path: &std::path::Path) -> Option<String> {
+            let parent = path.parent()?;
+            if parent.as_os_str().is_empty() {
+                return None;
+            }
+            Some(
+                parent
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| parent.to_string_lossy().into_owned()),
+            )
+        }
+
+        fn reset(&self) {
+            let obj = self.obj();
+            self.folder_query_id
+                .set(self.folder_query_id.get().wrapping_add(1));
+
+            obj.action_set_enabled("properties.open-folder", false);
+            obj.action_set_enabled("properties.copy-location", false);
+            obj.action_set_enabled("properties.open-location", false);
+
+            for row in [
+                &self.folder,
+                &self.uri,
+                &self.image_size,
+                &self.physical_size,
+                &self.pixel_density,
+                &self.image_format,
+                &self.file_size,
+                &self.file_created,
+                &self.file_modified,
+                &self.location,
+                &self.originally_created,
+                &self.creator,
+                &self.rights,
+                &self.user_comment,
+                &self.aperture,
+                &self.exposure,
+                &self.iso,
+                &self.focal_length,
+                &self.maker_model,
+                &self.lens,
+                &self.software,
+                &self.icc_profile,
+                &self.cicp,
+            ] {
+                Self::update_row(row, None::<&str>);
+            }
+
+            self.dates.set_visible(false);
+            self.details.set_visible(false);
+        }
+
         fn update(&self) {
             let obj = self.obj();
 
             let Some(image) = obj.image() else {
+                self.reset();
                 return;
             };
             let Some(file) = image.file() else {
+                self.reset();
                 return;
             };
 
             let metadata = image.metadata();
+            let query_id = self.folder_query_id.get().wrapping_add(1);
+            self.folder_query_id.set(query_id);
 
-            // Folder
-            let parent = metadata
-                .host_path()
-                .or_else(|| file.path())
-                .as_ref()
-                .and_then(|x| x.parent())
-                .and_then(|p| util::get_file_display_name(&gio::File::for_path(p)));
-            let has_folder = Self::update_row(&self.folder, parent);
+            // Folder & URI
             // The portal only supports opening folders of files that have a path
             obj.action_set_enabled("properties.open-folder", file.path().is_some());
-            // Only show URI if now folder available
-            let uri = if !has_folder {
-                image.file().map(|x| x.uri())
+            if let Some(host_path) = metadata.host_path() {
+                let parent = Self::path_parent_name(&host_path);
+                let has_folder = Self::update_row(&self.folder, parent);
+                let uri = (!has_folder).then(|| file.uri());
+                Self::update_row(&self.uri, uri);
+            } else if let Some(parent_file) = file.parent() {
+                let immediate_folder = file.path().as_deref().and_then(Self::path_parent_name);
+                Self::update_row(&self.folder, immediate_folder);
+                Self::update_row(&self.uri, None::<&str>);
+
+                let image_weak = image.downgrade();
+                let file_clone = file.clone();
+                glib::spawn_future_local(glib::clone!(
+                    #[weak]
+                    obj,
+                    async move {
+                        let display_name = parent_file
+                            .query_info_future(
+                                gio::FILE_ATTRIBUTE_STANDARD_DISPLAY_NAME,
+                                gio::FileQueryInfoFlags::NONE,
+                                glib::Priority::DEFAULT,
+                            )
+                            .await
+                            .ok()
+                            .map(|info| info.display_name());
+
+                        let imp = obj.imp();
+                        if imp.folder_query_id.get() != query_id {
+                            return;
+                        }
+                        let Some(expected_image) = image_weak.upgrade() else {
+                            return;
+                        };
+                        let Some(current_image) = obj.image() else {
+                            return;
+                        };
+                        if current_image != expected_image
+                            || current_image.file().as_ref() != Some(&file_clone)
+                        {
+                            return;
+                        }
+
+                        let has_folder = Self::update_row(&imp.folder, display_name);
+                        let uri = (!has_folder).then(|| file_clone.uri());
+                        Self::update_row(&imp.uri, uri);
+                    }
+                ));
             } else {
-                None
-            };
-            Self::update_row(&self.uri, uri);
+                Self::update_row(&self.folder, None::<&str>);
+                Self::update_row(&self.uri, Some(file.uri()));
+            }
+
+            let has_gps = metadata.gps_location().is_some();
+            obj.action_set_enabled("properties.copy-location", has_gps);
+            obj.action_set_enabled("properties.open-location", has_gps);
 
             // Image info
             Self::update_row(&self.image_size, self.image_size());
@@ -279,9 +380,14 @@ mod imp {
 
         fn format_name(&self) -> Option<String> {
             let image = self.image.borrow();
-            let metadata = image.as_ref()?.metadata();
+            let image = image.as_ref()?;
+            let metadata = image.metadata();
 
-            let mut format = metadata.format_name().unwrap_or(gettext("Unknown"));
+            let mut format = match metadata.format_name() {
+                Some(name) => name,
+                None if image.is_loaded() || image.is_error() => gettext("Unknown"),
+                None => return None,
+            };
 
             if metadata.alpha_channel().unwrap_or(false) {
                 // Translators: Addition of image being transparent to format name
@@ -301,12 +407,38 @@ mod imp {
             Some(format)
         }
 
+        fn oriented_pixel_density(metadata: &Metadata) -> Option<physical_dimension::PixelDensity> {
+            let pixel_density = metadata.pixel_density()?;
+            let dpi = pixel_density.dpi();
+            let x = dpi.x().value();
+            let y = dpi.y().value();
+            if !x.is_finite() || !y.is_finite() || x <= 0.0 || y <= 0.0 {
+                return None;
+            }
+            if matches!(
+                metadata.orientation().rotate(),
+                Rotation::_90 | Rotation::_270
+            ) {
+                Some(physical_dimension::PixelDensity::new(
+                    pixel_density.y(),
+                    pixel_density.x(),
+                ))
+            } else {
+                Some(pixel_density)
+            }
+        }
+
         fn image_size(&self) -> Option<String> {
             let obj = self.obj();
             let image = obj.image()?;
-            let physical_size = image.metadata().physical_size();
+            let has_valid_physical_size = image.metadata().physical_size().is_some_and(|ps| {
+                ps.x.value().is_finite()
+                    && ps.y.value().is_finite()
+                    && ps.x.value() > 0.0
+                    && ps.y.value() > 0.0
+            });
 
-            if physical_size.is_none() {
+            if !has_valid_physical_size {
                 let (width, height) = image.image_size();
                 if width > 0 && height > 0 {
                     Some(
@@ -328,6 +460,9 @@ mod imp {
             let obj = self.obj();
             let image = obj.image()?;
             let (width, height) = image.image_size();
+            if width <= 0 || height <= 0 {
+                return None;
+            }
             let metadata = image.metadata();
 
             let default_unit = if util::locale_uses_inch() {
@@ -336,12 +471,32 @@ mod imp {
                 PhysicalDimensionUnit::Centimeter
             };
 
-            let physical_size = metadata.physical_size().or_else(|| {
-                metadata.pixel_density().map(|x| {
-                    x.physical_size(width as u32, height as u32)
-                        .convert(default_unit)
+            let physical_size = metadata
+                .physical_size()
+                .map(|ps| {
+                    if matches!(
+                        metadata.orientation().rotate(),
+                        Rotation::_90 | Rotation::_270
+                    ) {
+                        physical_dimension::PhysicalSize::new(ps.y, ps.x)
+                    } else {
+                        ps
+                    }
                 })
-            })?;
+                .or_else(|| {
+                    Self::oriented_pixel_density(&metadata).map(|x| {
+                        x.physical_size(width as u32, height as u32)
+                            .convert(default_unit)
+                    })
+                })?;
+
+            if !physical_size.x.value().is_finite()
+                || !physical_size.y.value().is_finite()
+                || physical_size.x.value() <= 0.0
+                || physical_size.y.value() <= 0.0
+            {
+                return None;
+            }
 
             const ROUND: f64 = 100.;
             let x = (physical_size.x.value() * ROUND).round() / ROUND;
@@ -370,7 +525,7 @@ mod imp {
                         gettext("\u{202F}pc")
                     }
                     PhysicalDimensionUnit::Point => {
-                        // Translators: Shorthand for pica (unit)
+                        // Translators: Shorthand for point (unit)
                         gettext("\u{202F}pt")
                     }
                     x => x.shorthand().to_string(),
@@ -393,7 +548,7 @@ mod imp {
             let obj = self.obj();
             let image = obj.image()?;
             let metadata = image.metadata();
-            let pixel_density = metadata.pixel_density()?.dpi();
+            let pixel_density = Self::oriented_pixel_density(&metadata)?.dpi();
 
             const ROUND: f64 = 10.;
             let x = (pixel_density.x().value() * ROUND).round() / ROUND;

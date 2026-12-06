@@ -21,7 +21,7 @@
         <attribute name="action">win.edit</attribute>
       </item>
       <item>
-        <attribute name="label" translatable="yes">Edit with External _Tool</attribute>
+        <attribute name="label" translatable="yes">Edit in External _App</attribute>
         <attribute name="action">win.edit-external</attribute>
       </item>
       <item>
@@ -150,7 +150,7 @@
                   <object class="GtkButton">
                     <property name="action-name">win.edit-external</property>
                     <property name="icon-name">applications-graphics-symbolic</property>
-                    <property name="tooltip-text" translatable="yes">Edit with External Tool</property>
+                    <property name="tooltip-text" translatable="yes">Edit in External App</property>
                   </object>
                 </child>
                 <child>

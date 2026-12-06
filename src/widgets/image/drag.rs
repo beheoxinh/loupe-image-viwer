@@ -25,12 +25,21 @@ impl LpImage {
         Some(gdk::ContentProvider::for_value(&list.to_value()))
     }
 
-    /// Returns a thumbnail of the displated image
+    /// Returns a thumbnail of the displayed image
     pub fn thumbnail(&self) -> Option<gdk::Paintable> {
         let imp = self.imp();
 
         let (width, height) = self.image_size();
         let long_side = i32::max(width, height);
+        if long_side <= 0 {
+            return None;
+        }
+
+        let frame_buffer = imp.active_frame_buffer();
+        if frame_buffer.is_empty() {
+            return None;
+        }
+
         let orientation = self.metadata().orientation();
 
         let scale = f32::min(1., THUMBNAIL_SIZE / long_side as f32);
@@ -44,14 +53,12 @@ impl LpImage {
 
         imp.snapshot_rotate_mirror(
             &snapshot,
-            -(orientation.rotate().degrees() as f32),
+            orientation.rotate().degrees() as f64,
             orientation.mirror(),
             scale as f64,
         );
 
-        imp.frame_buffer
-            .load()
-            .add_to_snapshot(&snapshot, scale as f64, &render_options);
+        frame_buffer.add_to_snapshot(&snapshot, scale as f64, &render_options);
 
         snapshot.to_paintable(None)
     }

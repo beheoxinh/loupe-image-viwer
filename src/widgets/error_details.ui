@@ -34,6 +34,7 @@
                 <child>
                   <object class="GtkScrolledWindow">
                     <property name="vexpand">true</property>
+                    <property name="min-content-height">200</property>
                     <property name="overflow">hidden</property>
                     <style>
                       <class name="card" />
@@ -41,6 +42,7 @@
                     <child>
                       <object class="GtkTextView" id="message">
                         <property name="editable">false</property>
+                        <property name="cursor-visible">false</property>
                         <property name="wrap-mode">word-char</property>
                         <style>
                           <class name="error-message" />

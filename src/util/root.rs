@@ -17,7 +17,7 @@
 
 use gtk::prelude::*;
 
-use crate::widgets::{LpEditWindow, LpWindow};
+use crate::widgets::LpWindow;
 
 pub trait ParentWindow: WidgetExt {
     #[track_caller]
@@ -68,15 +68,6 @@ pub trait ParentWindow: WidgetExt {
     #[track_caller]
     fn window_show_error(&self, stub: &str, details: &str, error_type: super::ErrorType) {
         self.window_inspect(|w| w.show_error(stub, details, error_type));
-    }
-
-    fn edit_window(&self) -> LpEditWindow {
-        let parent = self.parent().unwrap();
-
-        parent
-            .clone()
-            .downcast()
-            .unwrap_or_else(|_| parent.edit_window())
     }
 }
 

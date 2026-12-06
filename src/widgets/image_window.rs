@@ -37,6 +37,7 @@ use adw::prelude::*;
 use adw::subclass::prelude::*;
 use adw::{glib, gtk};
 use gtk::Widget;
+use strum::IntoEnumIterator;
 
 use crate::application::LpApplication;
 use crate::config;
@@ -45,7 +46,7 @@ use crate::util::Direction;
 use crate::util::gettext::*;
 use crate::util::root::ParentWindow;
 use crate::widgets::window::ActionPartGlobal;
-use crate::widgets::{LpDragOverlay, LpImage, LpImageView, LpPropertiesView};
+use crate::widgets::{LpDragOverlay, LpImage, LpImageView, LpPropertiesView, LpWindow};
 
 /// Animation duration for showing overlay buttons in milliseconds
 const SHOW_CONTROLS_ANIMATION_DURATION: u32 = 200;
@@ -111,6 +112,11 @@ mod imp {
         pub(super) show_controls_animation: OnceCell<adw::TimedAnimation>,
         pub(super) hide_controls_animation: OnceCell<adw::TimedAnimation>,
         pub(super) hide_controls_timeout: RefCell<Option<glib::SourceId>>,
+
+        pub(super) window_signals: OnceCell<glib::SignalGroup>,
+        pub(super) actions_disabled_while_unmapped: Cell<bool>,
+        pub(super) pick_file_busy: Cell<bool>,
+        pub(super) external_editor_busy: Cell<bool>,
     }
 
     #[glib::object_subclass]
@@ -132,11 +138,9 @@ mod imp {
     }
 
     #[glib::derived_properties]
-    impl ObjectImpl for LpImageWindow {}
-
-    impl WidgetImpl for LpImageWindow {
-        fn root(&self) {
-            self.parent_root();
+    impl ObjectImpl for LpImageWindow {
+        fn constructed(&self) {
+            self.parent_constructed();
 
             let obj = self.obj();
 
@@ -182,19 +186,10 @@ mod imp {
                 }
             ));
 
-            obj.on_current_page_changed();
-            obj.on_fullscreen_changed();
-
             self.image_view.connect_current_page_notify(glib::clone!(
                 #[weak]
                 obj,
                 move |_| obj.on_current_page_changed()
-            ));
-
-            obj.window().connect_fullscreened_notify(glib::clone!(
-                #[weak]
-                obj,
-                move |_| obj.on_fullscreen_changed()
             ));
 
             self.motion_controller.connect_motion(glib::clone!(
@@ -303,6 +298,10 @@ mod imp {
 
             obj.connect_is_showing_image_notify(|obj| {
                 obj.update_headerbar_style();
+                if !obj.is_showing_image() {
+                    obj.unschedule_hide_controls();
+                    obj.show_controls();
+                }
             });
 
             self.properties_button.connect_active_notify(glib::clone!(
@@ -313,30 +312,18 @@ mod imp {
                 }
             ));
 
-            // action win.previous status
             self.image_view
                 .connect_is_previous_available_notify(glib::clone!(
                     #[weak]
                     obj,
-                    move |_| {
-                        obj.action_set_enabled(
-                            &Action::Previous,
-                            obj.imp().image_view.is_previous_available(),
-                        );
-                    }
+                    move |_| obj.update_navigation_actions()
                 ));
 
-            // action win.next status
             self.image_view
                 .connect_is_next_available_notify(glib::clone!(
                     #[weak]
                     obj,
-                    move |_| {
-                        obj.action_set_enabled(
-                            &Action::Next,
-                            obj.imp().image_view.is_next_available(),
-                        );
-                    }
+                    move |_| obj.update_navigation_actions()
                 ));
 
             // Make widgets visible when the focus moves
@@ -361,17 +348,42 @@ mod imp {
                     }
                 ));
 
-            // Activate global shortcuts only if no dialog is open
-            obj.window().connect_visible_dialog_notify(glib::clone!(
-                #[weak]
-                obj,
-                move |_| obj.update_accel_status()
-            ));
-            obj.window().connect_is_active_notify(glib::clone!(
-                #[weak]
-                obj,
-                move |_| obj.update_accel_status()
-            ));
+            let window_signals = glib::SignalGroup::new::<LpWindow>();
+            window_signals.connect_closure(
+                "notify::fullscreened",
+                false,
+                glib::closure_local!(
+                    #[watch]
+                    obj,
+                    move |_: &LpWindow, _: &glib::ParamSpec| {
+                        obj.on_fullscreen_changed();
+                    }
+                ),
+            );
+            window_signals.connect_closure(
+                "notify::visible-dialog",
+                false,
+                glib::closure_local!(
+                    #[watch]
+                    obj,
+                    move |_: &LpWindow, _: &glib::ParamSpec| {
+                        obj.update_accel_status();
+                    }
+                ),
+            );
+            window_signals.connect_closure(
+                "notify::is-active",
+                false,
+                glib::closure_local!(
+                    #[watch]
+                    obj,
+                    move |_: &LpWindow, _: &glib::ParamSpec| {
+                        obj.update_accel_status();
+                    }
+                ),
+            );
+            let _ = self.window_signals.set(window_signals);
+
             obj.connect_unmap(|win| win.update_accel_status());
             obj.connect_map(|win| win.update_accel_status());
 
@@ -396,25 +408,12 @@ mod imp {
                 }
             ));
 
-            // For callbacks, you will want to reference the GTK docs on
-            // the relevant signal to see which parameters you need.
-            // In this case, we need only need the GValue,
-            // so we name it `value` then use `_` for the other spots.
             self.drop_target.connect_drop(glib::clone!(
                 #[weak]
                 obj,
                 #[upgrade_or]
                 false,
                 move |_, value, _, _| {
-                    // Here we use a GValue, which is a dynamic object that can hold different
-                    // types, e.g. strings, numbers, or in this case objects. In
-                    // order to get the GdkFileList from the GValue, we need to
-                    // use the `get()` method.
-                    //
-                    // We've added type annotations here, and written it as `let list: gdk::FileList
-                    // = ...`, but you might also see places where type
-                    // arguments are used. This line could have been written as
-                    // `let list = value.get::<gdk::FileList>().unwrap()`.
                     let files = match value.get::<gdk::FileList>() {
                         Ok(list) => list.files(),
                         Err(err) => {
@@ -423,12 +422,27 @@ mod imp {
                         }
                     };
 
-                    if !files.is_empty() {
-                        obj.image_view().set_images_from_files(files);
-                    } else {
+                    if files.is_empty() {
                         tracing::error!("Dropped FileList was empty");
                         return false;
                     }
+
+                    glib::spawn_future_local(glib::clone!(
+                        #[weak]
+                        obj,
+                        async move {
+                            let resolved = super::resolve_dropped_files(files).await;
+                            if !resolved.is_empty() {
+                                obj.image_view().set_images_from_files(resolved);
+                            } else {
+                                tracing::debug!("No images found in dropped items");
+                                obj.window_show_toast(
+                                    &gettext("No images found in dropped folder"),
+                                    adw::ToastPriority::Normal,
+                                );
+                            }
+                        }
+                    ));
 
                     // Maybe one day this will actually work
                     tracing::debug!("Trying to focus window after drag and drop");
@@ -437,6 +451,51 @@ mod imp {
                     true
                 }
             ));
+
+            obj.on_current_page_changed();
+        }
+
+        fn dispose(&self) {
+            if let Some(source) = self.hide_controls_timeout.take() {
+                source.remove();
+            }
+            if let Some(anim) = self.show_controls_animation.get() {
+                anim.pause();
+                anim.set_target(&adw::CallbackAnimationTarget::new(|_| {}));
+            }
+            if let Some(anim) = self.hide_controls_animation.get() {
+                anim.pause();
+                anim.set_target(&adw::CallbackAnimationTarget::new(|_| {}));
+            }
+            if let Some(signals) = self.window_signals.get() {
+                signals.set_target(None::<&LpWindow>);
+            }
+        }
+    }
+
+    impl WidgetImpl for LpImageWindow {
+        fn direction_changed(&self, previous_direction: gtk::TextDirection) {
+            self.parent_direction_changed(previous_direction);
+            self.obj().update_navigation_actions();
+        }
+
+        fn root(&self) {
+            self.parent_root();
+
+            let obj = self.obj();
+            if let Some(signals) = self.window_signals.get() {
+                signals.set_target(obj.try_window().as_ref());
+            }
+
+            obj.on_fullscreen_changed();
+            obj.update_accel_status();
+        }
+
+        fn unroot(&self) {
+            if let Some(signals) = self.window_signals.get() {
+                signals.set_target(None::<&LpWindow>);
+            }
+            self.parent_unroot();
         }
     }
 
@@ -451,6 +510,83 @@ mod imp {
             })
         }
     }
+}
+
+struct BusyGuard<'a>(&'a Cell<bool>);
+
+impl Drop for BusyGuard<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
+async fn resolve_dropped_files(files: Vec<gio::File>) -> Vec<gio::File> {
+    let mut resolved = Vec::with_capacity(files.len());
+
+    for file in files {
+        let is_dir = file
+            .query_info_future(
+                gio::FILE_ATTRIBUTE_STANDARD_TYPE,
+                gio::FileQueryInfoFlags::NONE,
+                glib::Priority::default(),
+            )
+            .await
+            .is_ok_and(|info| info.file_type() == gio::FileType::Directory);
+
+        if !is_dir {
+            resolved.push(file);
+            continue;
+        }
+
+        let attrs = format!(
+            "{},{},{},{}",
+            gio::FILE_ATTRIBUTE_STANDARD_NAME,
+            gio::FILE_ATTRIBUTE_STANDARD_TYPE,
+            gio::FILE_ATTRIBUTE_STANDARD_IS_HIDDEN,
+            gio::FILE_ATTRIBUTE_STANDARD_FAST_CONTENT_TYPE,
+        );
+        let Ok(enumerator) = file
+            .enumerate_children_future(
+                &attrs,
+                gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
+                glib::Priority::default(),
+            )
+            .await
+        else {
+            tracing::warn!("Could not list dropped directory: {}", file.uri());
+            continue;
+        };
+
+        let mut dir_entries = Vec::new();
+        while let Ok(infos) = enumerator
+            .next_files_future(128, glib::Priority::default())
+            .await
+        {
+            if infos.is_empty() {
+                break;
+            }
+            for info in infos {
+                let is_hidden = info.has_attribute(gio::FILE_ATTRIBUTE_STANDARD_IS_HIDDEN)
+                    && info.is_hidden();
+                if is_hidden || info.file_type() == gio::FileType::Directory {
+                    continue;
+                }
+                let is_image = info
+                    .attribute_string(gio::FILE_ATTRIBUTE_STANDARD_FAST_CONTENT_TYPE)
+                    .and_then(|ct| gio::content_type_get_mime_type(&ct))
+                    .is_some_and(|mime| mime.starts_with("image/"));
+                if is_image {
+                    let name = info.name();
+                    let child = file.child(&name);
+                    dir_entries.push((glib::GString::from(name.to_string_lossy().as_ref()), child));
+                }
+            }
+        }
+        dir_entries.sort_by(|a, b| crate::util::compare_by_name(&a.0, &b.0));
+        resolved.extend(dir_entries.into_iter().map(|(_, child)| child));
+    }
+
+    resolved
 }
 
 glib::wrapper! {
@@ -503,6 +639,11 @@ impl LpImageWindow {
     }
 
     async fn pick_file(&self) {
+        if self.imp().pick_file_busy.replace(true) {
+            return;
+        }
+        let _guard = BusyGuard(&self.imp().pick_file_busy);
+
         let filter_list = gio::ListStore::new::<gtk::FileFilter>();
 
         let filter_supported_formats = gtk::FileFilter::new();
@@ -545,7 +686,9 @@ impl LpImageWindow {
                         .and_then(|object| object.downcast::<gio::File>().ok())
                 })
                 .collect();
-            self.image_view().set_images_from_files(images);
+            if !images.is_empty() {
+                self.image_view().set_images_from_files(images);
+            }
         } else {
             tracing::debug!("File dialog canceled or file not readable");
         }
@@ -561,14 +704,27 @@ impl LpImageWindow {
                 && !e.matches(gtk::DialogError::Dismissed)
             {
                 tracing::error!("Could not open image in external program: {}", e);
+                self.window_show_toast(
+                    &gettext("Could not open the image in another program"),
+                    adw::ToastPriority::High,
+                );
             }
         } else {
-            tracing::error!("Could not load a path for the current image.")
+            tracing::error!("Could not load a path for the current image.");
+            self.window_show_toast(
+                &gettext("Could not open the image in another program"),
+                adw::ToastPriority::High,
+            );
         }
     }
 
     /// Open the current image in the external editor configured in Preferences.
     async fn open_in_editor(&self) {
+        if self.imp().external_editor_busy.replace(true) {
+            return;
+        }
+        let _guard = BusyGuard(&self.imp().external_editor_busy);
+
         let Some(file) = self.imp().image_view.current_file() else {
             tracing::error!("Could not load a path for the current image.");
             return;
@@ -578,11 +734,23 @@ impl LpImageWindow {
         let app_id = settings.string("external-editor");
 
         if app_id.is_empty() {
-            self.window_show_toast(
-                &gettext("Choose an image editor in Preferences"),
-                adw::ToastPriority::High,
-            );
-            let _ = self.activate_action("app.preferences", None);
+            let launcher = gtk::FileLauncher::new(Some(&file));
+            launcher.set_always_ask(true);
+            match launcher.launch_future(self.try_window().as_ref()).await {
+                Ok(()) => {
+                    tracing::debug!("Launched external editor, closing image viewer window.");
+                    self.window_inspect(|w| w.close());
+                }
+                Err(err) => {
+                    if !err.matches(gtk::DialogError::Dismissed) {
+                        tracing::error!("Could not open image in external editor: {}", err);
+                        self.window_show_toast(
+                            &gettext("Could not open the image in the external editor"),
+                            adw::ToastPriority::High,
+                        );
+                    }
+                }
+            }
             return;
         }
 
@@ -617,12 +785,28 @@ impl LpImageWindow {
             if res.as_str() != "open" {
                 return;
             }
+
+            if self
+                .imp()
+                .image_view
+                .current_file()
+                .as_ref()
+                .is_none_or(|current| !current.equal(&file))
+            {
+                tracing::debug!("Current image changed before launching external editor");
+                return;
+            }
         }
 
-        let files = [file];
         let context = self.display().app_launch_context();
+        let launch_result = if app_info.supports_files() {
+            app_info.launch(&[file], Some(&context))
+        } else {
+            let uri = file.uri();
+            app_info.launch_uris(&[uri.as_str()], Some(&context))
+        };
 
-        match app_info.launch(&files, Some(&context)) {
+        match launch_result {
             Ok(()) => {
                 tracing::debug!("Launched external editor, closing image viewer window.");
                 self.window_inspect(|w| w.close());
@@ -646,6 +830,10 @@ impl LpImageWindow {
 
         if let Err(e) = imp.image_view.set_background().await {
             tracing::error!("Failed to set background: {}", e);
+            self.window_show_toast(
+                &gettext("Could not set background."),
+                adw::ToastPriority::High,
+            );
         }
     }
 
@@ -654,6 +842,7 @@ impl LpImageWindow {
 
         if let Err(e) = imp.image_view.print() {
             tracing::error!("Failed to print file: {}", e);
+            self.window_show_toast(&gettext("Could not print image"), adw::ToastPriority::High);
         }
     }
 
@@ -712,15 +901,18 @@ impl LpImageWindow {
                     move |_| {
                         let path = path.clone();
                         glib::spawn_future_local(async move {
-                            obj.image_view()
-                                .set_trash_restore(Some(gio::File::for_path(&path)));
-                            let result = crate::util::untrash(&path).await;
-                            if let Err(err) = result {
-                                tracing::error!("Failed to untrash {path:?}: {err}");
-                                obj.window_show_toast(
-                                    &gettext("Failed to restore image from trash"),
-                                    adw::ToastPriority::High,
-                                );
+                            match crate::util::untrash(&path).await {
+                                Ok(restored_file) => {
+                                    obj.image_view().set_trash_restore(Some(restored_file));
+                                }
+                                Err(err) => {
+                                    obj.image_view().set_trash_restore(gio::File::NONE);
+                                    tracing::error!("Failed to untrash {path:?}: {err}");
+                                    obj.window_show_toast(
+                                        &gettext("Failed to restore image from trash"),
+                                        adw::ToastPriority::High,
+                                    );
+                                }
                             }
                         });
                     }
@@ -794,8 +986,37 @@ impl LpImageWindow {
         self.imp().headerbar.clone()
     }
 
+    fn update_navigation_actions(&self) {
+        if !self.is_mapped() {
+            return;
+        }
+
+        let imp = self.imp();
+        let prev = imp.image_view.is_previous_available();
+        let next = imp.image_view.is_next_available();
+        let is_rtl = self.direction() == gtk::TextDirection::Rtl;
+
+        self.action_set_enabled(&Action::Previous, prev);
+        self.action_set_enabled(&Action::Next, next);
+        self.action_set_enabled(&Action::First, prev);
+        self.action_set_enabled(&Action::Last, next);
+        self.action_set_enabled(&Action::ImageLeft, if is_rtl { next } else { prev });
+        self.action_set_enabled(&Action::ImageRight, if is_rtl { prev } else { next });
+    }
+
     /// Set status for actions that are related to the active image
     fn update_image_actions_status(&self) {
+        if !self.is_mapped() {
+            for action in Action::iter() {
+                self.action_set_enabled(&action, false);
+            }
+            self.imp().actions_disabled_while_unmapped.set(true);
+            return;
+        }
+
+        self.action_set_enabled(&Action::Open, true);
+        self.action_set_enabled(&Action::About, true);
+
         // Actions that are enabled if the image is shown
         const ACTIONS_SHOWN: &[Action] = &[
             Action::SetBackground,
@@ -850,11 +1071,9 @@ impl LpImageWindow {
         // shown
         const ACTIONS_CURRENT: &[Action] = &[
             Action::OpenWith,
-            Action::CopyImage,
             Action::ToggleProperties,
             Action::Reload,
             Action::ToggleFullscreen,
-            Action::EditExternal,
         ];
 
         let enabled_current = self.imp().image_view.current_page().is_some();
@@ -862,6 +1081,10 @@ impl LpImageWindow {
         for action in ACTIONS_CURRENT {
             self.action_set_enabled(action, enabled_current);
         }
+
+        let is_showing_image = self.is_showing_image();
+        self.action_set_enabled(&Action::EditExternal, is_showing_image);
+        self.action_set_enabled(&Action::CopyImage, is_showing_image);
 
         // Editing related actions
         let enable_editing = enabled_shown
@@ -871,6 +1094,19 @@ impl LpImageWindow {
                 .current_image()
                 .is_some_and(|x| x.editable());
         self.action_set_enabled(&Action::Edit, enable_editing);
+
+        let can_trash_or_delete = self
+            .imp()
+            .image_view
+            .current_file()
+            .is_some_and(|file| file.path().is_some());
+        self.action_set_enabled(&Action::Trash, can_trash_or_delete);
+        self.action_set_enabled(&Action::Delete, can_trash_or_delete);
+
+        let is_fullscreen = self.try_window().is_some_and(|w| w.is_fullscreen());
+        self.action_set_enabled(&Action::LeaveFullscreen, is_fullscreen);
+
+        self.update_navigation_actions();
     }
 
     /// Handles change in image and availability of images
@@ -893,12 +1129,6 @@ impl LpImageWindow {
         let has_image = current_page.is_some();
 
         self.update_image_actions_status();
-        self.action_set_enabled(
-            &Action::Trash,
-            imp.image_view
-                .current_file()
-                .is_some_and(|file| file.path().is_some()),
-        );
 
         if has_image {
             // Properties buttons was not sensitive before
@@ -954,7 +1184,7 @@ impl LpImageWindow {
 
     pub fn image_size_available(&self) {
         // if visible for whatever reason, don't do any resize
-        if self.is_visible() {
+        if self.try_window().is_some_and(|w| w.is_visible()) {
             return;
         }
 
@@ -966,14 +1196,19 @@ impl LpImageWindow {
 
         if image.is_some_and(|img| img.image_size_available()) {
             tracing::debug!("Showing window because image size is ready");
-            self.window().present();
+            self.window_inspect(|w| w.present());
         }
     }
 
     pub fn image_error(&self) {
         self.notify_is_showing_image();
 
-        if self.is_visible() {
+        if !self.is_showing_image() {
+            self.unschedule_hide_controls();
+            self.show_controls();
+        }
+
+        if self.try_window().is_some_and(|w| w.is_visible()) {
             return;
         }
 
@@ -987,6 +1222,7 @@ impl LpImageWindow {
 
     fn on_fullscreen_changed(&self) {
         let is_fullscreen = self.try_window().is_some_and(|w| w.is_fullscreen());
+        self.action_set_enabled(&Action::LeaveFullscreen, is_fullscreen && self.is_mapped());
 
         let icon = if is_fullscreen {
             "view-restore-symbolic"
@@ -1021,20 +1257,39 @@ impl LpImageWindow {
             return;
         };
 
-        let Some(application) = window.application() else {
-            tracing::error!("No application for window found");
-            return;
-        };
+        let is_mapped = self.is_mapped();
+        let has_dialog = window.visible_dialog().is_some();
 
-        // Only change status if active window
+        let phase = if !is_mapped || has_dialog {
+            gtk::PropagationPhase::None
+        } else {
+            gtk::PropagationPhase::Bubble
+        };
+        self.imp().shortcut_controller.set_propagation_phase(phase);
+
+        if !is_mapped {
+            for action in Action::iter() {
+                self.action_set_enabled(&action, false);
+            }
+            self.imp().actions_disabled_while_unmapped.set(true);
+        } else if self.imp().actions_disabled_while_unmapped.replace(false) {
+            self.update_image_actions_status();
+            self.on_current_page_changed();
+        }
+
+        // Only change global application accels if active window
         if window.is_active() {
-            if window.visible_dialog().is_some() || !self.is_mapped() {
-                // If AdwDialog is visible, remove global accels that are for the main window
-                // Same for this not being visible, so potentially editing view is open
-                ActionPartGlobal::remove_accels(&application);
+            if let Some(application) = window.application() {
+                if has_dialog || !is_mapped {
+                    // If AdwDialog is visible, remove global accels that are for the main window
+                    // Same for this not being visible, so potentially editing view is open
+                    ActionPartGlobal::remove_accels(&application);
+                } else {
+                    // Add accels if viewing main window
+                    ActionPartGlobal::add_accels(&application);
+                }
             } else {
-                // Add accels if viewing main window
-                ActionPartGlobal::add_accels(&application);
+                tracing::error!("No application for window found");
             }
         }
     }
@@ -1048,7 +1303,7 @@ impl LpImageWindow {
 
         if self.is_headerbar_flat() && self.is_showing_image() {
             // Bring headerbar opacity in sync with controls
-            imp.headerbar.set_opacity(self.headerbar_opacity());
+            imp.headerbar.set_opacity(self.controls_opacity());
         } else {
             imp.headerbar.set_opacity(1.);
         }
@@ -1070,11 +1325,7 @@ impl LpImageWindow {
 
         if style != imp.toolbar_view.top_bar_style() {
             imp.toolbar_view.set_top_bar_style(style);
-            self.update_header_opacity();
         }
-    }
-
-    fn headerbar_opacity(&self) -> f64 {
-        self.imp().headerbar.opacity()
+        self.update_header_opacity();
     }
 }

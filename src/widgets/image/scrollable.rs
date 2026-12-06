@@ -112,15 +112,21 @@ impl imp::LpImage {
     }
 
     pub fn set_hadj_value(&self, value: f64) {
+        if !value.is_finite() {
+            return;
+        }
         let hadjustment = self.obj().hadj();
-        let value = value.clamp(0., hadjustment.upper() - hadjustment.page_size());
-        hadjustment.set_value(value);
+        let max = f64::max(0., hadjustment.upper() - hadjustment.page_size());
+        hadjustment.set_value(value.clamp(0., max));
     }
 
     pub fn set_vadj_value(&self, value: f64) {
+        if !value.is_finite() {
+            return;
+        }
         let vadjustment = self.obj().vadj();
-        let value = value.clamp(0., vadjustment.upper() - vadjustment.page_size());
-        vadjustment.set_value(value);
+        let max = f64::max(0., vadjustment.upper() - vadjustment.page_size());
+        vadjustment.set_value(value.clamp(0., max));
     }
 
     pub fn hadj_value(&self) -> f64 {
@@ -132,21 +138,27 @@ impl imp::LpImage {
     }
 
     pub fn max_hadjustment_value(&self) -> f64 {
-        f64::max(self.image_displayed_width() - self.widget_width(), 0.)
+        f64::max(
+            self.round_f64(self.image_displayed_width()) - self.widget_width(),
+            0.,
+        )
     }
 
     pub fn max_vadjustment_value(&self) -> f64 {
-        f64::max(self.image_displayed_height() - self.widget_height(), 0.)
+        f64::max(
+            self.round_f64(self.image_displayed_height()) - self.widget_height(),
+            0.,
+        )
     }
 }
 
 impl LpImage {
     pub fn is_hscrollable(&self) -> bool {
-        self.imp().max_hadjustment_value() != 0.
+        self.imp().max_hadjustment_value() > 0.
     }
 
     pub fn is_vscrollable(&self) -> bool {
-        self.imp().max_vadjustment_value() != 0.
+        self.imp().max_vadjustment_value() > 0.
     }
 
     pub fn hadj(&self) -> gtk::Adjustment {

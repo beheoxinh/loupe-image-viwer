@@ -31,6 +31,7 @@ use formats::*;
 use self::tiling::SharedFrameBuffer;
 use crate::deps::*;
 use crate::metadata::Metadata;
+use gtk::gio::prelude::CancellableExt;
 
 #[derive(Clone, Copy, Debug)]
 /// Renderer requests new tiles
@@ -99,12 +100,21 @@ impl UpdateSender {
             let result: Result<(), glycin::Error> = f.await;
 
             if let Err(err) = result {
-                update_sender.send_error(err);
+                if err.is_cancelled() {
+                    tracing::debug!("Decoder operation cancelled");
+                } else {
+                    update_sender.send_error(err);
+                }
             }
         })
     }
 
     pub fn send_error(&self, err: glycin::Error) {
+        if err.is_cancelled() {
+            tracing::debug!("Decoder operation cancelled");
+            return;
+        }
+
         if let Some(mime_type) = err.unsupported_format() {
             let mut metadata = Metadata::default();
             metadata.set_mime_type(mime_type.clone());
@@ -148,7 +158,9 @@ impl Decoder {
     /// The renderer should listen to updates from the returned receiver.
     pub async fn new(
         file: gio::File,
+        _mime_type: Option<String>,
         tiles: Arc<SharedFrameBuffer>,
+        cancellable: gio::Cancellable,
     ) -> (Self, mpsc::Receiver<DecoderUpdate>) {
         let (sender, receiver) = mpsc::unbounded();
 
@@ -158,11 +170,14 @@ impl Decoder {
         tracing::trace!("Setting up loader");
         let mut loader = glycin::Loader::new(file);
         loader.apply_transformations(false);
+        loader.cancellable(cancellable.clone());
 
         let image = match loader.load().await {
             Ok(image) => image,
             Err(err) => {
-                update_sender.send_error(err);
+                if !err.is_cancelled() && !cancellable.is_cancelled() {
+                    update_sender.send_error(err);
+                }
                 return (
                     Self {
                         decoder: FormatDecoder::Failed,
@@ -189,9 +204,10 @@ impl Decoder {
         let mime_type = image.mime_type().to_string();
 
         // Known things we want to match here are
+        // - image/svg
         // - image/svg+xml
         // - image/svg+xml-compressed
-        if mime_type.split('+').next() == Some("image/svg") {
+        if mime_type == "image/svg" || mime_type.starts_with("image/svg+") {
             FormatDecoder::Svg(Svg::new(image, update_sender, tiles))
         } else {
             FormatDecoder::Glycin(Glycin::new(image, update_sender, tiles))

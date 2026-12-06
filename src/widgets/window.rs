@@ -41,7 +41,6 @@ const DEFAULT_WINDOW_HEIGHT: i32 = 700;
 
 mod imp {
     use std::cell::{Cell, RefCell};
-    use std::rc::Rc;
 
     use super::*;
 
@@ -74,18 +73,15 @@ mod imp {
         pub(super) edit_window_child: TemplateChild<adw::Bin>,
 
         #[property(get, set)]
-        narrow_layout: Cell<bool>,
-        #[property(get, set)]
-        wide_layout: Cell<bool>,
-        #[property(get, set)]
         layout_name: RefCell<String>,
         #[property(get, set)]
         not_fullscreened: Cell<bool>,
 
         /// Pending timeout that saves the window size after the user stops resizing.
-        /// The flag tracks whether the one-shot timeout already fired, because
-        /// `SourceId::remove()` panics for sources that no longer exist.
-        size_save_timeout: RefCell<Option<(glib::SourceId, Rc<Cell<bool>>)>>,
+        size_save_timeout: RefCell<Option<glib::SourceId>>,
+        /// Guards `close_request()` against re-entrant invocations while a save
+        /// confirmation dialog is open.
+        close_in_flight: Cell<bool>,
     }
 
     #[glib::object_subclass]
@@ -103,23 +99,30 @@ mod imp {
 
             // Don't use an action since we want to control propagation
             klass.add_binding(gdk::Key::c, gdk::ModifierType::CONTROL_MASK, |window| {
-                let stack = &window.imp().stack;
-                let edit_child = &*window.imp().edit_window_child;
-                if stack.visible_child().as_ref() == Some(edit_child.upcast_ref()) {
-                    if let Some(edit_window) = window.edit_window() {
-                        edit_window.copy_to_clipboard();
-                        return glib::Propagation::Stop;
-                    }
+                let image_window = window.image_window();
+                if window.visible_dialog().is_some()
+                    || !image_window.is_mapped()
+                    || !image_window.is_showing_image()
+                {
+                    return glib::Propagation::Proceed;
                 }
 
-                let image_window = window.image_window();
-                if image_window.has_metadata_selected() {
-                    // Pass on to normal copy handler to copy selected metadata
-                    glib::Propagation::Proceed
-                } else {
-                    image_window.copy_image();
-                    glib::Propagation::Stop
+                let mut widget = GtkWindowExt::focus(window);
+                while let Some(current) = widget {
+                    if current.is::<gtk::Editable>()
+                        || current.is::<gtk::TextView>()
+                        || current
+                            .downcast_ref::<gtk::Label>()
+                            .is_some_and(|label| label.selection_bounds().is_some())
+                    {
+                        // Pass on to normal copy handler to copy selected text/metadata
+                        return glib::Propagation::Proceed;
+                    }
+                    widget = current.parent();
                 }
+
+                image_window.copy_image();
+                glib::Propagation::Stop
             });
 
             // Only add shortcut since action is created by libadwaita
@@ -175,50 +178,64 @@ mod imp {
             {
                 obj.maximize();
             }
+
+            obj.connect_default_width_notify(|win| win.imp().schedule_save_window_size());
+            obj.connect_default_height_notify(|win| win.imp().schedule_save_window_size());
+            obj.connect_maximized_notify(|win| win.imp().schedule_save_window_size());
+        }
+
+        fn dispose(&self) {
+            if let Some(source) = self.size_save_timeout.take() {
+                source.remove();
+            }
         }
     }
 
-    impl WidgetImpl for LpWindow {
-        fn size_allocate(&self, width: i32, height: i32, baseline: i32) {
-            self.parent_size_allocate(width, height, baseline);
-
-            if self.obj().is_maximized() || self.obj().is_fullscreen() {
-                return;
-            }
-
-            if let Some((source, fired)) = self.size_save_timeout.take() {
-                if !fired.get() {
-                    source.remove();
-                }
-            }
-
-            let fired = Rc::new(Cell::new(false));
-            let fired_for_timeout = fired.clone();
-            let obj = self.obj().downgrade();
-            let source = glib::timeout_add_local_once(
-                std::time::Duration::from_millis(500),
-                move || {
-                    fired_for_timeout.set(true);
-                    if let Some(window) = obj.upgrade() {
-                        window.save_window_size();
-                    }
-                },
-            );
-            self.size_save_timeout.replace(Some((source, fired)));
-        }
-    }
+    impl WidgetImpl for LpWindow {}
     impl WindowImpl for LpWindow {}
     impl ApplicationWindowImpl for LpWindow {}
     impl AdwApplicationWindowImpl for LpWindow {}
 
     impl LpWindow {
+        pub fn schedule_save_window_size(&self) {
+            if self.close_in_flight.get() {
+                return;
+            }
+
+            if let Some(source) = self.size_save_timeout.take() {
+                source.remove();
+            }
+
+            let obj = self.obj().downgrade();
+            let source = glib::timeout_add_local_once(
+                std::time::Duration::from_millis(500),
+                move || {
+                    if let Some(window) = obj.upgrade() {
+                        window.imp().size_save_timeout.take();
+                        window.save_window_size();
+                    }
+                },
+            );
+            self.size_save_timeout.replace(Some(source));
+        }
+
         pub fn close_request(&self) {
+            if self.close_in_flight.replace(true) {
+                return;
+            }
+
+            if let Some(source) = self.size_save_timeout.take() {
+                source.remove();
+            }
+
             let obj = self.obj().to_owned();
             obj.save_window_size();
             glib::MainContext::default().spawn_local(async move {
                 if let Some(edit_window) = obj.edit_window() {
                     if matches!(edit_window.ensure_saved().await, glib::Propagation::Proceed) {
                         obj.destroy();
+                    } else {
+                        obj.imp().close_in_flight.set(false);
                     }
                 } else {
                     // Without editing window, we can always close
@@ -261,7 +278,8 @@ impl LpWindow {
         let saved_width = settings.int("window-width");
         let saved_height = settings.int("window-height");
 
-        let (mut width, height) = if saved_width > 0 && saved_height > 0 {
+        let has_saved_size = saved_width > 1 && saved_height > 1;
+        let (mut width, height) = if has_saved_size {
             (saved_width, saved_height)
         } else {
             (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
@@ -269,17 +287,15 @@ impl LpWindow {
 
         // Keep the properties sidebar out of the overlay/bottom-sheet mode on
         // first run, when no window size has been saved yet.
-        if saved_width <= 0 || saved_height <= 0 {
+        if !has_saved_size {
             let shows_properties = settings.boolean("show-properties")
                 || self.image_window().properties_button().is_active();
 
-            // These have to be in sync with the "conditions" for the "overlay-properties"
-            // breakpoint
-            let min_width_for_overlay = adw::LengthUnit::Sp.to_px(590., None).ceil() as i32;
-            let min_height_for_overlay = adw::LengthUnit::Sp.to_px(550., None).ceil() as i32;
+            // Has to stay in sync with the narrow breakpoint condition in `window.ui`
+            let min_width_for_overlay =
+                adw::LengthUnit::Sp.to_px(590., Some(&self.settings())).ceil() as i32;
 
-            if shows_properties && width < min_width_for_overlay && height < min_height_for_overlay
-            {
+            if shows_properties && width <= min_width_for_overlay {
                 // Avoid overlaying bottom sheet being triggered for the image properties by
                 // using a window wide enough to allow for a sidebar
                 width = min_width_for_overlay.saturating_add(1);
@@ -294,7 +310,9 @@ impl LpWindow {
         let settings = LpApplication::default().settings();
         let maximized = self.is_maximized();
 
-        if let Err(err) = settings.set_boolean("window-maximized", maximized) {
+        if settings.boolean("window-maximized") != maximized
+            && let Err(err) = settings.set_boolean("window-maximized", maximized)
+        {
             tracing::warn!("Failed to save window maximized state: {}", err);
         }
 
@@ -302,19 +320,21 @@ impl LpWindow {
             return;
         }
 
-        // Use the GdkSurface size instead of the widget allocation. GTK reserves
-        // shadow margins, so `self.width()` is ~10px smaller than the visible
-        // window and would shrink the window on every restart.
-        let (width, height) = match self.native().and_then(|native| native.surface()) {
-            Some(surface) => (surface.width(), surface.height()),
-            None => (self.width(), self.height()),
-        };
+        let (mut width, mut height) = self.default_size();
+        if width <= 0 || height <= 0 {
+            width = self.width();
+            height = self.height();
+        }
 
         if width > 1 && height > 1 {
-            if let Err(err) = settings.set_int("window-width", width) {
+            if settings.int("window-width") != width
+                && let Err(err) = settings.set_int("window-width", width)
+            {
                 tracing::warn!("Failed to save window width: {}", err);
             }
-            if let Err(err) = settings.set_int("window-height", height) {
+            if settings.int("window-height") != height
+                && let Err(err) = settings.set_int("window-height", height)
+            {
                 tracing::warn!("Failed to save window height: {}", err);
             }
         }
@@ -366,6 +386,7 @@ impl LpWindow {
         self.imp()
             .stack
             .set_visible_child(&*self.imp().image_window);
+        self.imp().edit_window_child.set_child(gtk::Widget::NONE);
     }
 
     pub fn show_specific_image(&self, file: gio::File) {
@@ -431,8 +452,12 @@ impl ActionPartGlobal {
     pub fn add_accels(application: &gtk::Application) {
         for action in Self::iter() {
             match action {
-                Self::ImageRightInstant => application.set_accels_for_action(&action, &["Right"]),
-                Self::ImageLeftInstant => application.set_accels_for_action(&action, &["Left"]),
+                Self::ImageRightInstant => {
+                    application.set_accels_for_action(&action, &["Right", "Page_Up"])
+                }
+                Self::ImageLeftInstant => {
+                    application.set_accels_for_action(&action, &["Left", "Page_Down"])
+                }
                 Self::PanUp => application.set_accels_for_action(&action, &["<Ctrl>Up"]),
                 Self::PanRight => application.set_accels_for_action(&action, &["<Ctrl>Right"]),
                 Self::PanDown => application.set_accels_for_action(&action, &["<Ctrl>Down"]),
@@ -452,52 +477,60 @@ impl ActionPartGlobal {
             match action {
                 ActionPartGlobal::ImageLeftInstant => {
                     klass.install_action(&action, None, move |win, _, _| {
+                        if !win.image_window().is_mapped() || win.visible_dialog().is_some() {
+                            return;
+                        }
                         if win.direction() == gtk::TextDirection::Rtl {
                             win.image_view().navigate(Direction::Forward, false);
                         } else {
                             win.image_view().navigate(Direction::Back, false);
                         }
                     });
-                    klass.add_binding_action(
-                        gdk::Key::Page_Down,
-                        gdk::ModifierType::empty(),
-                        &action,
-                    );
                 }
 
                 ActionPartGlobal::ImageRightInstant => {
                     klass.install_action(&action, None, move |win, _, _| {
+                        if !win.image_window().is_mapped() || win.visible_dialog().is_some() {
+                            return;
+                        }
                         if win.direction() == gtk::TextDirection::Rtl {
                             win.image_view().navigate(Direction::Back, false);
                         } else {
                             win.image_view().navigate(Direction::Forward, false);
                         }
                     });
-                    klass.add_binding_action(
-                        gdk::Key::Page_Up,
-                        gdk::ModifierType::empty(),
-                        &action,
-                    );
                 }
 
                 // Pan
                 ActionPartGlobal::PanUp => {
                     klass.install_action(&action, None, move |win, _, _| {
+                        if !win.image_window().is_mapped() || win.visible_dialog().is_some() {
+                            return;
+                        }
                         win.image_window().pan(&gtk::PanDirection::Up);
                     });
                 }
                 ActionPartGlobal::PanRight => {
                     klass.install_action(&action, None, move |win, _, _| {
+                        if !win.image_window().is_mapped() || win.visible_dialog().is_some() {
+                            return;
+                        }
                         win.image_window().pan(&gtk::PanDirection::Right);
                     });
                 }
                 ActionPartGlobal::PanDown => {
                     klass.install_action(&action, None, move |win, _, _| {
+                        if !win.image_window().is_mapped() || win.visible_dialog().is_some() {
+                            return;
+                        }
                         win.image_window().pan(&gtk::PanDirection::Down);
                     });
                 }
                 ActionPartGlobal::PanLeft => {
                     klass.install_action(&action, None, move |win, _, _| {
+                        if !win.image_window().is_mapped() || win.visible_dialog().is_some() {
+                            return;
+                        }
                         win.image_window().pan(&gtk::PanDirection::Left);
                     });
                 }

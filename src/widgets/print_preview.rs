@@ -51,22 +51,28 @@ mod imp_page {
         }
 
         fn dispose(&self) {
-            self.obj().first_child().unwrap().unparent();
+            while let Some(child) = self.obj().first_child() {
+                child.unparent();
+            }
         }
     }
 
     impl WidgetImpl for LpPrintPreviewPage {
         fn size_allocate(&self, _width: i32, _height: i32, _baseline: i32) {
-            let margin_left = self.print().effective_margin_left() * self.display_scale();
-            let margin_top = self.print().effective_margin_top() * self.display_scale();
-            let width = self.print().user_width() * self.display_scale();
-            let height = self.print().user_height() * self.display_scale();
+            let Some(print) = self.print() else {
+                return;
+            };
+            let display_scale = self.display_scale(&print);
+            let margin_left = print.effective_margin_left() * display_scale;
+            let margin_top = print.effective_margin_top() * display_scale;
+            let width = print.user_width() * display_scale;
+            let height = print.user_height() * display_scale;
 
-            let image = self.print().preview_image();
+            let image = print.preview_image();
 
             image.allocate(
-                width as i32,
-                height as i32,
+                (width.round() as i32).max(0),
+                (height.round() as i32).max(0),
                 -1,
                 Some(
                     gsk::Transform::new()
@@ -77,18 +83,21 @@ mod imp_page {
     }
 
     impl LpPrintPreviewPage {
-        pub(super) fn preview(&self) -> super::LpPrintPreview {
-            self.obj().parent().unwrap().downcast().unwrap()
+        pub(super) fn preview(&self) -> Option<super::LpPrintPreview> {
+            self.obj().parent().and_downcast()
         }
 
-        fn print(&self) -> LpPrint {
-            self.preview().print()
+        pub(super) fn print(&self) -> Option<LpPrint> {
+            self.preview().and_then(|preview| preview.print())
         }
 
-        fn display_scale(&self) -> f64 {
-            let print = self.print();
+        fn display_scale(&self, print: &LpPrint) -> f64 {
             let page_width = print.page_setup().paper_width(gtk::Unit::Inch) * print.dpi();
-            self.obj().width() as f64 / page_width
+            if page_width.is_finite() && page_width > 0.0 {
+                self.obj().width() as f64 / page_width
+            } else {
+                0.0
+            }
         }
     }
 }
@@ -100,8 +109,9 @@ mod imp {
     #[derive(Debug, Default, Properties)]
     #[properties(wrapper_type = super::LpPrintPreview)]
     pub struct LpPrintPreview {
-        #[property(type = LpPrint, get, set = Self::set_print)]
-        print: RefCell<Option<LpPrint>>,
+        #[property(get, set = Self::set_print, nullable)]
+        print: glib::WeakRef<LpPrint>,
+        image_notify_handler: RefCell<Option<(glib::WeakRef<LpPrint>, glib::SignalHandlerId)>>,
         page: LpPrintPreviewPage,
     }
 
@@ -124,6 +134,12 @@ mod imp {
         }
 
         fn dispose(&self) {
+            if let Some((print, handler_id)) = self.image_notify_handler.take()
+                && let Some(print) = print.upgrade()
+            {
+                print.disconnect(handler_id);
+            }
+            self.print.set(None);
             self.page.unparent();
         }
 
@@ -151,27 +167,54 @@ mod imp {
                 ),
                 baseline,
             );
-
-            self.page.queue_resize();
         }
     }
 
     impl LpPrintPreview {
-        fn set_print(&self, print: LpPrint) {
-            let page = self.page.clone();
-            print.connect_image_notify(move |_| {
-                page.init();
-            });
+        fn set_print(&self, print: Option<LpPrint>) {
+            if let Some((old_print, handler_id)) = self.image_notify_handler.take()
+                && let Some(old_print) = old_print.upgrade()
+            {
+                old_print.disconnect(handler_id);
+            }
 
-            self.print.replace(Some(print));
+            self.print.set(print.as_ref());
+
+            if let Some(print) = print {
+                let handler_id = print.connect_image_notify(glib::clone!(
+                    #[weak(rename_to = page)]
+                    self.page,
+                    move |_| {
+                        page.init();
+                    }
+                ));
+                self.image_notify_handler
+                    .replace(Some((print.downgrade(), handler_id)));
+            }
+
             self.obj().notify_print();
         }
 
         fn aspect_preserving_size(&self, for_width: i32, for_height: i32) -> (i32, i32) {
-            let print = self.obj().print();
+            if for_width <= 0 || for_height <= 0 {
+                return (0, 0);
+            }
 
-            let ratio = (print.page_setup().paper_width(gtk::Unit::Inch)
-                / print.page_setup().paper_height(gtk::Unit::Inch)) as f32;
+            let Some(print) = self.obj().print() else {
+                return (0, 0);
+            };
+
+            let paper_width = print.page_setup().paper_width(gtk::Unit::Inch);
+            let paper_height = print.page_setup().paper_height(gtk::Unit::Inch);
+            if !paper_width.is_finite()
+                || !paper_height.is_finite()
+                || paper_width <= 0.0
+                || paper_height <= 0.0
+            {
+                return (0, 0);
+            }
+
+            let ratio = (paper_width / paper_height) as f32;
 
             if ratio > for_width as f32 / for_height as f32 {
                 (for_width, (for_width as f32 / ratio) as i32)
@@ -196,10 +239,15 @@ impl Default for LpPrintPreviewPage {
 impl LpPrintPreviewPage {
     fn init(&self) {
         let imp = self.imp();
-        let image = imp.preview().print().preview_image();
+        let Some(print) = imp.print() else {
+            return;
+        };
+        let image = print.preview_image();
 
         image.set_sensitive(false);
-        image.set_parent(self);
+        if image.parent().is_none() {
+            image.set_parent(self);
+        }
         image.set_fit_mode(image::FitMode::LargeFit);
     }
 }

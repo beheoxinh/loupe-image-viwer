@@ -15,16 +15,31 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::fmt::Display;
+use std::fmt::{Display, Write};
 
 pub use gettextrs::gettext;
 
-fn freplace(mut s: String, args: impl IntoIterator<Item = impl Display>) -> String {
-    for arg in args {
-        s = s.replacen("{}", &arg.to_string(), 1);
+fn freplace(s: String, args: impl IntoIterator<Item = impl Display>) -> String {
+    if !s.contains("{}") {
+        return s;
     }
 
-    s
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s.as_str();
+    let mut args = args.into_iter();
+
+    while let Some((before, after)) = rest.split_once("{}") {
+        out.push_str(before);
+        if let Some(arg) = args.next() {
+            let _ = write!(out, "{arg}");
+        } else {
+            out.push_str("{}");
+        }
+        rest = after;
+    }
+
+    out.push_str(rest);
+    out
 }
 
 pub fn gettext_f(format: &str, args: impl IntoIterator<Item = impl Display>) -> String {
@@ -63,11 +78,12 @@ pub fn apply_unicode_escapes(s: impl AsRef<str>) -> Option<String> {
     while let Some(c) = char_iter.next() {
         match state {
             State::None if c == '\\' => {
-                if let (Some(c1), Some(c2)) = (char_iter.next(), char_iter.next())
-                    && c1 == 'u'
-                    && c2 == '{'
-                {
+                let mut lookahead = char_iter.clone();
+                if lookahead.next() == Some('u') && lookahead.next() == Some('{') {
+                    char_iter = lookahead;
                     state = State::UnicodeHex;
+                } else {
+                    new.push('\\');
                 }
             }
             State::None => new.push(c),
@@ -83,7 +99,10 @@ pub fn apply_unicode_escapes(s: impl AsRef<str>) -> Option<String> {
         }
     }
 
-    Some(new)
+    match state {
+        State::None => Some(new),
+        State::UnicodeHex => None,
+    }
 }
 
 /// Convert hex string to char
@@ -94,4 +113,49 @@ pub fn apply_unicode_escapes(s: impl AsRef<str>) -> Option<String> {
 pub fn hex_to_char(hex: &str) -> Option<char> {
     let u = u32::from_str_radix(hex, 16).ok()?;
     char::from_u32(u)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unicode_escapes_preserve_non_unicode_backslashes() {
+        assert_eq!(
+            apply_unicode_escapes(r"abc \u{03a6} \u{2764} d"),
+            Some("abc Φ ❤ d".to_string())
+        );
+        assert_eq!(apply_unicode_escapes(r"\n"), Some(r"\n".to_string()));
+        assert_eq!(apply_unicode_escapes(r"\"), Some(r"\".to_string()));
+        assert_eq!(apply_unicode_escapes(r"\u"), Some(r"\u".to_string()));
+        assert_eq!(apply_unicode_escapes(r"\ux"), Some(r"\ux".to_string()));
+        assert_eq!(
+            apply_unicode_escapes(r"\a\u{03a6}\u\u{2764}"),
+            Some(r"\aΦ\u❤".to_string())
+        );
+    }
+
+    #[test]
+    fn unicode_escapes_unclosed_at_eof_returns_none() {
+        assert_eq!(apply_unicode_escapes(r"abc \u{03a6"), None);
+        assert_eq!(apply_unicode_escapes(r"\u{"), None);
+        assert_eq!(apply_unicode_escapes(r"\u{}"), None);
+    }
+
+    #[test]
+    fn freplace_does_not_resubstitute_placeholders_in_args() {
+        assert_eq!(
+            freplace("{} and {}".to_string(), ["foo{}", "bar"]),
+            "foo{} and bar"
+        );
+        assert_eq!(
+            freplace("a {} b {} c".to_string(), ["1", "2"]),
+            "a 1 b 2 c"
+        );
+        assert_eq!(freplace("{} and {}".to_string(), ["only"]), "only and {}");
+        assert_eq!(
+            freplace("no placeholders".to_string(), ["unused"]),
+            "no placeholders"
+        );
+    }
 }

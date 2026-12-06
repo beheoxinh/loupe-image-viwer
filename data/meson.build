@@ -125,5 +125,5 @@ configure_file(
 test(
   'validate-gschema',
   glib_compile_schemas,
-  args: ['--strict', '--dry-run', meson.current_source_dir()],
+  args: ['--strict', '--dry-run', meson.current_build_dir()],
 )

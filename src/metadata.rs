@@ -40,6 +40,7 @@ use crate::util::gettext::*;
 pub struct Metadata {
     mime_type: Option<String>,
     metadata: gufo::Metadata,
+    has_image_metadata: bool,
     file_info: Option<FileInfo>,
     image_info: Option<glycin::ImageDetails>,
     frame_info: Option<FrameDetails>,
@@ -54,6 +55,8 @@ impl Metadata {
 
         if let Err(err) = &result {
             tracing::warn!("Failed to decode EXIF bytes: {err}");
+        } else {
+            self.has_image_metadata = true;
         }
     }
 
@@ -62,14 +65,19 @@ impl Metadata {
 
         if let Err(err) = &result {
             tracing::warn!("Failed to decode XMP bytes: {err}");
+        } else {
+            self.has_image_metadata = true;
         }
     }
 
     fn set_key_value(&mut self, key_value: BTreeMap<String, String>) {
+        let has_entries = !key_value.is_empty();
         let result = self.metadata.add_key_value(key_value);
 
         if let Err(err) = &result {
             tracing::warn!("Failed to add key-value data: {err}");
+        } else if has_entries {
+            self.has_image_metadata = true;
         }
     }
 
@@ -111,8 +119,15 @@ impl Metadata {
     }
 
     pub fn merge(&mut self, other: Self) {
-        if self.metadata.is_empty() {
+        let self_has_metadata = self.has_image_metadata
+            || !self.metadata.is_empty()
+            || self.metadata.pixel_density().is_some();
+        let other_has_metadata = other.has_image_metadata
+            || !other.metadata.is_empty()
+            || other.metadata.pixel_density().is_some();
+        if !self_has_metadata && other_has_metadata {
             self.metadata = other.metadata;
+            self.has_image_metadata = true;
         }
         if self.file_info.is_none() {
             self.file_info = other.file_info;
@@ -163,10 +178,9 @@ impl Metadata {
     }
 
     pub fn is_svg(&self) -> bool {
-        matches!(
-            self.mime_type.as_deref(),
-            Some("image/svg+xml") | Some("image/svg+xml-compressed")
-        )
+        self.mime_type
+            .as_deref()
+            .is_some_and(|mime_type| mime_type == "image/svg" || mime_type.starts_with("image/svg+"))
     }
 
     pub fn is_potentially_transparent(&self) -> bool {
@@ -235,9 +249,9 @@ impl Metadata {
                 )
                 .ok(),
                 DateTime::FixedOffset(fixed) => {
-                    let naive = fixed.naive_utc();
+                    let naive = fixed.naive_local();
                     glib::DateTime::new(
-                        &TimeZone::from_offset(fixed.timezone().local_minus_utc() * 60),
+                        &TimeZone::from_offset(fixed.timezone().local_minus_utc()),
                         naive.year(),
                         naive.month() as i32,
                         naive.day() as i32,
@@ -263,35 +277,58 @@ impl Metadata {
         self.metadata.user_comment()
     }
 
-    pub fn f_number(&self) -> Option<String> {
-        if let Some(f_number) = self.metadata.f_number() {
-            return Some(
-                // Translators: Display of the f-number <https://en.wikipedia.org/wiki/F-number>. {} will be replaced with the number
-                gettext_f(r"\u{192}\u{2215}{}", [f_number.to_string()]),
-            );
+    fn format_positive_f64(value: f64) -> Option<String> {
+        if !value.is_finite() || value <= 0.0 {
+            return None;
         }
+        let rounded = (value * 100.0).round() / 100.0;
+        if !rounded.is_finite() || rounded <= 0.0 {
+            return None;
+        }
+        Some(rounded.to_string())
+    }
 
-        None
+    fn rational_positive_str(rational: gufo::common::types::Rational<u32>) -> Option<String> {
+        if rational.denominator == 0 || rational.numerator == 0 {
+            return None;
+        }
+        Self::format_positive_f64(rational.as_f64())
+    }
+
+    pub fn f_number(&self) -> Option<String> {
+        let f_number = self.metadata.f_number()?;
+        let formatted = Self::format_positive_f64(f64::from(f_number))?;
+        Some(
+            // Translators: Display of the f-number <https://en.wikipedia.org/wiki/F-number>. {} will be replaced with the number
+            gettext_f(r"\u{192}\u{2215}{}", [formatted]),
+        )
     }
 
     pub fn exposure_time(&self) -> Option<String> {
-        if let Some(exposure_time) = self.metadata.exposure_time() {
-            let speed = exposure_time.as_f64();
-            if speed <= 0.5 {
-                let exposure = format!("{:.0}", 1. / speed);
-                // Translators: Fractional exposure time (photography) in seconds
-                Some(gettext_f(r"1\u{2215}{}\u{202F}s", [exposure]))
-            } else {
-                let exposure = if speed < 5. {
-                    format!("{:.1}", speed)
-                } else {
-                    format!("{:.0}", speed)
-                };
-                // Translators: Exposure time (photography) in seconds
-                Some(gettext_f(r"{}\u{202F}s", [exposure]))
+        let exposure_time = self.metadata.exposure_time()?;
+        if exposure_time.denominator == 0 || exposure_time.numerator == 0 {
+            return None;
+        }
+        let speed = exposure_time.as_f64();
+        if !speed.is_finite() || speed <= 0.0 {
+            return None;
+        }
+        if speed <= 0.5 {
+            let inv = 1.0 / speed;
+            if !inv.is_finite() {
+                return None;
             }
+            let exposure = format!("{inv:.0}");
+            // Translators: Fractional exposure time (photography) in seconds
+            Some(gettext_f(r"1\u{2215}{}\u{202F}s", [exposure]))
         } else {
-            None
+            let exposure = if speed < 5. {
+                format!("{speed:.1}")
+            } else {
+                format!("{speed:.0}")
+            };
+            // Translators: Exposure time (photography) in seconds
+            Some(gettext_f(r"{}\u{202F}s", [exposure]))
         }
     }
 
@@ -300,26 +337,41 @@ impl Metadata {
     }
 
     pub fn focal_length(&self) -> Option<String> {
-        self.metadata
-            .focal_length()
-            .map(|focal_length| gettext_f(r"{}\u{202F}mm", [focal_length.as_f32().to_string()]))
+        let focal_length = self.metadata.focal_length()?;
+        let formatted = Self::rational_positive_str(focal_length)?;
+        Some(gettext_f(r"{}\u{202F}mm", [formatted]))
     }
 
     /// Combined maker and model info
     pub fn maker_model(&self) -> Option<String> {
-        if let Some(mut model) = self.model() {
-            if let Some(maker) = self.maker() {
+        let model = self
+            .model()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let maker = self
+            .maker()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        match (maker, model) {
+            (Some(maker), Some(model)) => {
                 // This is to avoid doubling the maker name
                 // Canon for example also puts "Canon" in the model as well
                 // NIKON sometimes puts "NIKON" in model and "NIKON CORPORATION" in maker
-                if model.split_whitespace().next() != maker.split_whitespace().next() {
-                    model = format!("{maker} {model}");
+                let same_first_word = model
+                    .split_whitespace()
+                    .next()
+                    .zip(maker.split_whitespace().next())
+                    .is_some_and(|(m, k)| m.eq_ignore_ascii_case(k));
+                if same_first_word {
+                    Some(model)
+                } else {
+                    Some(format!("{maker} {model}"))
                 }
             }
-
-            Some(model)
-        } else {
-            self.maker()
+            (None, Some(model)) => Some(model),
+            (Some(maker), None) => Some(maker),
+            (None, None) => None,
         }
     }
 
@@ -341,30 +393,23 @@ impl Metadata {
 
     pub fn lens(&self) -> Option<String> {
         if let Some(lens) = self.metadata.lens_specification()
-            && lens.min_f_number_max_focal_length.numerator > 0
-            && lens.min_f_number_max_focal_length.denominator > 0
+            && let Some(min_focal) = Self::rational_positive_str(lens.min_focal_length)
+            && let Some(max_focal) = Self::rational_positive_str(lens.max_focal_length)
+            && let Some(min_f_min) =
+                Self::rational_positive_str(lens.min_f_number_min_focal_length)
+            && let Some(min_f_max) =
+                Self::rational_positive_str(lens.min_f_number_max_focal_length)
         {
-            let mut s = if lens.min_focal_length == lens.max_focal_length {
-                format!("{}\u{202F}mm", lens.min_focal_length.as_f32())
+            let mut s = if min_focal == max_focal {
+                format!("{min_focal}\u{202F}mm")
             } else {
-                format!(
-                    "{}–{}\u{202F}mm",
-                    lens.min_focal_length.as_f32(),
-                    lens.max_focal_length.as_f32()
-                )
+                format!("{min_focal}–{max_focal}\u{202F}mm")
             };
 
-            if lens.min_f_number_min_focal_length == lens.min_f_number_max_focal_length {
-                s.push_str(&format!(
-                    " \u{192}\u{2215}{}",
-                    lens.min_f_number_min_focal_length.as_f32()
-                ));
+            if min_f_min == min_f_max {
+                s.push_str(&format!(" \u{192}\u{2215}{min_f_min}"));
             } else {
-                s.push_str(&format!(
-                    " \u{192}\u{2215}{}–{}",
-                    lens.min_f_number_min_focal_length.as_f32(),
-                    lens.min_f_number_max_focal_length.as_f32()
-                ));
+                s.push_str(&format!(" \u{192}\u{2215}{min_f_min}–{min_f_max}"));
             }
 
             Some(s)
@@ -382,7 +427,14 @@ impl Metadata {
     }
 
     pub fn gps_location(&self) -> Option<gufo::common::geography::Location> {
-        self.metadata.gps_location()
+        self.metadata.gps_location().filter(|location| {
+            let lat = location.lat.0;
+            let lon = location.lon.0;
+            lat.is_finite()
+                && lon.is_finite()
+                && (-90.0..=90.0).contains(&lat)
+                && (-180.0..=180.0).contains(&lon)
+        })
     }
 
     pub fn gps_location_display(&self) -> Option<String> {
@@ -426,9 +478,17 @@ impl Metadata {
     /// Falls back to coordinates
     pub fn gps_location_place(&self) -> Option<String> {
         if let Some(location) = self.gps_location() {
+            let lat = location.lat.0;
+            let lon = location.lon.0;
+            if !lat.is_finite()
+                || !lon.is_finite()
+                || !(-90.0..=90.0).contains(&lat)
+                || !(-180.0..=180.0).contains(&lon)
+            {
+                return None;
+            }
+
             if let Some(world) = libgweather::Location::world() {
-                let lat = location.lat.0;
-                let lon = location.lon.0;
                 let nearest_city = world.find_nearest_city(lat, lon);
                 let location_exact = libgweather::Location::new_detached("", None, lat, lon);
 
@@ -467,64 +527,79 @@ impl Metadata {
         }
     }
 
-    fn icc_string(text: &moxcms::ProfileText) -> Option<String> {
-        let s = match text {
-            moxcms::ProfileText::Description(desc) => Some(desc.unicode_string.clone()),
-            moxcms::ProfileText::Localizable(local) => local.first().map(|x| x.value.clone()),
-            moxcms::ProfileText::PlainString(s) => Some(s.to_owned()),
-        };
-
-        if let Some(s) = s {
-            let s = s.trim().replace('\0', "");
-            if s.is_empty() { None } else { Some(s) }
-        } else {
+    fn clean_icc_str(s: &str) -> Option<String> {
+        let s = s.replace('\0', "");
+        let s = s.trim();
+        if s.is_empty() {
             None
+        } else {
+            Some(s.to_owned())
+        }
+    }
+
+    fn icc_string(text: &moxcms::ProfileText) -> Option<String> {
+        match text {
+            moxcms::ProfileText::Description(desc) => Self::clean_icc_str(&desc.unicode_string)
+                .or_else(|| Self::clean_icc_str(&desc.ascii_string))
+                .or_else(|| Self::clean_icc_str(&desc.mac_string)),
+            moxcms::ProfileText::Localizable(local) => {
+                local.iter().find_map(|x| Self::clean_icc_str(&x.value))
+            }
+            moxcms::ProfileText::PlainString(s) => Self::clean_icc_str(s),
         }
     }
 
     pub fn cicp_description(&self) -> Option<String> {
-        if !self.prefer_cicp() && self.icc_profile.is_some() {
+        if !self.prefer_cicp() && self.icc_profile_description().is_some() {
             return None;
         }
 
-        if let Some(cicp) = self.cicp {
-            let primaries = match cicp.color_primaries {
-                cicp::ColorPrimaries::DciP3 => gettext("DCI P3"),
-                cicp::ColorPrimaries::DisplayP3 => gettext("Display P3"),
-                cicp::ColorPrimaries::Rec2020 => gettext("Rec.2020"),
-                cicp::ColorPrimaries::Srgb => gettext("sRGB"),
-                cicp::ColorPrimaries::Unspecified => gettext("Unspecified"),
-                cicp::ColorPrimaries::Unknown(n) => gettext_f("Unknown ({})", [n.to_string()]),
-                _ => String::new(),
-            };
+        let cicp = self.cicp?;
 
-            let coefficients = match cicp.matrix_coefficients {
-                cicp::MatrixCoefficients::Identity => None,
-                cicp::MatrixCoefficients::ICtCp => Some(gettext("ICtCp")),
-                cicp::MatrixCoefficients::Unspecified => Some(gettext("Unspecified")),
-                cicp::MatrixCoefficients::Unknown(n) => {
-                    Some(gettext_f("Unknown ({})", [n.to_string()]))
-                }
-                _ => None,
-            };
+        let primaries = match cicp.color_primaries {
+            cicp::ColorPrimaries::DciP3 => gettext("DCI P3"),
+            cicp::ColorPrimaries::DisplayP3 => gettext("Display P3"),
+            cicp::ColorPrimaries::Rec2020 => gettext("Rec.2020"),
+            cicp::ColorPrimaries::Srgb => gettext("sRGB"),
+            cicp::ColorPrimaries::Unspecified => gettext("Unspecified"),
+            cicp::ColorPrimaries::Unknown(n) => gettext_f("Unknown ({})", [n.to_string()]),
+            _ => String::new(),
+        };
 
-            let transfer = match cicp.transfer_characteristics {
-                cicp::TransferCharacteristics::Dci => gettext("DCI"),
-                cicp::TransferCharacteristics::Pq => gettext("PQ"),
-                cicp::TransferCharacteristics::Srgb => gettext("Gamma 2.4"),
-                cicp::TransferCharacteristics::Unknown(n) => {
-                    gettext_f("Unknown ({})", [n.to_string()])
-                }
-                _ => String::new(),
-            };
+        let transfer = match cicp.transfer_characteristics {
+            cicp::TransferCharacteristics::Bt709 => gettext("BT.709"),
+            cicp::TransferCharacteristics::Unspecified => gettext("Unspecified"),
+            cicp::TransferCharacteristics::Bt470M => gettext("BT.470 M"),
+            cicp::TransferCharacteristics::Bt470BG => gettext("BT.470 B/G"),
+            cicp::TransferCharacteristics::Bt601 => gettext("BT.601"),
+            cicp::TransferCharacteristics::Linear => gettext("Linear"),
+            cicp::TransferCharacteristics::Srgb => gettext("sRGB"),
+            cicp::TransferCharacteristics::Bt709Bit10 => gettext("BT.2020 (10-bit)"),
+            cicp::TransferCharacteristics::Bt709Bit12 => gettext("BT.2020 (12-bit)"),
+            cicp::TransferCharacteristics::Pq => gettext("PQ"),
+            cicp::TransferCharacteristics::Dci => gettext("DCI"),
+            cicp::TransferCharacteristics::Hlg => gettext("HLG"),
+            cicp::TransferCharacteristics::Unknown(n) => gettext_f("Unknown ({})", [n.to_string()]),
+            _ => String::new(),
+        };
 
-            if let Some(coefficients) = coefficients {
-                Some(format!("{primaries}, {transfer}, {coefficients}"))
-            } else {
-                Some(format!("{primaries}, {transfer}"))
-            }
-        } else {
+        let coefficients = match cicp.matrix_coefficients {
+            cicp::MatrixCoefficients::Identity => String::new(),
+            cicp::MatrixCoefficients::ICtCp => gettext("ICtCp"),
+            cicp::MatrixCoefficients::Unspecified => gettext("Unspecified"),
+            cicp::MatrixCoefficients::Unknown(n) => gettext_f("Unknown ({})", [n.to_string()]),
+            _ => String::new(),
+        };
+
+        let parts: Vec<String> = [primaries, transfer, coefficients]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        if parts.is_empty() {
             None
+        } else {
+            Some(parts.join(", "))
         }
     }
 
@@ -535,5 +610,53 @@ impl Metadata {
                 .map(|x| x.color_profile_preference()),
             Some(glycin::ColorProfilePreference::IccProfile)
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_preserves_key_value_when_second_metadata_is_empty() {
+        let mut base = Metadata::default();
+        let mut kv = std::collections::BTreeMap::new();
+        kv.insert("Author".to_string(), "Alice".to_string());
+        kv.insert("Comment".to_string(), "Hello".to_string());
+        base.set_key_value(kv);
+
+        let empty_frame_meta = Metadata::default();
+        base.merge(empty_frame_meta);
+
+        assert_eq!(base.user_comment().as_deref(), Some("Hello"));
+    }
+
+    #[test]
+    fn format_positive_helpers_reject_zero_and_non_finite() {
+        assert_eq!(Metadata::format_positive_f64(0.0), None);
+        assert_eq!(Metadata::format_positive_f64(-2.8), None);
+        assert_eq!(Metadata::format_positive_f64(f64::NAN), None);
+        assert_eq!(Metadata::format_positive_f64(f64::INFINITY), None);
+        assert_eq!(
+            Metadata::format_positive_f64(2.8000002),
+            Some("2.8".to_string())
+        );
+        assert_eq!(Metadata::format_positive_f64(50.0), Some("50".to_string()));
+    }
+
+    #[test]
+    fn cicp_description_formats_hlg_and_linear_without_trailing_comma() {
+        let meta = Metadata {
+            cicp: Some(cicp::Cicp {
+                color_primaries: cicp::ColorPrimaries::Rec2020,
+                transfer_characteristics: cicp::TransferCharacteristics::Hlg,
+                matrix_coefficients: cicp::MatrixCoefficients::Identity,
+                video_full_range_flag: cicp::VideoRangeFlag::Full,
+            }),
+            ..Default::default()
+        };
+        let desc = meta.cicp_description().expect("HLG CICP description");
+        assert!(desc.contains("HLG"), "got: {desc}");
+        assert!(!desc.ends_with(", "), "trailing comma in: {desc}");
     }
 }

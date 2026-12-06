@@ -61,10 +61,11 @@ impl imp::LpImage {
             #[weak]
             obj,
             move |event| {
-                // Avoid kinetc scrolling in scrolled window after zooming
-                if event
-                    .current_event_state()
-                    .contains(gdk::ModifierType::CONTROL_MASK)
+                // Avoid kinetic scrolling in scrolled window after zooming
+                if obj.imp().scroll_zoomed.replace(false)
+                    || event
+                        .current_event_state()
+                        .contains(gdk::ModifierType::CONTROL_MASK)
                 {
                     obj.imp().cancel_deceleration();
                 }
@@ -97,6 +98,11 @@ impl imp::LpImage {
                     }
                 }
 
+                // Allow horizontal-only scroll events to propagate for panning
+                if y == 0. {
+                    return glib::Propagation::Proceed;
+                }
+
                 // Use exponential scaling since zoom is always multiplicative with the existing
                 // value This is the right thing since `exp(n/2)^2 == exp(n)`
                 // (two small steps are the same as one larger step)
@@ -116,6 +122,7 @@ impl imp::LpImage {
 
                 let zoom = imp.zoom_target.get() * zoom_factor;
 
+                imp.scroll_zoomed.set(true);
                 if animated {
                     obj.zoom_to(zoom);
                 } else {
@@ -162,7 +169,9 @@ impl imp::LpImage {
                     }
                 } else {
                     // fullscreen
-                    obj.activate_action("win.toggle-fullscreen", None).unwrap();
+                    if let Err(err) = obj.activate_action("win.toggle-fullscreen", None) {
+                        tracing::warn!("Failed to activate win.toggle-fullscreen: {err}");
+                    }
                 }
             }
         ));
@@ -222,6 +231,16 @@ impl imp::LpImage {
             }
         ));
 
+        drag_gesture.connect_cancel(glib::clone!(
+            #[weak]
+            obj,
+            move |_, _| {
+                tracing::trace!("Drag gesture cancelled");
+                obj.set_cursor(None);
+                obj.imp().last_drag_value.set(None);
+            }
+        ));
+
         // Rotate
         let rotation_gesture = gtk::GestureRotate::new();
         obj.add_controller(rotation_gesture.clone());
@@ -231,7 +250,11 @@ impl imp::LpImage {
             obj,
             move |_, _| {
                 tracing::trace!("Rotate gesture begin");
-                obj.imp().cancel_deceleration();
+                let imp = obj.imp();
+                imp.cancel_deceleration();
+                if let Some(anim) = imp.rotation_animation.get() {
+                    anim.pause();
+                }
             }
         ));
 
@@ -243,7 +266,7 @@ impl imp::LpImage {
 
                 // Only reset rotation if scale gesture is locked in
                 if let Some(Gesture::Scale) = obj.imp().locked_gestured.get() {
-                    obj.imp().rotation.set(obj.imp().rotation_target.get());
+                    obj.set_rotation(obj.imp().rotation_target.get());
                     return;
                 }
 
@@ -271,10 +294,31 @@ impl imp::LpImage {
             obj,
             move |_, _| {
                 tracing::debug!("Rotate gesture end");
+                let imp = obj.imp();
+                let was_rotate = matches!(imp.locked_gestured.get(), Some(Gesture::Rotate(_)));
+                imp.locked_gestured.set(None);
 
-                let angle = (obj.rotation() / 90.).round() * 90. - obj.imp().rotation_target.get();
-                obj.rotate_by(angle);
-                obj.imp().locked_gestured.set(None);
+                if was_rotate || (obj.rotation() - imp.rotation_target.get()).abs() > f64::EPSILON {
+                    let angle = (obj.rotation() / 90.).round() * 90. - imp.rotation_target.get();
+                    obj.rotate_by(angle);
+                }
+            }
+        ));
+
+        rotation_gesture.connect_cancel(glib::clone!(
+            #[weak]
+            obj,
+            move |_, _| {
+                tracing::debug!("Rotate gesture cancelled");
+                let imp = obj.imp();
+                if matches!(imp.locked_gestured.get(), Some(Gesture::Rotate(_))) {
+                    imp.locked_gestured.set(None);
+                    obj.set_rotation(imp.rotation_target.get());
+                } else {
+                    imp.locked_gestured.set(None);
+                }
+                imp.configure_adjustments();
+                obj.queue_draw();
             }
         ));
 
@@ -290,6 +334,11 @@ impl imp::LpImage {
 
                 let imp = obj.imp();
                 imp.cancel_deceleration();
+                if let Some(anim) = imp.zoom_animation.get() {
+                    anim.pause();
+                }
+                imp.zoom_cursor_target.set(None);
+                imp.set_zoom_target(obj.zoom());
                 imp.zoom_gesture_center.set(gesture.bounding_box_center());
             }
         ));
@@ -338,17 +387,46 @@ impl imp::LpImage {
                 let imp = obj.imp();
                 tracing::debug!("Zoom gesture end");
 
+                let was_rotate = matches!(imp.locked_gestured.get(), Some(Gesture::Rotate(_)));
+                imp.locked_gestured.set(None);
+                imp.zoom_gesture_center.set(None);
+
+                if was_rotate {
+                    return;
+                }
+
                 let rotation_target = (obj.rotation() / 90.).round() * 90.;
-                if obj.zoom() < imp.zoom_level_best_fit_for_rotation(rotation_target)
-                    && obj.fit_mode() != FitMode::ExactVolatile
-                {
-                    obj.zoom_to(imp.zoom_level_best_fit_for_rotation(rotation_target));
+                let best_fit = imp.zoom_level_best_fit_for_rotation(rotation_target);
+                if obj.zoom() < best_fit && obj.fit_mode() != FitMode::ExactVolatile {
+                    obj.zoom_to(best_fit);
                 } else {
                     // rubberband if over highest zoom level and sets `zoom_target`
-                    obj.zoom_to(obj.zoom());
-                };
+                    obj.zoom_to_exact(obj.zoom());
+                }
+            }
+        ));
 
-                imp.locked_gestured.set(None);
+        zoom_gesture.connect_cancel(glib::clone!(
+            #[weak]
+            obj,
+            move |_, _| {
+                tracing::debug!("Zoom gesture cancelled");
+                let imp = obj.imp();
+                imp.zoom_gesture_center.set(None);
+                if matches!(imp.locked_gestured.get(), Some(Gesture::Scale)) {
+                    imp.locked_gestured.set(None);
+                    let rotation_target = (obj.rotation() / 90.).round() * 90.;
+                    let best_fit = imp.zoom_level_best_fit_for_rotation(rotation_target);
+                    if obj.zoom() < best_fit && obj.fit_mode() != FitMode::ExactVolatile {
+                        obj.zoom_to(best_fit);
+                    } else {
+                        obj.zoom_to_exact(obj.zoom());
+                    }
+                } else {
+                    imp.locked_gestured.set(None);
+                }
+                imp.configure_adjustments();
+                obj.queue_draw();
             }
         ));
 
@@ -358,7 +436,7 @@ impl imp::LpImage {
     /// Cancel kinetic scrolling movements, needed for some gestures
     ///
     /// If deceleration is not canceled gestures become buggy.
-    fn cancel_deceleration(&self) {
+    pub(super) fn cancel_deceleration(&self) {
         if let Some(scrolled_window) = self
             .obj()
             .parent()

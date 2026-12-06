@@ -21,7 +21,7 @@ impl imp::LpImage {
     pub fn set_rotation(&self, rotation: f64) {
         let obj = self.obj();
 
-        if rotation == obj.rotation() {
+        if !rotation.is_finite() || rotation == obj.rotation() {
             return;
         }
 
@@ -57,6 +57,8 @@ impl imp::LpImage {
                 obj,
                 move |_| {
                     let imp = obj.imp();
+                    imp.configure_adjustments();
+                    obj.queue_draw();
                     if let Some(new_file) = imp.queued_reload.replace(None) {
                         glib::spawn_future_local(async move {
                             tracing::debug!("Animation finished: Executing delayed reload");
@@ -75,19 +77,25 @@ impl LpImage {
     /// Set rotation and mirroring to the state would have after loading
     pub fn reset_rotation(&self) {
         tracing::debug!("Resetting rotation");
+        if let Some(animation) = self.imp().rotation_animation.get() {
+            animation.pause();
+        }
         let orientation = self.metadata().orientation();
-        self.imp()
-            .rotation_target
-            .set(orientation.rotate().degrees() as f64);
+        let degrees = orientation.rotate().degrees() as f64;
+        self.imp().rotation_target.set(degrees);
         self.set_mirrored(orientation.mirror());
-        self.set_rotation(orientation.rotate().degrees() as f64);
+        self.set_rotation(degrees);
     }
 
     pub fn rotate_by(&self, angle: f64) {
+        if !angle.is_finite() {
+            return;
+        }
+
         let imp = self.imp();
 
         tracing::debug!("Rotate by {} degrees", angle);
-        let target = &self.imp().rotation_target;
+        let target = &imp.rotation_target;
         target.set(target.get() + angle);
 
         let rotation_animation = imp.rotation_animation();
@@ -97,19 +105,27 @@ impl LpImage {
         rotation_animation.play();
 
         if self.is_best_fit() {
-            let zoom_animation = imp.zoom_animation();
+            let target_zoom = imp.zoom_level_best_fit_for_rotation(target.get());
+            imp.zoom_cursor_target.set(None);
+            imp.set_zoom_target(target_zoom);
 
-            zoom_animation.set_value_from(self.zoom());
-            zoom_animation.set_value_to(imp.zoom_level_best_fit_for_rotation(target.get()));
-            zoom_animation.play();
+            if (target_zoom - self.zoom()).abs() >= f64::EPSILON {
+                let zoom_animation = imp.zoom_animation();
+                zoom_animation.set_value_from(self.zoom());
+                zoom_animation.set_value_to(target_zoom);
+                zoom_animation.play();
+            } else if let Some(zoom_animation) = imp.zoom_animation.get() {
+                zoom_animation.pause();
+            }
         }
 
-        if let Ok(r) = gufo::common::orientation::Rotation::try_from(angle)
+        let normalized_angle = ((angle / 90.).round() * 90.).rem_euclid(360.);
+        if let Ok(r) = gufo::common::orientation::Rotation::try_from(normalized_angle)
             && r != gufo::common::orientation::Rotation::_0
         {
             tracing::debug!("Editing image to rotate by {r:?}");
             let operation = glycin::Operation::Rotate(r);
-            let editing_queue = &self.imp().editing_queue;
+            let editing_queue = &imp.editing_queue;
             editing_queue.push(operation);
             editing_queue.write_to_image(self);
         }

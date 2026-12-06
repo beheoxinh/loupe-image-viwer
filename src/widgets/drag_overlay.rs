@@ -20,7 +20,7 @@
 //!
 //! This implementation is inspired by [Amberol](https://gitlab.gnome.org/World/amberol)
 
-use std::cell::OnceCell;
+use std::cell::RefCell;
 use std::marker::PhantomData;
 
 use adw::prelude::*;
@@ -45,8 +45,8 @@ mod imp {
         pub overlay: TemplateChild<gtk::Overlay>,
         #[template_child]
         pub revealer: TemplateChild<gtk::Revealer>,
-        #[property(set = Self::set_drop_target, get, explicit_notify, construct_only)]
-        pub drop_target: OnceCell<gtk::DropTarget>,
+        #[property(set = Self::set_drop_target, get, nullable, explicit_notify, construct_only)]
+        pub drop_target: RefCell<Option<gtk::DropTarget>>,
     }
 
     #[glib::object_subclass]
@@ -80,17 +80,19 @@ mod imp {
     impl BinImpl for LpDragOverlay {}
 
     impl LpDragOverlay {
-        pub fn set_drop_target(&self, drop_target: gtk::DropTarget) {
-            drop_target.connect_current_drop_notify(glib::clone!(
-                #[weak(rename_to = revealer)]
-                self.revealer,
-                move |target| {
-                    let reveal = target.current_drop().is_some();
-                    revealer.set_reveal_child(reveal);
-                }
-            ));
+        pub fn set_drop_target(&self, drop_target: Option<gtk::DropTarget>) {
+            if let Some(ref drop_target) = drop_target {
+                drop_target.connect_current_drop_notify(glib::clone!(
+                    #[weak(rename_to = revealer)]
+                    self.revealer,
+                    move |target| {
+                        let reveal = target.current_drop().is_some();
+                        revealer.set_reveal_child(reveal);
+                    }
+                ));
+            }
 
-            self.drop_target.set(drop_target).unwrap();
+            self.drop_target.replace(drop_target);
 
             self.obj().notify("drop-target");
         }

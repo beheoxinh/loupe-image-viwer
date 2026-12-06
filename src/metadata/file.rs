@@ -35,7 +35,6 @@ impl FileInfo {
             vec![
                 gio::FILE_ATTRIBUTE_STANDARD_DISPLAY_NAME,
                 gio::FILE_ATTRIBUTE_STANDARD_SIZE,
-                gio::FILE_ATTRIBUTE_STANDARD_CONTENT_TYPE,
                 gio::FILE_ATTRIBUTE_TIME_CREATED,
                 gio::FILE_ATTRIBUTE_TIME_MODIFIED,
                 ATTRIBUTE_HOST_PATH,
@@ -43,8 +42,11 @@ impl FileInfo {
         )
         .await?;
 
-        let size = file_info.size();
-        let file_size = if size > 0 { Some(size as u64) } else { None };
+        let file_size = if file_info.has_attribute(gio::FILE_ATTRIBUTE_STANDARD_SIZE) {
+            u64::try_from(file_info.size()).ok()
+        } else {
+            None
+        };
 
         Ok(Self {
             display_name: file_info.display_name(),

@@ -22,6 +22,7 @@
 //! regardless of the zoom level used for displaying the image.
 
 use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::sync::LazyLock;
 
 use adw::prelude::*;
@@ -131,6 +132,10 @@ const MAX_UNDO_BYTES: usize = 512 * 1024 * 1024;
 /// rejected before allocating, not after.
 const MAX_CANVAS_SIDE: i32 = 32_767;
 
+/// Largest side eligible for GPU texture caching in `snapshot()`. Canvases
+/// above this keep the Cairo fallback to stay within common GPU texture limits.
+const MAX_GPU_TEXTURE_SIDE: i32 = 8_192;
+
 /// Why these dimensions cannot back a drawing canvas, if they cannot.
 fn canvas_size_error(width: i32, height: i32) -> Option<String> {
     (width <= 0 || height <= 0 || width > MAX_CANVAS_SIDE || height > MAX_CANVAS_SIDE).then(|| {
@@ -145,9 +150,7 @@ fn canvas_size_error(width: i32, height: i32) -> Option<String> {
 /// the whole image per stroke — 48 MB at 12 MP — which is what made drawing
 /// feel laggy. When the touched region is known, only that rectangle is kept:
 /// shapes, clipping and the filters know their bounds up front, and the
-/// freehand tools record every segment they paint as the stroke goes on. Only
-/// the tools whose reach cannot be predicted (bucket fill and text) still fall
-/// back to a whole-surface copy.
+/// freehand tools record every segment they paint as the stroke goes on.
 #[derive(Clone, Copy)]
 enum Dirty {
     /// Whole surface.
@@ -170,14 +173,18 @@ impl Dirty {
     }
 }
 
-/// The pixels captured for one undo step. A freehand stroke paints a long,
-/// thin trail, so storing its bounding box would copy far more than the stroke
-/// actually touches — the trail is recorded as a list of segments instead.
+/// The pixels captured for one undo step.
 enum UndoPixels {
     /// Whole surface, or one contiguous rectangle of it.
     Snapshot(UndoSnapshot),
     /// Pieces of the surface that were painted over during a single drag.
     Segments(Vec<UndoSnapshot>),
+    /// Full-surface snapshot with dimensions, used for resize/rotate/crop.
+    Full {
+        width: i32,
+        height: i32,
+        data: Vec<u8>,
+    },
 }
 
 /// A rectangular piece of a surface, kept as a flat buffer of `width * 4`
@@ -195,17 +202,18 @@ struct UndoSnapshot {
 impl UndoSnapshot {
     /// Capture the rectangle `dirty` covers, in image pixels.
     fn capture(surface: &mut cairo::ImageSurface, dirty: Dirty) -> Self {
-        let surface_width = surface.width() as usize;
-        let surface_height = surface.height() as usize;
-        let surface_stride = surface.stride() as usize;
+        surface.flush();
+        let surface_width = surface.width().max(0) as usize;
+        let surface_height = surface.height().max(0) as usize;
+        let surface_stride = surface.stride().max(0) as usize;
 
         let (x0, y0, x1, y1) = match dirty {
             Dirty::All => (0, 0, surface_width, surface_height),
             Dirty::Rect(x0, y0, x1, y1) => {
-                let x0 = (x0.max(0.) as usize).min(surface_width);
-                let y0 = (y0.max(0.) as usize).min(surface_height);
-                let x1 = (x1.max(0.) as usize).min(surface_width);
-                let y1 = (y1.max(0.) as usize).min(surface_height);
+                let x0 = (x0.floor().max(0.) as usize).min(surface_width);
+                let y0 = (y0.floor().max(0.) as usize).min(surface_height);
+                let x1 = (x1.ceil().max(0.) as usize).min(surface_width);
+                let y1 = (y1.ceil().max(0.) as usize).min(surface_height);
                 if x1 < x0 || y1 < y0 {
                     (x0, y0, x0, y0)
                 } else {
@@ -228,24 +236,40 @@ impl UndoSnapshot {
             return empty;
         }
 
+        let Some(row_bytes) = width.checked_mul(4) else {
+            return empty;
+        };
+        if surface_stride < row_bytes {
+            return empty;
+        }
+
         let Ok(source) = surface.data() else {
             return empty;
         };
 
-        // Cairo hands out premultiplied ARGB32, so an all-zero region is fully
-        // transparent and does not need to be stored at all.
-        let row_bytes = width * 4;
-        let mut data = Vec::with_capacity(row_bytes * height);
+        // Scan before allocating so fully transparent regions cost zero heap memory.
         let mut is_transparent = true;
-
         for row in y0..y1 {
             let start = row * surface_stride + x0 * 4;
-            let row_slice = &source[start..start + row_bytes];
-            if is_transparent && row_slice.iter().any(|byte| *byte != 0) {
-                is_transparent = false;
+            if start + row_bytes > source.len() {
+                return empty;
             }
-            data.extend_from_slice(row_slice);
+            if source[start..start + row_bytes].iter().any(|&byte| byte != 0) {
+                is_transparent = false;
+                break;
+            }
         }
+
+        let data = if is_transparent {
+            None
+        } else {
+            let mut buf = Vec::with_capacity(row_bytes * height);
+            for row in y0..y1 {
+                let start = row * surface_stride + x0 * 4;
+                buf.extend_from_slice(&source[start..start + row_bytes]);
+            }
+            Some(buf)
+        };
 
         drop(source);
 
@@ -254,7 +278,7 @@ impl UndoSnapshot {
             y0,
             width,
             height,
-            data: (!is_transparent).then_some(data),
+            data,
         }
     }
 
@@ -270,6 +294,122 @@ impl UndoSnapshot {
 }
 
 impl UndoPixels {
+    /// Capture an entire surface into `UndoPixels::Full`.
+    fn capture_full(surface: &mut cairo::ImageSurface) -> Option<Self> {
+        surface.flush();
+        let width = surface.width();
+        let height = surface.height();
+        if width <= 0 || height <= 0 {
+            return None;
+        }
+        let w = width as usize;
+        let h = height as usize;
+        let row_bytes = w.checked_mul(4)?;
+        let total_bytes = row_bytes.checked_mul(h)?;
+        let stride = surface.stride().max(0) as usize;
+        if stride < row_bytes {
+            return None;
+        }
+        let source = surface.data().ok()?;
+        if source.len() < stride.checked_mul(h)? {
+            return None;
+        }
+        let mut data = Vec::with_capacity(total_bytes);
+        for row in 0..h {
+            let start = row * stride;
+            data.extend_from_slice(&source[start..start + row_bytes]);
+        }
+        Some(UndoPixels::Full { width, height, data })
+    }
+
+    /// Restore pixels into `surface_slot`, replacing the surface if dimensions
+    /// differ. Returns `(restored, dimensions_changed)`.
+    fn restore_into_slot(&self, surface_slot: &mut Option<cairo::ImageSurface>) -> (bool, bool) {
+        match self {
+            UndoPixels::Full {
+                width,
+                height,
+                data,
+            } => {
+                let Some(surface) = surface_slot.as_mut() else {
+                    return (false, false);
+                };
+                let dims_changed = surface.width() != *width || surface.height() != *height;
+                if *width <= 0 || *height <= 0 {
+                    return (false, false);
+                }
+                let Some(row_bytes) = (*width as usize).checked_mul(4) else {
+                    return (false, false);
+                };
+                let Some(expected) = row_bytes.checked_mul(*height as usize) else {
+                    return (false, false);
+                };
+                if data.len() != expected {
+                    return (false, false);
+                }
+
+                if dims_changed {
+                    let Ok(mut new_surface) =
+                        cairo::ImageSurface::create(cairo::Format::ARgb32, *width, *height)
+                    else {
+                        return (false, false);
+                    };
+                    let target_stride = new_surface.stride().max(0) as usize;
+                    if target_stride < row_bytes {
+                        return (false, false);
+                    }
+                    let Ok(mut target) = new_surface.data() else {
+                        return (false, false);
+                    };
+                    if target.len() < target_stride.saturating_mul(*height as usize) {
+                        return (false, false);
+                    }
+                    for row in 0..*height as usize {
+                        let src_off = row * row_bytes;
+                        let dst_off = row * target_stride;
+                        target[dst_off..dst_off + row_bytes]
+                            .copy_from_slice(&data[src_off..src_off + row_bytes]);
+                    }
+                    drop(target);
+                    new_surface.mark_dirty();
+                    *surface = new_surface;
+                    (true, true)
+                } else {
+                    surface.flush();
+                    let target_stride = surface.stride().max(0) as usize;
+                    if target_stride < row_bytes {
+                        return (false, false);
+                    }
+                    let Ok(mut target) = surface.data() else {
+                        return (false, false);
+                    };
+                    if target.len() < target_stride.saturating_mul(*height as usize) {
+                        return (false, false);
+                    }
+                    for row in 0..*height as usize {
+                        let src_off = row * row_bytes;
+                        let dst_off = row * target_stride;
+                        target[dst_off..dst_off + row_bytes]
+                            .copy_from_slice(&data[src_off..src_off + row_bytes]);
+                    }
+                    drop(target);
+                    surface.mark_dirty();
+                    (true, false)
+                }
+            }
+            _ => {
+                let Some(surface) = surface_slot.as_mut() else {
+                    return (false, false);
+                };
+                let ok = self.restore_into(surface);
+                if ok {
+                    surface.mark_dirty();
+                }
+                (ok, false)
+            }
+        }
+    }
+
     /// Put every captured piece back where it came from.
     ///
     /// Returns `false` when a piece does not fit the surface it is being
@@ -287,25 +427,68 @@ impl UndoPixels {
                     .rev()
                     .all(|snapshot| restore_snapshot(surface, snapshot))
             }
+            UndoPixels::Full {
+                width,
+                height,
+                data,
+            } => {
+                if *width <= 0
+                    || *height <= 0
+                    || surface.width() != *width
+                    || surface.height() != *height
+                {
+                    return false;
+                }
+                let Some(row_bytes) = (*width as usize).checked_mul(4) else {
+                    return false;
+                };
+                let Some(expected) = row_bytes.checked_mul(*height as usize) else {
+                    return false;
+                };
+                if data.len() != expected {
+                    return false;
+                }
+                surface.flush();
+                let target_stride = surface.stride().max(0) as usize;
+                if target_stride < row_bytes {
+                    return false;
+                }
+                let Ok(mut target) = surface.data() else {
+                    return false;
+                };
+                if target.len() < target_stride.saturating_mul(*height as usize) {
+                    return false;
+                }
+                for row in 0..*height as usize {
+                    let src_off = row * row_bytes;
+                    let dst_off = row * target_stride;
+                    target[dst_off..dst_off + row_bytes]
+                        .copy_from_slice(&data[src_off..src_off + row_bytes]);
+                }
+                drop(target);
+                surface.mark_dirty();
+                true
+            }
         }
     }
 
     /// Capture what `surface` holds right now over the same pixels this step
     /// covers, so the step can be reversed.
-    fn capture_current(&self, surface: &mut cairo::ImageSurface) -> Self {
+    fn capture_current(&self, surface: &mut cairo::ImageSurface) -> Option<Self> {
         let capture = |surface: &mut cairo::ImageSurface, snapshot: &UndoSnapshot| {
             let (x0, y0, x1, y1) = snapshot.rect();
             UndoSnapshot::capture(surface, Dirty::Rect(x0, y0, x1, y1))
         };
 
         match self {
-            UndoPixels::Snapshot(snapshot) => UndoPixels::Snapshot(capture(surface, snapshot)),
-            UndoPixels::Segments(segments) => UndoPixels::Segments(
+            UndoPixels::Snapshot(snapshot) => Some(UndoPixels::Snapshot(capture(surface, snapshot))),
+            UndoPixels::Segments(segments) => Some(UndoPixels::Segments(
                 segments
                     .iter()
                     .map(|snapshot| capture(surface, snapshot))
                     .collect(),
-            ),
+            )),
+            UndoPixels::Full { .. } => UndoPixels::capture_full(surface),
         }
     }
 
@@ -317,40 +500,220 @@ impl UndoPixels {
         match self {
             UndoPixels::Snapshot(snapshot) => captured(snapshot),
             UndoPixels::Segments(segments) => segments.iter().map(captured).sum(),
+            UndoPixels::Full { data, .. } => data.len() as u64,
         }
     }
 }
 
 fn restore_snapshot(surface: &mut cairo::ImageSurface, snapshot: &UndoSnapshot) -> bool {
-    let surface_width = surface.width() as usize;
-    let surface_height = surface.height() as usize;
-    if snapshot.x0 + snapshot.width > surface_width || snapshot.y0 + snapshot.height > surface_height
+    let surface_width = surface.width().max(0) as usize;
+    let surface_height = surface.height().max(0) as usize;
+    if snapshot.x0.saturating_add(snapshot.width) > surface_width
+        || snapshot.y0.saturating_add(snapshot.height) > surface_height
     {
         return false;
     }
+    if snapshot.width == 0 || snapshot.height == 0 {
+        return true;
+    }
 
-    let target_stride = surface.stride() as usize;
+    surface.flush();
+    let Some(row_bytes) = snapshot.width.checked_mul(4) else {
+        return false;
+    };
+    let target_stride = surface.stride().max(0) as usize;
+    if target_stride < snapshot.x0.saturating_mul(4).saturating_add(row_bytes) {
+        return false;
+    }
     let Ok(mut target) = surface.data() else {
         return false;
     };
-
-    let Some(data) = snapshot.data.as_ref() else {
-        for row in snapshot.y0..snapshot.y0 + snapshot.height {
-            let start = row * target_stride + snapshot.x0 * 4;
-            target[start..start + snapshot.width * 4].fill(0);
-        }
-        return true;
-    };
-
-    let row_bytes = snapshot.width * 4;
-    for row in 0..snapshot.height {
-        let source = row * row_bytes;
-        let target_offset = (snapshot.y0 + row) * target_stride + snapshot.x0 * 4;
-        target[target_offset..target_offset + row_bytes]
-            .copy_from_slice(&data[source..source + row_bytes]);
+    if target.len() < snapshot.y0.saturating_add(snapshot.height).saturating_mul(target_stride) {
+        return false;
     }
 
+    match snapshot.data.as_ref() {
+        None => {
+            for row in snapshot.y0..snapshot.y0 + snapshot.height {
+                let start = row * target_stride + snapshot.x0 * 4;
+                target[start..start + row_bytes].fill(0);
+            }
+        }
+        Some(data) => {
+            if data.len() < snapshot.height.saturating_mul(row_bytes) {
+                return false;
+            }
+            for row in 0..snapshot.height {
+                let source = row * row_bytes;
+                let target_offset = (snapshot.y0 + row) * target_stride + snapshot.x0 * 4;
+                target[target_offset..target_offset + row_bytes]
+                    .copy_from_slice(&data[source..source + row_bytes]);
+            }
+        }
+    }
+
+    drop(target);
+    surface.mark_dirty();
     true
+}
+
+struct UndoEntry {
+    pixels: UndoPixels,
+    prev_revision: u64,
+    next_revision: u64,
+    selection_before: Option<(f64, f64, f64, f64)>,
+    selection_after: Option<(f64, f64, f64, f64)>,
+    sync_selection: bool,
+}
+
+enum UndoOutcome {
+    Empty,
+    Failed,
+    Applied {
+        dimensions_changed: bool,
+        new_selection: Option<Option<(f64, f64, f64, f64)>>,
+    },
+}
+
+#[derive(Default)]
+struct UndoHistory {
+    undo_stack: Vec<UndoEntry>,
+    redo_stack: Vec<UndoEntry>,
+    revision_seq: u64,
+    current_revision: u64,
+    saved_revision: Option<u64>,
+}
+
+impl UndoHistory {
+    fn reset(&mut self) {
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.revision_seq = 0;
+        self.current_revision = 0;
+        self.saved_revision = Some(0);
+    }
+
+    fn mark_saved(&mut self) {
+        self.saved_revision = Some(self.current_revision);
+    }
+
+    fn is_changed(&self) -> bool {
+        self.saved_revision != Some(self.current_revision)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn push(
+        &mut self,
+        pixels: UndoPixels,
+        selection_change: Option<(Option<(f64, f64, f64, f64)>, Option<(f64, f64, f64, f64)>)>,
+    ) {
+        let prev_revision = self.current_revision;
+        self.revision_seq = self.revision_seq.wrapping_add(1);
+        let next_revision = self.revision_seq;
+        self.current_revision = next_revision;
+
+        let (sync_selection, selection_before, selection_after) = match selection_change {
+            Some((before, after)) => (true, before, after),
+            None => (false, None, None),
+        };
+
+        self.undo_stack.push(UndoEntry {
+            pixels,
+            prev_revision,
+            next_revision,
+            selection_before,
+            selection_after,
+            sync_selection,
+        });
+
+        while self.undo_stack.len() > 1
+            && (self.undo_stack.len() > MAX_UNDO_STEPS
+                || self
+                    .undo_stack
+                    .iter()
+                    .map(|entry| entry.pixels.pixels())
+                    .sum::<u64>()
+                    > MAX_UNDO_BYTES as u64)
+        {
+            self.undo_stack.remove(0);
+        }
+
+        self.redo_stack.clear();
+    }
+
+    fn discard_last(&mut self) {
+        if let Some(popped) = self.undo_stack.pop() {
+            self.current_revision = popped.prev_revision;
+        }
+    }
+
+    fn undo(&mut self, surface_slot: &mut Option<cairo::ImageSurface>) -> UndoOutcome {
+        let Some(entry) = self.undo_stack.pop() else {
+            return UndoOutcome::Empty;
+        };
+        let Some(surface) = surface_slot.as_mut() else {
+            self.undo_stack.push(entry);
+            return UndoOutcome::Failed;
+        };
+        let Some(current) = entry.pixels.capture_current(surface) else {
+            self.undo_stack.push(entry);
+            return UndoOutcome::Failed;
+        };
+        let (restored, dimensions_changed) = entry.pixels.restore_into_slot(surface_slot);
+        if !restored {
+            self.undo_stack.push(entry);
+            return UndoOutcome::Failed;
+        }
+
+        self.current_revision = entry.prev_revision;
+        self.redo_stack.push(UndoEntry {
+            pixels: current,
+            prev_revision: entry.prev_revision,
+            next_revision: entry.next_revision,
+            selection_before: entry.selection_before,
+            selection_after: entry.selection_after,
+            sync_selection: entry.sync_selection,
+        });
+
+        UndoOutcome::Applied {
+            dimensions_changed,
+            new_selection: entry.sync_selection.then_some(entry.selection_before),
+        }
+    }
+
+    fn redo(&mut self, surface_slot: &mut Option<cairo::ImageSurface>) -> UndoOutcome {
+        let Some(entry) = self.redo_stack.pop() else {
+            return UndoOutcome::Empty;
+        };
+        let Some(surface) = surface_slot.as_mut() else {
+            self.redo_stack.push(entry);
+            return UndoOutcome::Failed;
+        };
+        let Some(current) = entry.pixels.capture_current(surface) else {
+            self.redo_stack.push(entry);
+            return UndoOutcome::Failed;
+        };
+        let (restored, dimensions_changed) = entry.pixels.restore_into_slot(surface_slot);
+        if !restored {
+            self.redo_stack.push(entry);
+            return UndoOutcome::Failed;
+        }
+
+        self.current_revision = entry.next_revision;
+        self.undo_stack.push(UndoEntry {
+            pixels: current,
+            prev_revision: entry.prev_revision,
+            next_revision: entry.next_revision,
+            selection_before: entry.selection_before,
+            selection_after: entry.selection_after,
+            sync_selection: entry.sync_selection,
+        });
+
+        UndoOutcome::Applied {
+            dimensions_changed,
+            new_selection: entry.sync_selection.then_some(entry.selection_after),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -374,10 +737,15 @@ mod imp {
 
     pub struct LpDrawCanvas {
         pub(super) surface: RefCell<Option<cairo::ImageSurface>>,
-        pub(super) undo_stack: RefCell<Vec<UndoPixels>>,
-        pub(super) redo_stack: RefCell<Vec<UndoPixels>>,
+        pub(super) cached_texture: RefCell<Option<gdk::MemoryTexture>>,
+        pub(super) texture_dirty: Cell<bool>,
+        pub(super) surface_generation: Cell<u64>,
+        pub(super) history: RefCell<UndoHistory>,
         pub(super) preview: RefCell<Option<Preview>>,
         pub(super) stroke: RefCell<Option<Stroke>>,
+        pub(super) stroke_overlay: RefCell<Option<cairo::ImageSurface>>,
+        pub(super) stroke_overlay_alpha: Cell<f64>,
+        pub(super) stroke_overlay_bounds: Cell<Option<(f64, f64, f64, f64)>>,
         pub(super) tool: Cell<DrawTool>,
         pub(super) color: RefCell<gdk::RGBA>,
         pub(super) line_width: Cell<f64>,
@@ -386,31 +754,46 @@ mod imp {
         /// Active selection in image coordinates: `(x0, y0, x1, y1)`.
         pub(super) selection: RefCell<Option<(f64, f64, f64, f64)>>,
         /// Set when a drag committed an edit, so the click that GTK delivers
-        /// right after the drag ends does not repeat it (an extra dot for the
-        /// freehand tools, or clearing the selection for the select tool).
+        /// right after the drag ends does not repeat it.
         pub(super) suppress_click: Cell<bool>,
         /// Pixels touched by the freehand stroke in progress, captured one
         /// segment at a time. They become a single undo step on drag end.
         pub(super) stroke_undo: RefCell<Vec<UndoSnapshot>>,
+        /// Deferred Move lift `(x0, y0, w, h)` waiting for actual pointer motion.
+        pub(super) pending_move: Cell<Option<(f64, f64, i32, i32)>>,
+        /// Whether the active floating Move operation pushed an undo entry.
+        pub(super) move_undo_pushed: Cell<bool>,
         /// Floating selection lifted from the canvas for moving.
         pub(super) floating_selection: RefCell<Option<FloatingSelection>>,
-        /// Zoom multiplier (1.0 = best fit, up to 30.0).
+        /// Active text input popover weak reference.
+        pub(super) active_popover: RefCell<Option<glib::WeakRef<gtk::Popover>>>,
+        /// Zoom multiplier (1.0 = best fit, up to 50.0).
         pub(super) zoom: Cell<f64>,
         /// Pan offset in display pixels.
         pub(super) pan: Cell<(f64, f64)>,
-        /// Pan drag initial offset.
+        /// Pan drag initial offset for `Move` tool pan.
         pub(super) pan_drag_start: Cell<(f64, f64)>,
         pub(super) is_panning: Cell<bool>,
+        /// Pan drag initial offset for middle mouse button pan.
+        pub(super) middle_pan_drag_start: Cell<(f64, f64)>,
+        pub(super) is_middle_panning: Cell<bool>,
+        /// Last known cursor position in widget coordinates.
+        pub(super) pointer_pos: Cell<Option<(f64, f64)>>,
     }
 
     impl Default for LpDrawCanvas {
         fn default() -> Self {
             Self {
                 surface: RefCell::new(None),
-                undo_stack: RefCell::new(Vec::new()),
-                redo_stack: RefCell::new(Vec::new()),
+                cached_texture: RefCell::new(None),
+                texture_dirty: Cell::new(true),
+                surface_generation: Cell::new(0),
+                history: RefCell::new(UndoHistory::default()),
                 preview: RefCell::new(None),
                 stroke: RefCell::new(None),
+                stroke_overlay: RefCell::new(None),
+                stroke_overlay_alpha: Cell::new(1.0),
+                stroke_overlay_bounds: Cell::new(None),
                 tool: Cell::new(DrawTool::default()),
                 color: RefCell::new(gdk::RGBA::new(1., 0., 0., 1.)),
                 line_width: Cell::new(4.),
@@ -419,11 +802,17 @@ mod imp {
                 selection: RefCell::new(None),
                 suppress_click: Cell::new(false),
                 stroke_undo: RefCell::new(Vec::new()),
+                pending_move: Cell::new(None),
+                move_undo_pushed: Cell::new(false),
                 floating_selection: RefCell::new(None),
+                active_popover: RefCell::new(None),
                 zoom: Cell::new(1.0),
                 pan: Cell::new((0.0, 0.0)),
                 pan_drag_start: Cell::new((0.0, 0.0)),
                 is_panning: Cell::new(false),
+                middle_pan_drag_start: Cell::new((0.0, 0.0)),
+                is_middle_panning: Cell::new(false),
+                pointer_pos: Cell::new(None),
             }
         }
     }
@@ -444,6 +833,7 @@ mod imp {
             self.parent_constructed();
 
             let obj = self.obj();
+            obj.set_focusable(true);
 
             let click = gtk::GestureClick::new();
             click.set_button(gdk::BUTTON_PRIMARY);
@@ -472,12 +862,27 @@ mod imp {
             drag.connect_drag_update(glib::clone!(
                 #[weak(rename_to = canvas)]
                 obj,
-                move |_, dx, dy| canvas.imp().handle_drag_update(dx, dy)
+                move |gesture, dx, dy| {
+                    let shift = gesture
+                        .current_event_state()
+                        .contains(gdk::ModifierType::SHIFT_MASK);
+                    canvas.imp().handle_drag_update(dx, dy, shift);
+                }
             ));
             drag.connect_drag_end(glib::clone!(
                 #[weak(rename_to = canvas)]
                 obj,
-                move |_, dx, dy| canvas.imp().handle_drag_end(dx, dy)
+                move |gesture, dx, dy| {
+                    let shift = gesture
+                        .current_event_state()
+                        .contains(gdk::ModifierType::SHIFT_MASK);
+                    canvas.imp().handle_drag_end(dx, dy, shift);
+                }
+            ));
+            drag.connect_cancel(glib::clone!(
+                #[weak(rename_to = canvas)]
+                obj,
+                move |_, _| canvas.imp().cancel_primary_drag()
             ));
             obj.add_controller(drag);
 
@@ -488,8 +893,8 @@ mod imp {
                 obj,
                 move |_, _, _| {
                     let imp = canvas.imp();
-                    imp.pan_drag_start.set(imp.pan.get());
-                    imp.is_panning.set(true);
+                    imp.middle_pan_drag_start.set(imp.pan.get());
+                    imp.is_middle_panning.set(true);
                 }
             ));
             middle_drag.connect_drag_update(glib::clone!(
@@ -497,20 +902,48 @@ mod imp {
                 obj,
                 move |_, dx, dy| {
                     let imp = canvas.imp();
-                    let start = imp.pan_drag_start.get();
-                    imp.pan.set((start.0 + dx, start.1 + dy));
+                    if !imp.is_middle_panning.get() {
+                        return;
+                    }
+                    let start = imp.middle_pan_drag_start.get();
+                    let new_pan = imp.clamp_pan((start.0 + dx, start.1 + dy), imp.zoom.get());
+                    imp.pan.set(new_pan);
                     canvas.queue_draw();
                 }
             ));
             middle_drag.connect_drag_end(glib::clone!(
                 #[weak(rename_to = canvas)]
                 obj,
-                move |_, _, _| canvas.imp().is_panning.set(false)
+                move |_, _, _| canvas.imp().is_middle_panning.set(false)
+            ));
+            middle_drag.connect_cancel(glib::clone!(
+                #[weak(rename_to = canvas)]
+                obj,
+                move |_, _| canvas.imp().is_middle_panning.set(false)
             ));
             obj.add_controller(middle_drag);
 
+            let motion = gtk::EventControllerMotion::new();
+            motion.connect_enter(glib::clone!(
+                #[weak(rename_to = canvas)]
+                obj,
+                move |_, x, y| canvas.imp().pointer_pos.set(Some((x, y)))
+            ));
+            motion.connect_motion(glib::clone!(
+                #[weak(rename_to = canvas)]
+                obj,
+                move |_, x, y| canvas.imp().pointer_pos.set(Some((x, y)))
+            ));
+            motion.connect_leave(glib::clone!(
+                #[weak(rename_to = canvas)]
+                obj,
+                move |_| canvas.imp().pointer_pos.set(None)
+            ));
+            obj.add_controller(motion);
+
             let scroll = gtk::EventControllerScroll::new(
-                gtk::EventControllerScrollFlags::VERTICAL | gtk::EventControllerScrollFlags::HORIZONTAL,
+                gtk::EventControllerScrollFlags::VERTICAL
+                    | gtk::EventControllerScrollFlags::HORIZONTAL,
             );
             scroll.connect_scroll(glib::clone!(
                 #[weak(rename_to = canvas)]
@@ -520,21 +953,42 @@ mod imp {
                 move |controller, dx, dy| {
                     let modifiers = controller.current_event_state();
                     if modifiers.contains(gdk::ModifierType::CONTROL_MASK) {
-                        let center_x = canvas.width() as f64 / 2.;
-                        let center_y = canvas.height() as f64 / 2.;
-                        let factor = if dy < 0. { 1.15 } else if dy > 0. { 1. / 1.15 } else { 1. };
-                        let current = canvas.imp().zoom.get();
-                        canvas.imp().set_zoom_at(current * factor, center_x, center_y);
+                        if dy != 0.0 && dy.is_finite() {
+                            let (anchor_x, anchor_y) = canvas
+                                .imp()
+                                .pointer_pos
+                                .get()
+                                .unwrap_or((canvas.width() as f64 / 2., canvas.height() as f64 / 2.));
+                            let factor = 1.15_f64.powf(-dy.clamp(-20.0, 20.0));
+                            let current = canvas.imp().zoom.get();
+                            canvas.imp().set_zoom_at(current * factor, anchor_x, anchor_y);
+                        }
                         glib::Propagation::Stop
                     } else {
-                        let cur_pan = canvas.imp().pan.get();
-                        canvas.imp().pan.set((cur_pan.0 - dx * 30., cur_pan.1 - dy * 30.));
-                        canvas.queue_draw();
+                        if dx.is_finite() && dy.is_finite() {
+                            let imp = canvas.imp();
+                            let cur_pan = imp.pan.get();
+                            let new_pan = imp.clamp_pan(
+                                (cur_pan.0 - dx * 30., cur_pan.1 - dy * 30.),
+                                imp.zoom.get(),
+                            );
+                            if new_pan != cur_pan {
+                                imp.pan.set(new_pan);
+                                canvas.queue_draw();
+                            }
+                        }
                         glib::Propagation::Stop
                     }
                 }
             ));
             obj.add_controller(scroll);
+        }
+
+        fn dispose(&self) {
+            self.close_active_popover();
+            while let Some(child) = self.obj().first_child() {
+                child.unparent();
+            }
         }
 
         fn signals() -> &'static [glib::subclass::Signal] {
@@ -555,63 +1009,141 @@ mod imp {
     }
 
     impl WidgetImpl for LpDrawCanvas {
+        fn measure(&self, _orientation: gtk::Orientation, _for_size: i32) -> (i32, i32, i32, i32) {
+            (1, 1, -1, -1)
+        }
+
+        fn size_allocate(&self, width: i32, height: i32, baseline: i32) {
+            self.parent_size_allocate(width, height, baseline);
+            let popover = self
+                .active_popover
+                .borrow()
+                .as_ref()
+                .and_then(|weak| weak.upgrade());
+            if let Some(popover) = popover
+                && popover.is_visible()
+            {
+                popover.present();
+            }
+        }
+
         fn snapshot(&self, snapshot: &gtk::Snapshot) {
             let obj = self.obj();
+            obj.set_focusable(true);
             let widget_width = obj.width() as f64;
             let widget_height = obj.height() as f64;
+            if widget_width < 1. || widget_height < 1. {
+                return;
+            }
             let bounds = graphene::Rect::new(0., 0., widget_width as f32, widget_height as f32);
 
-            let cr = snapshot.append_cairo(&bounds);
-            draw_checkerboard(&cr, widget_width, widget_height);
-
-            let surface = self.surface.borrow();
-            let Some(surface) = surface.as_ref() else {
-                return;
-            };
-
-            let image_width = surface.width() as f64;
-            let image_height = surface.height() as f64;
-            if image_width < 1. || image_height < 1. {
-                return;
+            {
+                let cr = snapshot.append_cairo(&bounds);
+                draw_checkerboard(&cr, widget_width, widget_height);
             }
 
             let Some((scale, offset_x, offset_y)) = self.fit() else {
                 return;
             };
 
-            let _ = cr.save();
-            cr.translate(offset_x, offset_y);
-            cr.scale(scale, scale);
+            let (width, height, use_gpu) = {
+                let mut surface_slot = self.surface.borrow_mut();
+                let Some(surface) = surface_slot.as_mut() else {
+                    return;
+                };
+                let w = surface.width();
+                let h = surface.height();
+                if w < 1 || h < 1 {
+                    return;
+                }
+                let gpu = w <= MAX_GPU_TEXTURE_SIDE && h <= MAX_GPU_TEXTURE_SIDE;
+                if gpu {
+                    if self.texture_dirty.get() || self.cached_texture.borrow().is_none() {
+                        surface.flush();
+                        let stride = surface.stride().max(0) as usize;
+                        let row_bytes = (w as usize).saturating_mul(4);
+                        let tex = if stride >= row_bytes {
+                            surface.data().ok().and_then(|data| {
+                                let required = stride.saturating_mul(h as usize);
+                                (data.len() >= required).then(|| {
+                                    let bytes = glib::Bytes::from(&*data);
+                                    gdk::MemoryTexture::new(
+                                        w,
+                                        h,
+                                        gdk::MemoryFormat::B8g8r8a8Premultiplied,
+                                        &bytes,
+                                        stride,
+                                    )
+                                })
+                            })
+                        } else {
+                            None
+                        };
+                        *self.cached_texture.borrow_mut() = tex;
+                        if self.cached_texture.borrow().is_some() {
+                            self.texture_dirty.set(false);
+                        }
+                    }
+                    (w, h, true)
+                } else {
+                    *self.cached_texture.borrow_mut() = None;
+                    (w, h, false)
+                }
+            };
 
-            // `set_source_surface` uses the default GOOD filter, which is a
-            // costly resample of the whole image on every pointer sample.
-            // Bilinear is visually identical at these zoom levels and keeps
-            // drawing responsive.
-            let pattern = cairo::SurfacePattern::create(surface);
-            pattern.set_filter(cairo::Filter::Bilinear);
-            let _ = cr.set_source(&pattern);
-            let _ = cr.paint();
+            let image_width = width as f64;
+            let image_height = height as f64;
 
-            if let Some(ref float) = *self.floating_selection.borrow() {
+            if use_gpu {
+                let texture = self.cached_texture.borrow().clone();
+                if let Some(texture) = texture {
+                    let image_rect = graphene::Rect::new(
+                        offset_x as f32,
+                        offset_y as f32,
+                        (image_width * scale) as f32,
+                        (image_height * scale) as f32,
+                    );
+                    let filter = if scale >= 2.0 {
+                        gsk::ScalingFilter::Nearest
+                    } else {
+                        gsk::ScalingFilter::Linear
+                    };
+                    snapshot.append_scaled_texture(&texture, filter, &image_rect);
+                }
+
+                let has_overlay = self.floating_selection.borrow().is_some()
+                    || self.stroke_overlay.borrow().is_some()
+                    || self.preview.borrow().is_some()
+                    || self.selection.borrow().is_some();
+
+                if has_overlay {
+                    let cr = snapshot.append_cairo(&bounds);
+                    let _ = cr.save();
+                    cr.translate(offset_x, offset_y);
+                    cr.scale(scale, scale);
+                    self.draw_overlays(&cr, scale);
+                    let _ = cr.restore();
+                }
+            } else {
+                let cr = snapshot.append_cairo(&bounds);
                 let _ = cr.save();
-                let _ = cr.set_source_surface(&float.surface, float.current_pos.0, float.current_pos.1);
-                let _ = cr.paint();
+                cr.translate(offset_x, offset_y);
+                cr.scale(scale, scale);
+
+                if let Some(surface) = self.surface.borrow().as_ref() {
+                    let pattern = cairo::SurfacePattern::create(surface);
+                    pattern.set_filter(if scale >= 2.0 {
+                        cairo::Filter::Nearest
+                    } else {
+                        cairo::Filter::Bilinear
+                    });
+                    let _ = cr.set_source(&pattern);
+                    let _ = cr.paint();
+                }
+
+                self.draw_overlays(&cr, scale);
                 let _ = cr.restore();
             }
-
-            if let Some(preview) = *self.preview.borrow() {
-                if preview.tool == DrawTool::Select {
-                    draw_selection(&cr, &preview.start_image, &preview.current_image);
-                } else {
-                    draw_preview(&cr, &preview, &self.color.borrow(), self.line_width.get());
-                }
-            }
-
-            if let Some((x0, y0, x1, y1)) = *self.selection.borrow() {
-                draw_selection(&cr, &(x0, y0), &(x1, y1));
-            }
-
-            let _ = cr.restore();
         }
 
         fn realize(&self) {
@@ -630,11 +1162,33 @@ glib::wrapper! {
 impl LpDrawCanvas {
     /// Load an image at its original resolution into the canvas.
     pub async fn load(&self, file: gio::File) -> Result<(), glycin::Error> {
+        self.load_with_cancellable(file, None).await
+    }
+
+    /// Load an image at its original resolution into the canvas, optionally
+    /// cancelling the decode via `cancellable`.
+    pub async fn load_with_cancellable(
+        &self,
+        file: gio::File,
+        cancellable: Option<&gio::Cancellable>,
+    ) -> Result<(), glycin::Error> {
         let mut loader = glycin::Loader::new(file);
         loader.accepted_memory_formats(glycin::MemoryFormatSelection::B8g8r8a8Premultiplied);
+        if let Some(c) = cancellable {
+            loader.cancellable(c.clone());
+        }
 
         let mut image = loader.load().await?;
         let frame = image.next_frame().await?;
+        if cancellable.is_some_and(|c| c.is_cancelled()) {
+            return Err(glycin::Error::other("Image loading cancelled."));
+        }
+        if frame.memory_format() != glycin::MemoryFormat::B8g8r8a8Premultiplied {
+            return Err(glycin::Error::other(&format!(
+                "Unsupported pixel format: {:?}",
+                frame.memory_format()
+            )));
+        }
 
         let width = frame.width() as i32;
         let height = frame.height() as i32;
@@ -649,8 +1203,13 @@ impl LpDrawCanvas {
             return Err(glycin::Error::other(&message));
         }
 
-        let row_bytes = width as usize * 4;
-        if source.len() < source_stride * height as usize {
+        let row_bytes = (width as usize)
+            .checked_mul(4)
+            .ok_or_else(|| glycin::Error::other("Image row byte size overflows usize."))?;
+        let required_bytes = source_stride
+            .checked_mul(height as usize)
+            .ok_or_else(|| glycin::Error::other("Image buffer size overflows usize."))?;
+        if source_stride < row_bytes || source.len() < required_bytes {
             return Err(glycin::Error::other(
                 "The decoded image buffer was shorter than its own dimensions claim.",
             ));
@@ -664,24 +1223,53 @@ impl LpDrawCanvas {
                     "Failed to allocate a {width}x{height} drawing surface: {err}"
                 ))
             })?;
-        let stride = surface.stride() as usize;
+        let stride = surface.stride().max(0) as usize;
+        if stride < row_bytes {
+            return Err(glycin::Error::other(
+                "Target surface stride is smaller than row byte width.",
+            ));
+        }
 
-        if let Ok(mut data) = surface.data() {
+        {
+            let mut data = surface.data().map_err(|err| {
+                glycin::Error::other(&format!(
+                    "Failed to access drawing surface pixels: {err}"
+                ))
+            })?;
             for row in 0..height as usize {
                 let source_row = &source[row * source_stride..row * source_stride + row_bytes];
                 let target_row = &mut data[row * stride..row * stride + row_bytes];
                 target_row.copy_from_slice(source_row);
             }
         }
+        surface.mark_dirty();
 
-        self.imp().surface.replace(Some(surface));
-        self.imp().undo_stack.borrow_mut().clear();
-        self.imp().redo_stack.borrow_mut().clear();
-        self.imp().selection.borrow_mut().take();
-        self.imp().changed.set(false);
+        let imp = self.imp();
+        imp.close_active_popover();
+        imp.surface.replace(Some(surface));
+        *imp.cached_texture.borrow_mut() = None;
+        imp.invalidate_texture();
+        imp.bump_generation();
+        imp.history.borrow_mut().reset();
+        imp.selection.borrow_mut().take();
+        imp.pending_move.set(None);
+        imp.move_undo_pushed.set(false);
+        imp.floating_selection.borrow_mut().take();
+        imp.preview.borrow_mut().take();
+        imp.stroke.borrow_mut().take();
+        imp.stroke_undo.borrow_mut().clear();
+        imp.stroke_overlay.borrow_mut().take();
+        imp.stroke_overlay_bounds.set(None);
+        imp.zoom.set(1.0);
+        imp.pan.set((0.0, 0.0));
+        imp.is_panning.set(false);
+        imp.is_middle_panning.set(false);
+        imp.suppress_click.set(false);
+        imp.changed.set(false);
         self.queue_draw();
         self.emit_by_name::<()>("changed", &[]);
         self.emit_by_name::<()>("selection-changed", &[]);
+        self.emit_by_name::<()>("zoom-changed", &[&1.0f64]);
 
         Ok(())
     }
@@ -690,10 +1278,31 @@ impl LpDrawCanvas {
         self.imp().surface.borrow().is_some()
     }
 
+    pub fn canvas_dimensions(&self) -> Option<(i32, i32)> {
+        self.imp()
+            .surface
+            .borrow()
+            .as_ref()
+            .map(|surface| (surface.width(), surface.height()))
+    }
+
+    pub fn has_active_text_popover(&self) -> bool {
+        self.imp()
+            .active_popover
+            .borrow()
+            .as_ref()
+            .and_then(|weak| weak.upgrade())
+            .is_some_and(|popover| popover.is_visible())
+    }
+
     pub fn set_tool(&self, tool: DrawTool) {
         if tool != DrawTool::Move {
             self.commit_floating_selection();
         }
+        if tool != DrawTool::Text {
+            self.imp().close_active_popover();
+        }
+        self.imp().abort_active_drawing();
         self.imp().tool.set(tool);
         let cursor = match tool {
             DrawTool::Text => "text",
@@ -702,25 +1311,11 @@ impl LpDrawCanvas {
             _ => "crosshair",
         };
         self.set_cursor_from_name(Some(cursor));
-        if tool != DrawTool::Select && tool != DrawTool::Move {
-            self.clear_selection();
-        }
     }
 
     /// Bake any floating selection into the main image surface.
     pub fn commit_floating_selection(&self) {
-        if let Some(float) = self.imp().floating_selection.borrow_mut().take() {
-            let mut slot = self.imp().surface.borrow_mut();
-            if let Some(surface) = slot.as_mut() {
-                if let Ok(cr) = cairo::Context::new(surface) {
-                    let _ = cr.set_source_surface(&float.surface, float.current_pos.0, float.current_pos.1);
-                    let _ = cr.paint();
-                }
-            }
-            drop(slot);
-            self.imp().mark_changed();
-            self.queue_draw();
-        }
+        self.imp().finalize_floating_selection(false);
     }
 
     pub fn tool(&self) -> DrawTool {
@@ -756,15 +1351,16 @@ impl LpDrawCanvas {
     }
 
     pub fn mark_saved(&self) {
+        self.imp().history.borrow_mut().mark_saved();
         self.imp().changed.set(false);
     }
 
     pub fn can_undo(&self) -> bool {
-        !self.imp().undo_stack.borrow().is_empty()
+        !self.imp().history.borrow().undo_stack.is_empty()
     }
 
     pub fn can_redo(&self) -> bool {
-        !self.imp().redo_stack.borrow().is_empty()
+        !self.imp().history.borrow().redo_stack.is_empty()
     }
 
     pub fn zoom_level(&self) -> f64 {
@@ -790,71 +1386,293 @@ impl LpDrawCanvas {
     }
 
     pub fn undo(&self) {
+        self.imp().close_active_popover();
+        self.commit_floating_selection();
         let imp = self.imp();
-        let mut surface_slot = imp.surface.borrow_mut();
-        let Some(surface) = surface_slot.as_mut() else {
-            return;
+        imp.abort_active_drawing();
+
+        let outcome = {
+            let mut surface_slot = imp.surface.borrow_mut();
+            if surface_slot.is_none() {
+                return;
+            }
+            imp.history.borrow_mut().undo(&mut surface_slot)
         };
 
-        let Some(previous) = imp.undo_stack.borrow_mut().pop() else {
-            return;
-        };
-
-        // The step that is being undone is exactly what a redo has to restore.
-        let current = previous.capture_current(surface);
-        if !previous.restore_into(surface) {
-            // The image was replaced under the history; drop the stale entry
-            // instead of leaving the canvas half-restored.
-            return;
-        }
-        imp.redo_stack.borrow_mut().push(current);
-
-        imp.changed.set(true);
-        drop(surface_slot);
-        self.queue_draw();
-        self.emit_by_name::<()>("changed", &[]);
+        self.apply_undo_outcome(outcome);
     }
 
     pub fn redo(&self) {
+        self.imp().close_active_popover();
+        self.commit_floating_selection();
         let imp = self.imp();
-        let mut surface_slot = imp.surface.borrow_mut();
-        let Some(surface) = surface_slot.as_mut() else {
-            return;
+        imp.abort_active_drawing();
+
+        let outcome = {
+            let mut surface_slot = imp.surface.borrow_mut();
+            if surface_slot.is_none() {
+                return;
+            }
+            imp.history.borrow_mut().redo(&mut surface_slot)
         };
 
-        let Some(next) = imp.redo_stack.borrow_mut().pop() else {
-            return;
-        };
+        self.apply_undo_outcome(outcome);
+    }
 
-        let current = next.capture_current(surface);
-        if !next.restore_into(surface) {
-            return;
+    fn apply_undo_outcome(&self, outcome: UndoOutcome) {
+        let imp = self.imp();
+        match outcome {
+            UndoOutcome::Empty => (),
+            UndoOutcome::Failed => {
+                imp.changed.set(true);
+                self.queue_draw();
+                self.emit_by_name::<()>("changed", &[]);
+            }
+            UndoOutcome::Applied {
+                dimensions_changed,
+                new_selection,
+            } => {
+                imp.invalidate_texture();
+                imp.bump_generation();
+                let mut selection_changed = false;
+                if let Some(sel) = new_selection {
+                    let prev = *imp.selection.borrow();
+                    if prev != sel {
+                        *imp.selection.borrow_mut() = sel;
+                        selection_changed = true;
+                    }
+                }
+                if dimensions_changed {
+                    *imp.cached_texture.borrow_mut() = None;
+                    if new_selection.is_none() && imp.selection.borrow_mut().take().is_some() {
+                        selection_changed = true;
+                    }
+                    imp.zoom.set(1.0);
+                    imp.pan.set((0.0, 0.0));
+                    self.emit_by_name::<()>("zoom-changed", &[&1.0f64]);
+                }
+
+                imp.changed.set(imp.history.borrow().is_changed());
+                self.queue_draw();
+                if selection_changed {
+                    self.emit_by_name::<()>("selection-changed", &[]);
+                }
+                self.emit_by_name::<()>("changed", &[]);
+            }
         }
-        imp.undo_stack.borrow_mut().push(current);
-
-        imp.changed.set(true);
-        drop(surface_slot);
-        self.queue_draw();
-        self.emit_by_name::<()>("changed", &[]);
     }
 
     /// Remove everything from the canvas.
     pub fn clear(&self) {
-        self.imp().push_undo_all();
-
+        self.imp().close_active_popover();
+        self.commit_floating_selection();
         let imp = self.imp();
+        imp.abort_active_drawing();
+
+        if imp.surface.borrow().is_none() {
+            return;
+        }
+        imp.push_undo_all();
+
         let mut slot = imp.surface.borrow_mut();
         let Some(surface) = slot.as_mut() else {
             return;
         };
-        let Ok(cr) = cairo::Context::new(surface) else {
-            return;
-        };
-        let _ = cr.set_operator(cairo::Operator::Clear);
-        let _ = cr.paint();
+        if let Ok(cr) = cairo::Context::new(&*surface) {
+            cr.set_operator(cairo::Operator::Clear);
+            let _ = cr.paint();
+        }
+        surface.flush();
         drop(slot);
 
+        imp.invalidate_texture();
+        imp.bump_generation();
         imp.mark_changed();
+    }
+
+    /// Crop the canvas to the current selection.
+    pub fn crop_to_selection(&self) -> bool {
+        self.imp().close_active_popover();
+        self.commit_floating_selection();
+        let imp = self.imp();
+        imp.abort_active_drawing();
+
+        let Some(sel) = self.selection() else {
+            return false;
+        };
+
+        let (full_undo, new_surface) = {
+            let mut slot = imp.surface.borrow_mut();
+            let Some(surface) = slot.as_mut() else {
+                return false;
+            };
+            let Some(undo) = UndoPixels::capture_full(surface) else {
+                return false;
+            };
+            let Some(cropped) = crop_surface(surface, sel) else {
+                return false;
+            };
+            (undo, cropped)
+        };
+
+        imp.history
+            .borrow_mut()
+            .push(full_undo, Some((Some(sel), None)));
+        imp.surface.replace(Some(new_surface));
+        *imp.cached_texture.borrow_mut() = None;
+        imp.invalidate_texture();
+        imp.bump_generation();
+
+        let had_sel = imp.selection.borrow_mut().take().is_some();
+        imp.zoom.set(1.0);
+        imp.pan.set((0.0, 0.0));
+        if had_sel {
+            self.emit_by_name::<()>("selection-changed", &[]);
+        }
+        self.emit_by_name::<()>("zoom-changed", &[&1.0f64]);
+        imp.mark_changed();
+        true
+    }
+
+    /// Rotate the entire canvas 90 degrees clockwise (`clockwise == true`) or
+    /// counter-clockwise (`clockwise == false`).
+    pub fn rotate_90(&self, clockwise: bool) -> bool {
+        self.imp().close_active_popover();
+        self.commit_floating_selection();
+        let imp = self.imp();
+        imp.abort_active_drawing();
+
+        let old_selection = *imp.selection.borrow();
+        let (full_undo, rotated, orig_w, orig_h) = {
+            let mut slot = imp.surface.borrow_mut();
+            let Some(surface) = slot.as_mut() else {
+                return false;
+            };
+            let w = surface.width() as f64;
+            let h = surface.height() as f64;
+            let Some(undo) = UndoPixels::capture_full(surface) else {
+                return false;
+            };
+            let Some(rotated) = rotate_surface_90(surface, clockwise) else {
+                return false;
+            };
+            (undo, rotated, w, h)
+        };
+
+        let new_selection = old_selection.and_then(|sel| {
+            let (x0, y0, x1, y1) = normalized_selection(sel);
+            let x0 = x0.clamp(0., orig_w);
+            let y0 = y0.clamp(0., orig_h);
+            let x1 = x1.clamp(0., orig_w);
+            let y1 = y1.clamp(0., orig_h);
+            let rotated_sel = if clockwise {
+                (orig_h - y1, x0, orig_h - y0, x1)
+            } else {
+                (y0, orig_w - x1, y1, orig_w - x0)
+            };
+            (rotated_sel.2 - rotated_sel.0 >= 1. && rotated_sel.3 - rotated_sel.1 >= 1.)
+                .then_some(rotated_sel)
+        });
+
+        imp.history
+            .borrow_mut()
+            .push(full_undo, Some((old_selection, new_selection)));
+        imp.surface.replace(Some(rotated));
+        *imp.cached_texture.borrow_mut() = None;
+        imp.invalidate_texture();
+        imp.bump_generation();
+
+        if new_selection != old_selection {
+            *imp.selection.borrow_mut() = new_selection;
+            self.emit_by_name::<()>("selection-changed", &[]);
+        }
+        imp.zoom.set(1.0);
+        imp.pan.set((0.0, 0.0));
+        self.emit_by_name::<()>("zoom-changed", &[&1.0f64]);
+        imp.mark_changed();
+        true
+    }
+
+    /// Mirror the canvas horizontally (left-to-right).
+    pub fn flip_horizontal(&self) -> bool {
+        self.imp().close_active_popover();
+        self.commit_floating_selection();
+        let imp = self.imp();
+        imp.abort_active_drawing();
+
+        let old_selection = *imp.selection.borrow();
+        let (full_undo, width) = {
+            let mut slot = imp.surface.borrow_mut();
+            let Some(surface) = slot.as_mut() else {
+                return false;
+            };
+            let Some(undo) = UndoPixels::capture_full(surface) else {
+                return false;
+            };
+            let w = surface.width() as f64;
+            if !flip_surface_horizontal(surface) {
+                return false;
+            }
+            (undo, w)
+        };
+
+        let new_selection = old_selection.map(|sel| {
+            let (x0, y0, x1, y1) = normalized_selection(sel);
+            (width - x1, y0, width - x0, y1)
+        });
+
+        imp.history
+            .borrow_mut()
+            .push(full_undo, Some((old_selection, new_selection)));
+        if new_selection != old_selection {
+            *imp.selection.borrow_mut() = new_selection;
+            self.emit_by_name::<()>("selection-changed", &[]);
+        }
+        imp.invalidate_texture();
+        imp.bump_generation();
+        imp.mark_changed();
+        true
+    }
+
+    /// Mirror the canvas vertically (top-to-bottom).
+    pub fn flip_vertical(&self) -> bool {
+        self.imp().close_active_popover();
+        self.commit_floating_selection();
+        let imp = self.imp();
+        imp.abort_active_drawing();
+
+        let old_selection = *imp.selection.borrow();
+        let (full_undo, height) = {
+            let mut slot = imp.surface.borrow_mut();
+            let Some(surface) = slot.as_mut() else {
+                return false;
+            };
+            let Some(undo) = UndoPixels::capture_full(surface) else {
+                return false;
+            };
+            let h = surface.height() as f64;
+            if !flip_surface_vertical(surface) {
+                return false;
+            }
+            (undo, h)
+        };
+
+        let new_selection = old_selection.map(|sel| {
+            let (x0, y0, x1, y1) = normalized_selection(sel);
+            (x0, height - y1, x1, height - y0)
+        });
+
+        imp.history
+            .borrow_mut()
+            .push(full_undo, Some((old_selection, new_selection)));
+        if new_selection != old_selection {
+            *imp.selection.borrow_mut() = new_selection;
+            self.emit_by_name::<()>("selection-changed", &[]);
+        }
+        imp.invalidate_texture();
+        imp.bump_generation();
+        imp.mark_changed();
+        true
     }
 
     /// Return a copy of the current pixels, its dimensions and stride.
@@ -904,46 +1722,53 @@ impl LpDrawCanvas {
     /// Fill the selection with a color, or select the whole image when nothing
     /// is selected so a second invocation still does something useful.
     pub fn fill_selection(&self, color: gdk::RGBA) -> bool {
+        self.commit_floating_selection();
+        self.imp().abort_active_drawing();
+
         let Some(selection) = self.selection() else {
             self.select_all();
             return false;
         };
+        if !self.imp().selection_intersects_canvas(selection) {
+            return false;
+        }
 
-        self.apply_selection(
-            selection,
-            |cr| {
-                cr.set_source_rgba(
-                    color.red() as f64,
-                    color.green() as f64,
-                    color.blue() as f64,
-                    color.alpha() as f64,
-                );
-                let _ = cr.set_operator(cairo::Operator::Source);
-                let _ = cr.paint();
-            },
-        );
+        self.apply_selection(selection, |cr| {
+            cr.set_source_rgba(
+                color.red() as f64,
+                color.green() as f64,
+                color.blue() as f64,
+                color.alpha() as f64,
+            );
+            cr.set_operator(cairo::Operator::Source);
+            let _ = cr.paint();
+        });
         true
     }
 
     /// Delete the selected pixels. Returns `false` when there is no selection,
     /// so the Delete key stays a no-op instead of wiping the whole image.
     pub fn delete_selection(&self) -> bool {
+        self.commit_floating_selection();
+        self.imp().abort_active_drawing();
+
         let Some(selection) = self.selection() else {
             return false;
         };
+        if !self.imp().selection_intersects_canvas(selection) {
+            return false;
+        }
 
-        self.apply_selection(
-            selection,
-            |cr| {
-                let _ = cr.set_operator(cairo::Operator::Clear);
-                let _ = cr.paint();
-            },
-        );
+        self.apply_selection(selection, |cr| {
+            cr.set_operator(cairo::Operator::Clear);
+            let _ = cr.paint();
+        });
         true
     }
 
     /// Cut the selection and return it as PNG data for the clipboard.
     pub fn cut_selection(&self) -> Option<Vec<u8>> {
+        self.commit_floating_selection();
         let selection = self.selection()?;
         let cropped = self.cropped_png(selection)?;
         self.delete_selection();
@@ -975,94 +1800,45 @@ impl LpDrawCanvas {
             return Ok(());
         }
 
+        self.imp().close_active_popover();
+        self.commit_floating_selection();
+        self.imp().abort_active_drawing();
+
         let Some((canvas_width, canvas_height)) = self.imp().image_size() else {
             return Ok(());
         };
 
-        let (origin_x, origin_y, slot_width, slot_height) = match self.selection() {
-            Some((x0, y0, x1, y1)) => {
-                let (x0, y0, x1, y1) = normalized_selection((x0, y0, x1, y1));
-                (x0, y0, x1 - x0, y1 - y0)
-            }
-            None => (0., 0., canvas_width, canvas_height),
-        };
-
-        // The paste must land inside the canvas, and inside the selection when
-        // there is one.
-        let slot_width = slot_width.min(canvas_width - origin_x).max(1.);
-        let slot_height = slot_height.min(canvas_height - origin_y).max(1.);
-        let scale = (slot_width / pixbuf.width() as f64)
-            .min(slot_height / pixbuf.height() as f64)
-            .min(1.);
-
-        let width = ((pixbuf.width() as f64 * scale).round() as i32).clamp(1, slot_width as i32);
-        let height = ((pixbuf.height() as f64 * scale).round() as i32).clamp(1, slot_height as i32);
-
-        // `ok()` rather than `unwrap()`: scaling a huge clipboard image down is
-        // the one step here that can fail, and returning early leaves the
-        // canvas untouched.
-        let Some(pixbuf) = pixbuf.scale_simple(width, height, gdk_pixbuf::InterpType::Bilinear)
+        let Some((target_x, target_y, scaled)) =
+            prepare_paste_pixbuf(&pixbuf, canvas_width, canvas_height, self.selection())?
         else {
             return Ok(());
         };
 
-        let source = pixbuf.read_pixel_bytes();
-        let source = source.as_ref();
-        let source_stride = pixbuf.rowstride() as usize;
-        let target_x = origin_x.round() as usize;
-        let target_y = origin_y.round() as usize;
+        let width = scaled.width();
+        let height = scaled.height();
+
+        // Capture undo BEFORE mutating the surface.
+        self.imp().push_undo(Dirty::Rect(
+            target_x as f64,
+            target_y as f64,
+            (target_x + width) as f64,
+            (target_y + height) as f64,
+        ));
 
         {
             let mut slot = self.imp().surface.borrow_mut();
             let Some(surface) = slot.as_mut() else {
+                self.imp().history.borrow_mut().discard_last();
                 return Ok(());
             };
-            let stride = surface.stride() as usize;
-            let (surface_width, surface_height) =
-                (surface.width() as usize, surface.height() as usize);
-            let Ok(mut canvas) = surface.data() else {
+            if !paste_pixbuf_onto_surface(surface, &scaled, target_x, target_y) {
+                self.imp().history.borrow_mut().discard_last();
                 return Ok(());
-            };
-
-            for row in 0..height as usize {
-                let row_y = target_y + row;
-                if row_y >= surface_height {
-                    break;
-                }
-                for column in 0..width as usize {
-                    let column_x = target_x + column;
-                    if column_x >= surface_width {
-                        break;
-                    }
-
-                    let source_offset = row * source_stride + column * 4;
-                    let target_offset = row_y * stride + column_x * 4;
-                    if source_offset + 4 > source.len() || target_offset + 4 > canvas.len() {
-                        continue;
-                    }
-
-                    // gdk-pixbuf hands out RGBA while Cairo wants premultiplied BGRA
-                    let red = source[source_offset] as u32;
-                    let green = source[source_offset + 1] as u32;
-                    let blue = source[source_offset + 2] as u32;
-                    let alpha = source[source_offset + 3] as u32;
-                    let premultiply = |channel: u32| ((channel * alpha + 127) / 255) as u8;
-
-                    canvas[target_offset] = premultiply(blue);
-                    canvas[target_offset + 1] = premultiply(green);
-                    canvas[target_offset + 2] = premultiply(red);
-                    canvas[target_offset + 3] = alpha as u8;
-                }
             }
         }
 
-        // Only the pasted rectangle needs to be remembered for undo.
-        self.imp().push_undo(Dirty::Rect(
-            target_x as f64,
-            target_y as f64,
-            (target_x + width as usize) as f64,
-            (target_y + height as usize) as f64,
-        ));
+        self.imp().invalidate_texture();
+        self.imp().bump_generation();
         self.clear_selection();
         self.imp().mark_changed();
 
@@ -1094,6 +1870,8 @@ impl LpDrawCanvas {
     /// Apply a filter to the selection, or to the whole image when nothing is
     /// selected.
     pub fn apply_filter(&self, filter: DrawFilter) -> bool {
+        self.imp().close_active_popover();
+        self.commit_floating_selection();
         let Some(selection) = self.selection().or_else(|| {
             let (width, height) = self.imp().image_size()?;
             Some((0., 0., width, height))
@@ -1102,17 +1880,10 @@ impl LpDrawCanvas {
         };
 
         // `filter_region` takes the undo snapshot and emits `changed` itself.
-        self.imp().filter_region(filter, selection);
-        true
+        self.imp().filter_region(filter, selection)
     }
 
     /// Apply a filter without blocking the main thread.
-    ///
-    /// The region the filter touches is copied out on the main thread, the
-    /// filter runs on a worker thread, and the result is written back once it
-    /// is ready. Blur and sharpen are several orders of magnitude slower than
-    /// the point filters, which is enough to freeze the window for seconds on
-    /// a large photo, so those always take this path.
     ///
     /// `on_done` is called on the main thread with `true` when the canvas was
     /// modified.
@@ -1120,6 +1891,8 @@ impl LpDrawCanvas {
     where
         F: Fn(bool) + 'static,
     {
+        self.imp().close_active_popover();
+        self.commit_floating_selection();
         let Some(selection) = self.selection().or_else(|| {
             let (width, height) = self.imp().image_size()?;
             Some((0., 0., width, height))
@@ -1132,6 +1905,7 @@ impl LpDrawCanvas {
             on_done(false);
             return;
         };
+        let generation = self.imp().surface_generation.get();
 
         let (send, receive) = async_channel::bounded(1);
         let spawn_result = std::thread::Builder::new()
@@ -1157,6 +1931,10 @@ impl LpDrawCanvas {
                     on_done(false);
                     return;
                 };
+                if canvas.imp().surface_generation.get() != generation {
+                    on_done(false);
+                    return;
+                }
                 let applied = canvas.imp().write_region(region);
                 on_done(applied);
             }
@@ -1176,93 +1954,251 @@ impl LpDrawCanvas {
         let Some(surface) = slot.as_mut() else {
             return;
         };
-        let Ok(cr) = cairo::Context::new(surface) else {
+        let Ok(cr) = cairo::Context::new(&*surface) else {
             return;
         };
 
         cr.rectangle(x0, y0, x1 - x0, y1 - y0);
-        let _ = cr.clip();
+        cr.clip();
         paint(&cr);
+        drop(cr);
+        surface.flush();
 
         drop(slot);
+        self.imp().invalidate_texture();
+        self.imp().bump_generation();
         self.imp().mark_changed();
     }
 
     /// Encode `selection` as PNG data, cropping it out of the surface.
     fn cropped_png(&self, selection: (f64, f64, f64, f64)) -> Option<Vec<u8>> {
-        let (x0, y0, x1, y1) = normalized_selection(selection);
-        let width = (x1 - x0).round().max(1.) as i32;
-        let height = (y1 - y0).round().max(1.) as i32;
-
-        let mut cropped = cairo::ImageSurface::create(cairo::Format::ARgb32, width, height).ok()?;
-        let cr = cairo::Context::new(&cropped).ok()?;
-
-        if let Some(surface) = self.imp().surface.borrow().as_ref() {
-            surface.flush();
-            let _ = cr.set_source_surface(surface, -x0, -y0);
-            let _ = cr.paint();
-        }
-
-        if let Some(ref float) = *self.imp().floating_selection.borrow() {
-            float.surface.flush();
-            let _ = cr.set_source_surface(&float.surface, float.current_pos.0 - x0, float.current_pos.1 - y0);
-            let _ = cr.paint();
-        }
-
-        drop(cr);
-        cropped.flush();
-
-        let stride = cropped.stride() as usize;
-        let mut pixels = vec![0u8; (width * height * 4) as usize];
-        if let Ok(source) = cropped.data() {
-            for row in 0..height as usize {
-                for col in 0..width as usize {
-                    let src_idx = row * stride + col * 4;
-                    let dst_idx = (row * width as usize + col) * 4;
-                    let blue = source[src_idx] as u32;
-                    let green = source[src_idx + 1] as u32;
-                    let red = source[src_idx + 2] as u32;
-                    let alpha = source[src_idx + 3] as u32;
-
-                    let unpremultiply = |channel: u32| {
-                        if alpha == 0 {
-                            0u8
-                        } else {
-                            ((channel * 255 + alpha / 2) / alpha).min(255) as u8
-                        }
-                    };
-
-                    pixels[dst_idx] = unpremultiply(red);
-                    pixels[dst_idx + 1] = unpremultiply(green);
-                    pixels[dst_idx + 2] = unpremultiply(blue);
-                    pixels[dst_idx + 3] = alpha as u8;
-                }
-            }
-        }
-        let bytes = glib::Bytes::from_owned(pixels);
-        let pixbuf = gdk_pixbuf::Pixbuf::from_bytes(
-            &bytes,
-            gdk_pixbuf::Colorspace::Rgb,
-            true,
-            8,
-            width,
-            height,
-            width * 4,
-        );
-        pixbuf.save_to_bufferv("png", &[]).ok()
+        let mut surface_slot = self.imp().surface.borrow_mut();
+        let mut float_slot = self.imp().floating_selection.borrow_mut();
+        let float = float_slot
+            .as_mut()
+            .map(|f| (&mut f.surface, f.current_pos));
+        encode_cropped_png(surface_slot.as_mut(), float, selection)
     }
 }
 
 impl imp::LpDrawCanvas {
+    fn invalidate_texture(&self) {
+        self.texture_dirty.set(true);
+    }
+
+    fn bump_generation(&self) {
+        self.surface_generation
+            .set(self.surface_generation.get().wrapping_add(1));
+    }
+
+    fn close_active_popover(&self) {
+        let popover = self
+            .active_popover
+            .borrow_mut()
+            .take()
+            .and_then(|weak| weak.upgrade());
+        if let Some(popover) = popover {
+            popover.popdown();
+        }
+    }
+
+    fn selection_intersects_canvas(&self, selection: (f64, f64, f64, f64)) -> bool {
+        let Some((w, h)) = self.image_size() else {
+            return false;
+        };
+        let (x0, y0, x1, y1) = normalized_selection(selection);
+        let cx0 = x0.clamp(0., w);
+        let cy0 = y0.clamp(0., h);
+        let cx1 = x1.clamp(0., w);
+        let cy1 = y1.clamp(0., h);
+        cx1 > cx0 && cy1 > cy0
+    }
+
+    fn expand_overlay_bounds(&self, dirty: Dirty) {
+        if let Dirty::Rect(x0, y0, x1, y1) = dirty {
+            let updated = match self.stroke_overlay_bounds.get() {
+                Some((bx0, by0, bx1, by1)) => (bx0.min(x0), by0.min(y0), bx1.max(x1), by1.max(y1)),
+                None => (x0, y0, x1, y1),
+            };
+            self.stroke_overlay_bounds.set(Some(updated));
+        }
+    }
+
+    fn finalize_floating_selection(&self, from_drag_end: bool) -> bool {
+        let float = self.floating_selection.borrow_mut().take();
+        let Some(float) = float else {
+            return false;
+        };
+
+        let drop_x = float.current_pos.0.round();
+        let drop_y = float.current_pos.1.round();
+        {
+            let mut slot = self.surface.borrow_mut();
+            if let Some(surface) = slot.as_mut() {
+                if let Ok(cr) = cairo::Context::new(&*surface) {
+                    let _ = cr.set_source_surface(&float.surface, drop_x, drop_y);
+                    let _ = cr.paint();
+                }
+                surface.flush();
+            }
+        }
+
+        let final_sel = if let Some((img_w, img_h)) = self.image_size() {
+            let sx0 = drop_x.clamp(0., img_w);
+            let sy0 = drop_y.clamp(0., img_h);
+            let sx1 = (drop_x + float.width).clamp(0., img_w);
+            let sy1 = (drop_y + float.height).clamp(0., img_h);
+            if sx1 - sx0 >= 1. && sy1 - sy0 >= 1. {
+                Some((sx0, sy0, sx1, sy1))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let prev_sel = *self.selection.borrow();
+        *self.selection.borrow_mut() = final_sel;
+        if self.move_undo_pushed.replace(false)
+            && let Some(last) = self.history.borrow_mut().undo_stack.last_mut()
+            && last.sync_selection
+        {
+            last.selection_after = final_sel;
+        }
+
+        self.invalidate_texture();
+        self.bump_generation();
+        self.mark_changed();
+        if from_drag_end || prev_sel != final_sel {
+            self.obj().emit_by_name::<()>("selection-changed", &[]);
+        }
+        true
+    }
+
+    fn draw_overlays(&self, cr: &cairo::Context, scale: f64) {
+        if let Some(ref float) = *self.floating_selection.borrow() {
+            let _ = cr.save();
+            let _ = cr.set_source_surface(
+                &float.surface,
+                float.current_pos.0,
+                float.current_pos.1,
+            );
+            let _ = cr.paint();
+            let _ = cr.restore();
+        }
+
+        if let Some(ref overlay) = *self.stroke_overlay.borrow() {
+            let _ = cr.save();
+            if let Some(sel) = *self.selection.borrow() {
+                let (sx0, sy0, sx1, sy1) = normalized_selection(sel);
+                cr.rectangle(sx0, sy0, sx1 - sx0, sy1 - sy0);
+                cr.clip();
+            }
+            let _ = cr.set_source_surface(overlay, 0., 0.);
+            let _ = cr.paint_with_alpha(self.stroke_overlay_alpha.get());
+            let _ = cr.restore();
+        }
+
+        if let Some(preview) = *self.preview.borrow() {
+            if preview.tool == DrawTool::Select {
+                draw_selection(cr, &preview.start_image, &preview.current_image, scale);
+            } else {
+                draw_preview(
+                    cr,
+                    &preview,
+                    &self.color.borrow(),
+                    self.line_width.get(),
+                    self.fill_shape.get(),
+                    *self.selection.borrow(),
+                );
+            }
+        }
+
+        if let Some((x0, y0, x1, y1)) = *self.selection.borrow() {
+            draw_selection(cr, &(x0, y0), &(x1, y1), scale);
+        }
+    }
+
+    /// Abort any in-progress drag or preview without leaving partial state.
+    fn abort_active_drawing(&self) {
+        let had_preview = self.preview.borrow_mut().take().is_some();
+        self.pending_move.set(None);
+        self.is_panning.set(false);
+        let had_overlay = self.stroke_overlay.borrow_mut().take().is_some();
+        self.stroke_overlay_bounds.set(None);
+
+        let had_stroke = self.stroke.borrow_mut().take().is_some();
+        let segments = std::mem::take(&mut *self.stroke_undo.borrow_mut());
+        let mut restored = false;
+        if !had_overlay && !segments.is_empty() {
+            // If segments were painted directly onto `surface`, restore them
+            // so the aborted stroke doesn't leave un-undoable marks.
+            let mut slot = self.surface.borrow_mut();
+            if let Some(surface) = slot.as_mut() {
+                let pixels = UndoPixels::Segments(segments);
+                if pixels.restore_into(surface) {
+                    surface.mark_dirty();
+                    self.invalidate_texture();
+                    self.bump_generation();
+                    restored = true;
+                }
+            }
+        }
+
+        if restored || had_overlay || had_preview || had_stroke {
+            self.changed.set(self.history.borrow().is_changed());
+            self.obj().emit_by_name::<()>("changed", &[]);
+            self.obj().queue_draw();
+        }
+    }
+
+    fn cancel_primary_drag(&self) {
+        self.pending_move.set(None);
+        self.is_panning.set(false);
+        self.suppress_click.set(false);
+
+        let float = self.floating_selection.borrow_mut().take();
+        if let Some(float) = float {
+            let mut slot = self.surface.borrow_mut();
+            if let Some(surface) = slot.as_mut() {
+                if let Ok(cr) = cairo::Context::new(&*surface) {
+                    let _ = cr.set_source_surface(&float.surface, float.start_pos.0, float.start_pos.1);
+                    let _ = cr.paint();
+                }
+                surface.flush();
+            }
+            drop(slot);
+            // Pop the move undo entry that was pushed when lifting in drag_update.
+            if self.move_undo_pushed.replace(false) {
+                self.history.borrow_mut().discard_last();
+            }
+            self.changed.set(self.history.borrow().is_changed());
+            self.selection.replace(Some((
+                float.start_pos.0,
+                float.start_pos.1,
+                float.start_pos.0 + float.width,
+                float.start_pos.1 + float.height,
+            )));
+            self.invalidate_texture();
+            self.bump_generation();
+            self.obj().emit_by_name::<()>("selection-changed", &[]);
+            self.obj().emit_by_name::<()>("changed", &[]);
+        }
+
+        self.abort_active_drawing();
+        self.obj().queue_draw();
+    }
+
     /// Apply a per pixel filter to a rectangle of the surface, in place.
     ///
     /// Only used as the fallback when no worker thread can be spawned; the UI
     /// normally goes through `apply_filter_async`.
-    fn filter_region(&self, filter: DrawFilter, selection: (f64, f64, f64, f64)) {
-        if let Some(mut region) = self.read_region(selection) {
-            filter_pixels(filter, &mut region);
-            self.write_region(region);
-        }
+    fn filter_region(&self, filter: DrawFilter, selection: (f64, f64, f64, f64)) -> bool {
+        let Some(mut region) = self.read_region(selection) else {
+            return false;
+        };
+        filter_pixels(filter, &mut region);
+        self.write_region(region)
     }
 
     /// Copy the pixels a filter is about to touch into an owned rectangle.
@@ -1272,17 +2208,16 @@ impl imp::LpDrawCanvas {
     /// the selection.
     fn read_region(&self, selection: (f64, f64, f64, f64)) -> Option<ImageRegion> {
         let mut slot = self.surface.borrow_mut();
-        let Some(surface) = slot.as_mut() else {
-            return None;
-        };
+        let surface = slot.as_mut()?;
+        surface.flush();
         let stride = surface.stride() as usize;
         let (surface_width, surface_height) = (surface.width(), surface.height());
         let (x0, y0, x1, y1) = normalized_selection(selection);
         let margin = FILTER_MARGIN;
-        let left = (x0.round() as i64 - margin).clamp(0, surface_width as i64) as usize;
-        let top = (y0.round() as i64 - margin).clamp(0, surface_height as i64) as usize;
-        let right = (x1.round() as i64 + margin).clamp(0, surface_width as i64) as usize;
-        let bottom = (y1.round() as i64 + margin).clamp(0, surface_height as i64) as usize;
+        let left = (x0.floor() as i64 - margin).clamp(0, surface_width as i64) as usize;
+        let top = (y0.floor() as i64 - margin).clamp(0, surface_height as i64) as usize;
+        let right = (x1.ceil() as i64 + margin).clamp(0, surface_width as i64) as usize;
+        let bottom = (y1.ceil() as i64 + margin).clamp(0, surface_height as i64) as usize;
 
         if right <= left || bottom <= top {
             return None;
@@ -1291,19 +2226,23 @@ impl imp::LpDrawCanvas {
         let source = surface.data().ok()?;
         let width = right - left;
         let height = bottom - top;
-        let mut data = vec![0u8; width * height * 4];
+        let row_bytes = width.checked_mul(4)?;
+        if stride < left.checked_mul(4)?.checked_add(row_bytes)? {
+            return None;
+        }
+        let mut data = vec![0u8; row_bytes.checked_mul(height)?];
         for row in 0..height {
             let from = (top + row) * stride + left * 4;
-            let to = row * width * 4;
-            data[to..to + width * 4].copy_from_slice(&source[from..from + width * 4]);
+            let to = row * row_bytes;
+            data[to..to + row_bytes].copy_from_slice(&source[from..from + row_bytes]);
         }
 
         // The part of the copy the filter is actually allowed to modify,
         // relative to the copied rectangle.
-        let inner_left = (x0.round().max(0.) as usize).saturating_sub(left).min(width);
-        let inner_top = (y0.round().max(0.) as usize).saturating_sub(top).min(height);
-        let inner_right = (x1.round().max(0.) as usize).saturating_sub(left).min(width);
-        let inner_bottom = (y1.round().max(0.) as usize).saturating_sub(top).min(height);
+        let inner_left = (x0.floor().max(0.) as usize).saturating_sub(left).min(width);
+        let inner_top = (y0.floor().max(0.) as usize).saturating_sub(top).min(height);
+        let inner_right = (x1.ceil().max(0.) as usize).saturating_sub(left).min(width);
+        let inner_bottom = (y1.ceil().max(0.) as usize).saturating_sub(top).min(height);
 
         Some(ImageRegion {
             left,
@@ -1317,10 +2256,56 @@ impl imp::LpDrawCanvas {
 
     /// Write a processed rectangle back into the surface as one undo step.
     fn write_region(&self, region: ImageRegion) -> bool {
-        let ImageRegion { left, top, width, data, inner, .. } = region;
+        let ImageRegion {
+            left,
+            top,
+            width,
+            height: reg_height,
+            data,
+            inner,
+        } = region;
         let (inner_left, inner_top, inner_right, inner_bottom) = inner;
-        if inner_right <= inner_left || inner_bottom <= inner_top {
+        if inner_right <= inner_left
+            || inner_bottom <= inner_top
+            || inner_right > width
+            || inner_bottom > reg_height
+        {
             return false;
+        }
+
+        let Some(row_bytes) = width.checked_mul(4) else {
+            return false;
+        };
+        let Some(expected_data) = row_bytes.checked_mul(reg_height) else {
+            return false;
+        };
+        if data.len() < expected_data {
+            return false;
+        }
+
+        {
+            let slot = self.surface.borrow();
+            let Some(surface) = slot.as_ref() else {
+                return false;
+            };
+            let surf_w = surface.width().max(0) as usize;
+            let surf_h = surface.height().max(0) as usize;
+            let stride = surface.stride().max(0) as usize;
+            let Some(end_x) = left.checked_add(inner_right) else {
+                return false;
+            };
+            let Some(end_y) = top.checked_add(inner_bottom) else {
+                return false;
+            };
+            if end_x > surf_w || end_y > surf_h {
+                return false;
+            }
+            let Some(inner_row_bytes) = (inner_right - inner_left).checked_mul(4) else {
+                return false;
+            };
+            if stride < inner_row_bytes || end_x.saturating_mul(4) > stride {
+                return false;
+            }
         }
 
         // The undo snapshot has to be taken before the write, otherwise it
@@ -1335,26 +2320,36 @@ impl imp::LpDrawCanvas {
         {
             let mut slot = self.surface.borrow_mut();
             let Some(surface) = slot.as_mut() else {
+                self.history.borrow_mut().discard_last();
                 return false;
             };
-            let stride = surface.stride() as usize;
+            surface.flush();
+            let stride = surface.stride().max(0) as usize;
+            let len = (inner_right - inner_left) * 4;
+            if stride < len {
+                self.history.borrow_mut().discard_last();
+                return false;
+            }
             let Ok(mut target) = surface.data() else {
+                self.history.borrow_mut().discard_last();
                 return false;
             };
 
-            // The surface may have been replaced while the worker was running,
-            // so every row is bounds-checked instead of indexed blindly.
             for row in inner_top..inner_bottom {
                 let from = row * width * 4 + inner_left * 4;
                 let to = (top + row) * stride + (left + inner_left) * 4;
-                let len = (inner_right - inner_left) * 4;
                 if to + len > target.len() || from + len > data.len() {
-                    continue;
+                    self.history.borrow_mut().discard_last();
+                    return false;
                 }
                 target[to..to + len].copy_from_slice(&data[from..from + len]);
             }
+            drop(target);
+            surface.mark_dirty();
         }
 
+        self.invalidate_texture();
+        self.bump_generation();
         self.mark_changed();
         true
     }
@@ -1371,7 +2366,7 @@ impl imp::LpDrawCanvas {
         let widget_width = self.obj().width() as f64;
         let widget_height = self.obj().height() as f64;
 
-        if widget_width < 1. || widget_height < 1. {
+        if image_width < 1. || image_height < 1. || widget_width < 1. || widget_height < 1. {
             return None;
         }
 
@@ -1385,18 +2380,52 @@ impl imp::LpDrawCanvas {
         Some((scale, offset_x, offset_y))
     }
 
-    pub(super) fn set_zoom_at(&self, new_zoom: f64, anchor_x: f64, anchor_y: f64) {
-        let (image_width, image_height) = match self.image_size() {
-            Some(size) => size,
-            None => return,
+    fn clamp_pan(&self, pan: (f64, f64), zoom: f64) -> (f64, f64) {
+        let Some((image_width, image_height)) = self.image_size() else {
+            return (0.0, 0.0);
         };
         let widget_width = self.obj().width() as f64;
         let widget_height = self.obj().height() as f64;
-        if widget_width < 1. || widget_height < 1. {
+        if image_width < 1. || image_height < 1. || widget_width < 1. || widget_height < 1. {
+            return (0.0, 0.0);
+        }
+
+        let base_scale = (widget_width / image_width).min(widget_height / image_height);
+        let scale = base_scale * zoom.clamp(0.05, 50.0);
+        let disp_w = image_width * scale;
+        let disp_h = image_height * scale;
+
+        let margin_x = 32.0_f64.min(disp_w * 0.5).min(widget_width * 0.5);
+        let margin_y = 32.0_f64.min(disp_h * 0.5).min(widget_height * 0.5);
+
+        let max_pan_x = ((widget_width + disp_w) / 2. - margin_x).max(0.0);
+        let max_pan_y = ((widget_height + disp_h) / 2. - margin_y).max(0.0);
+
+        (
+            pan.0.clamp(-max_pan_x, max_pan_x),
+            pan.1.clamp(-max_pan_y, max_pan_y),
+        )
+    }
+
+    pub(super) fn set_zoom_at(&self, new_zoom: f64, anchor_x: f64, anchor_y: f64) {
+        if !new_zoom.is_finite() {
+            return;
+        }
+        let Some((image_width, image_height)) = self.image_size() else {
+            return;
+        };
+        let widget_width = self.obj().width() as f64;
+        let widget_height = self.obj().height() as f64;
+        if image_width < 1. || image_height < 1. || widget_width < 1. || widget_height < 1. {
             return;
         }
 
         let old_zoom = self.zoom.get();
+        let clamped = new_zoom.clamp(0.05, 50.0);
+        if (clamped - old_zoom).abs() < 1e-9 {
+            return;
+        }
+
         let base_scale = (widget_width / image_width).min(widget_height / image_height);
         let old_scale = base_scale * old_zoom;
         let old_pan = self.pan.get();
@@ -1406,14 +2435,13 @@ impl imp::LpDrawCanvas {
         let ix = (anchor_x - old_ox) / old_scale;
         let iy = (anchor_y - old_oy) / old_scale;
 
-        let clamped = new_zoom.clamp(0.05, 50.0);
         let new_scale = base_scale * clamped;
-
         let new_pan_x = anchor_x - (widget_width - image_width * new_scale) / 2. - ix * new_scale;
         let new_pan_y = anchor_y - (widget_height - image_height * new_scale) / 2. - iy * new_scale;
+        let clamped_pan = self.clamp_pan((new_pan_x, new_pan_y), clamped);
 
         self.zoom.set(clamped);
-        self.pan.set((new_pan_x, new_pan_y));
+        self.pan.set(clamped_pan);
         self.obj().queue_draw();
         self.obj().emit_by_name::<()>("zoom-changed", &[&clamped]);
     }
@@ -1448,9 +2476,6 @@ impl imp::LpDrawCanvas {
     }
 
     /// Remember the pixels the next edit is about to touch.
-    ///
-    /// `dirty` must cover every pixel the edit can change; passing a region
-    /// that is too small leaves stale pixels behind after an undo.
     fn push_undo(&self, dirty: Dirty) {
         let mut slot = self.surface.borrow_mut();
         let Some(surface) = slot.as_mut() else {
@@ -1469,39 +2494,34 @@ impl imp::LpDrawCanvas {
     }
 
     fn push_undo_pixels(&self, pixels: UndoPixels) {
-        let mut undo = self.undo_stack.borrow_mut();
-        undo.push(pixels);
-
-        while undo.len() > MAX_UNDO_STEPS
-            || undo.iter().map(UndoPixels::pixels).sum::<u64>() > MAX_UNDO_BYTES as u64
-        {
-            undo.remove(0);
-        }
-
-        self.redo_stack.borrow_mut().clear();
+        self.history.borrow_mut().push(pixels, None);
     }
 
     fn mark_changed(&self) {
         self.changed.set(true);
+        self.bump_generation();
         self.obj().queue_draw();
         self.obj().emit_by_name::<()>("changed", &[]);
     }
 
     fn handle_click(&self, x: f64, y: f64) {
+        self.obj().grab_focus();
+        // A drag is always followed by a click, so a drag that already applied
+        // its edit swallows this one even if the pointer ended outside the image.
+        if self.suppress_click.take() {
+            return;
+        }
+
         let tool = self.tool.get();
         let Some((image_x, image_y)) = self.widget_to_image(x, y) else {
             return;
         };
 
-        // A drag is always followed by a click, so a drag that already applied
-        // its edit swallows this one instead of drawing a second time.
-        if self.suppress_click.take() {
-            return;
-        }
-
         match tool {
             DrawTool::Pencil | DrawTool::Brush | DrawTool::Eraser | DrawTool::Highlight => {
-                let (image_x, image_y) = self.clamp_to_selection(image_x, image_y);
+                if !self.point_in_selection(image_x, image_y) {
+                    return;
+                }
                 let dirty = Dirty::for_stroke(
                     tool,
                     self.line_width.get(),
@@ -1509,7 +2529,7 @@ impl imp::LpDrawCanvas {
                     (image_x, image_y),
                 );
                 self.push_undo(dirty);
-                self.draw_dot(tool, image_x, image_y);
+                self.draw_dot_direct(tool, image_x, image_y);
                 self.mark_changed();
             }
             DrawTool::Bucket => {
@@ -1517,11 +2537,9 @@ impl imp::LpDrawCanvas {
                     return;
                 }
                 let color = *self.color.borrow();
-                // A flood fill can reach any pixel of the image, so the whole
-                // surface has to be kept for undo.
-                self.push_undo_all();
-                self.bucket_fill(image_x, image_y, color);
-                self.mark_changed();
+                if self.bucket_fill(image_x, image_y, color) {
+                    self.mark_changed();
+                }
             }
             DrawTool::Picker => {
                 if let Some(color) = self.pick_color(image_x, image_y) {
@@ -1530,23 +2548,52 @@ impl imp::LpDrawCanvas {
                         .emit_by_name::<()>("color-picked", &[&color]);
                 }
             }
-            DrawTool::Text => self.show_text_popover(x, y, image_x, image_y),
+            DrawTool::Text => {
+                if !self.point_in_selection(image_x, image_y) {
+                    return;
+                }
+                self.show_text_popover(x, y, image_x, image_y);
+            }
             DrawTool::Select => {
                 // A click that did not drag clears the selection
-                self.selection.borrow_mut().take();
-                self.obj().queue_draw();
-                self.obj().emit_by_name::<()>("selection-changed", &[]);
+                if self.selection.borrow_mut().take().is_some() {
+                    self.obj().queue_draw();
+                    self.obj().emit_by_name::<()>("selection-changed", &[]);
+                }
             }
             DrawTool::Move => {}
-            DrawTool::Line | DrawTool::Arrow | DrawTool::Rectangle
-            | DrawTool::RoundedRectangle | DrawTool::Ellipse => {}
+            DrawTool::Line
+            | DrawTool::Arrow
+            | DrawTool::Rectangle
+            | DrawTool::RoundedRectangle
+            | DrawTool::Ellipse => {}
         }
     }
 
+    fn uses_stroke_overlay(&self, tool: DrawTool) -> bool {
+        if tool == DrawTool::Eraser {
+            return false;
+        }
+        let target_alpha = if tool == DrawTool::Highlight {
+            0.35
+        } else {
+            self.color.borrow().alpha() as f64
+        };
+        target_alpha < 1.0 - f64::EPSILON
+    }
+
     fn handle_drag_begin(&self, x: f64, y: f64) {
+        self.obj().grab_focus();
         let tool = self.tool.get();
-        let Some((image_x, image_y)) = self.widget_to_image(x, y) else {
-            if tool == DrawTool::Move {
+        let image_pt = self.widget_to_image(x, y).or_else(|| {
+            if tool.is_shape() && self.fit().is_some() {
+                self.clamped_image_point(x, y)
+            } else {
+                None
+            }
+        });
+        let Some((image_x, image_y)) = image_pt else {
+            if tool == DrawTool::Move && self.image_size().is_some() {
                 self.pan_drag_start.set(self.pan.get());
                 self.is_panning.set(true);
             }
@@ -1557,72 +2604,84 @@ impl imp::LpDrawCanvas {
             if let Some((sx0, sy0, sx1, sy1)) = *self.selection.borrow() {
                 let (x0, y0, x1, y1) = normalized_selection((sx0, sy0, sx1, sy1));
                 let (img_w, img_h) = self.image_size().unwrap_or((0., 0.));
-                let x0 = x0.clamp(0., img_w);
-                let y0 = y0.clamp(0., img_h);
-                let x1 = x1.clamp(0., img_w);
-                let y1 = y1.clamp(0., img_h);
-                let w = (x1 - x0).round() as i32;
-                let h = (y1 - y0).round() as i32;
-                let in_selection = image_x >= x0 && image_x <= x1 && image_y >= y0 && image_y <= y1;
+                let x0 = x0.floor().clamp(0., img_w);
+                let y0 = y0.floor().clamp(0., img_h);
+                let x1 = x1.ceil().clamp(0., img_w);
+                let y1 = y1.ceil().clamp(0., img_h);
+                let w = (x1 - x0) as i32;
+                let h = (y1 - y0) as i32;
+                let in_selection =
+                    image_x >= x0 && image_x <= x1 && image_y >= y0 && image_y <= y1;
 
                 if in_selection && w > 0 && h > 0 {
-                    self.push_undo_all();
-                    let mut slot = self.surface.borrow_mut();
-                    if let Some(surface) = slot.as_mut() {
-                        if let Ok(float_surf) = cairo::ImageSurface::create(cairo::Format::ARgb32, w, h) {
-                            if let Ok(cr_float) = cairo::Context::new(&float_surf) {
-                                let _ = cr_float.set_source_surface(&*surface, -x0, -y0);
-                                let _ = cr_float.paint();
-                            }
-                            if let Ok(cr_main) = cairo::Context::new(&*surface) {
-                                cr_main.rectangle(x0, y0, w as f64, h as f64);
-                                let _ = cr_main.set_operator(cairo::Operator::Clear);
-                                let _ = cr_main.fill();
-                            }
-                            drop(slot);
-                            self.floating_selection.replace(Some(FloatingSelection {
-                                surface: float_surf,
-                                start_pos: (x0, y0),
-                                current_pos: (x0, y0),
-                                width: w as f64,
-                                height: h as f64,
-                            }));
-                            self.obj().queue_draw();
-                            return;
-                        }
-                    }
+                    // Defer lifting and push_undo until the pointer actually moves.
+                    self.pending_move.set(Some((x0, y0, w, h)));
+                    return;
                 }
             }
-            // If no selection or dragging outside selection, drag pans the view
-            self.pan_drag_start.set(self.pan.get());
-            self.is_panning.set(true);
+            // If no selection or dragging outside selection, drag pans the view.
+            if self.image_size().is_some() {
+                self.pan_drag_start.set(self.pan.get());
+                self.is_panning.set(true);
+            }
             return;
         }
 
         match tool {
             DrawTool::Pencil | DrawTool::Brush | DrawTool::Eraser | DrawTool::Highlight => {
-                let (image_x, image_y) = self.clamp_to_selection(image_x, image_y);
-                // The first dot is captured here; the rest of the stroke is
-                // captured segment by segment in `handle_drag_update`.
                 self.stroke_undo.borrow_mut().clear();
+                self.stroke_overlay.borrow_mut().take();
+                self.stroke_overlay_bounds.set(None);
+
                 let dirty = Dirty::for_stroke(
                     tool,
                     self.line_width.get(),
                     (image_x, image_y),
                     (image_x, image_y),
                 );
-                if let Some(surface) = self.surface.borrow_mut().as_mut() {
-                    let snapshot = UndoSnapshot::capture(surface, dirty);
-                    self.stroke_undo.borrow_mut().push(snapshot);
+
+                let use_overlay = self.uses_stroke_overlay(tool);
+                let mut created_overlay = false;
+                if use_overlay {
+                    let dims = self
+                        .surface
+                        .borrow()
+                        .as_ref()
+                        .map(|s| (s.width(), s.height()));
+                    if let Some((w, h)) = dims
+                        && let Ok(overlay) =
+                            cairo::ImageSurface::create(cairo::Format::ARgb32, w, h)
+                    {
+                        let target_alpha = if tool == DrawTool::Highlight {
+                            0.35
+                        } else {
+                            self.color.borrow().alpha() as f64
+                        };
+                        self.stroke_overlay_alpha.set(target_alpha);
+                        self.stroke_overlay.replace(Some(overlay));
+                        created_overlay = true;
+                    }
                 }
-                self.draw_dot(tool, image_x, image_y);
+
+                if created_overlay {
+                    self.expand_overlay_bounds(dirty);
+                    self.draw_overlay_segment(tool, (image_x, image_y), (image_x, image_y));
+                    self.obj().queue_draw();
+                } else {
+                    if let Some(surface) = self.surface.borrow_mut().as_mut() {
+                        let snapshot = UndoSnapshot::capture(surface, dirty);
+                        self.stroke_undo.borrow_mut().push(snapshot);
+                    }
+                    self.draw_segment(tool, (image_x, image_y), (image_x, image_y));
+                    self.mark_changed();
+                }
+
                 self.stroke.replace(Some(Stroke {
                     tool,
                     start_widget: (x, y),
                     last_image: (image_x, image_y),
                     moved: false,
                 }));
-                self.mark_changed();
             }
             DrawTool::Line
             | DrawTool::Arrow
@@ -1642,28 +2701,62 @@ impl imp::LpDrawCanvas {
         }
     }
 
-    fn handle_drag_update(&self, offset_x: f64, offset_y: f64) {
+    fn handle_drag_update(&self, offset_x: f64, offset_y: f64, shift: bool) {
         if self.tool.get() == DrawTool::Move {
+            if let Some((x0, y0, w, h)) = self.pending_move.get()
+                && offset_x.hypot(offset_y) > 0.0
+            {
+                self.pending_move.set(None);
+                let old_sel = *self.selection.borrow();
+                let mut slot = self.surface.borrow_mut();
+                if let Some(surface) = slot.as_mut()
+                    && let Some(full_undo) = UndoPixels::capture_full(surface)
+                    && let Ok(float_surf) =
+                        cairo::ImageSurface::create(cairo::Format::ARgb32, w, h)
+                {
+                    surface.flush();
+                    if let Ok(cr_float) = cairo::Context::new(&float_surf) {
+                        let _ = cr_float.set_source_surface(&*surface, -x0, -y0);
+                        let _ = cr_float.paint();
+                    }
+                    if let Ok(cr_main) = cairo::Context::new(&*surface) {
+                        cr_main.rectangle(x0, y0, w as f64, h as f64);
+                        cr_main.set_operator(cairo::Operator::Clear);
+                        let _ = cr_main.fill();
+                    }
+                    surface.flush();
+                    drop(slot);
+                    self.history
+                        .borrow_mut()
+                        .push(full_undo, Some((old_sel, old_sel)));
+                    self.move_undo_pushed.set(true);
+                    self.invalidate_texture();
+                    self.bump_generation();
+                    self.floating_selection.replace(Some(FloatingSelection {
+                        surface: float_surf,
+                        start_pos: (x0, y0),
+                        current_pos: (x0, y0),
+                        width: w as f64,
+                        height: h as f64,
+                    }));
+                }
+            }
+
             let mut float_slot = self.floating_selection.borrow_mut();
             if let Some(float) = float_slot.as_mut() {
                 let (scale, _, _) = self.fit().unwrap_or((1., 0., 0.));
-                float.current_pos = (
-                    float.start_pos.0 + offset_x / scale,
-                    float.start_pos.1 + offset_y / scale,
-                );
-                let new_sel = (
-                    float.current_pos.0,
-                    float.current_pos.1,
-                    float.current_pos.0 + float.width,
-                    float.current_pos.1 + float.height,
-                );
+                let nx = (float.start_pos.0 + offset_x / scale).round();
+                let ny = (float.start_pos.1 + offset_y / scale).round();
+                float.current_pos = (nx, ny);
+                let new_sel = (nx, ny, nx + float.width, ny + float.height);
                 drop(float_slot);
                 self.selection.replace(Some(new_sel));
                 self.obj().queue_draw();
                 return;
             } else if self.is_panning.get() {
                 let start = self.pan_drag_start.get();
-                self.pan.set((start.0 + offset_x, start.1 + offset_y));
+                let new_pan = self.clamp_pan((start.0 + offset_x, start.1 + offset_y), self.zoom.get());
+                self.pan.set(new_pan);
                 self.obj().queue_draw();
                 return;
             }
@@ -1674,7 +2767,10 @@ impl imp::LpDrawCanvas {
             let widget_x = preview.start_widget.0 + offset_x;
             let widget_y = preview.start_widget.1 + offset_y;
 
-            if let Some(point) = self.clamped_image_point(widget_x, widget_y) {
+            if let Some(mut point) = self.clamped_image_point(widget_x, widget_y) {
+                if shift && let Some(bounds) = self.image_size() {
+                    point = constrain_point(preview.tool, preview.start_image, point, bounds);
+                }
                 preview.current_image = point;
                 self.preview.replace(Some(preview));
                 self.obj().queue_draw();
@@ -1696,39 +2792,30 @@ impl imp::LpDrawCanvas {
                 stroke.last_image,
                 point,
             );
-            if let Some(surface) = self.surface.borrow_mut().as_mut() {
-                let snapshot = UndoSnapshot::capture(surface, dirty);
-                self.stroke_undo.borrow_mut().push(snapshot);
+            if self.stroke_overlay.borrow().is_some() {
+                self.expand_overlay_bounds(dirty);
+                self.draw_overlay_segment(stroke.tool, stroke.last_image, point);
+            } else {
+                if let Some(surface) = self.surface.borrow_mut().as_mut() {
+                    let snapshot = UndoSnapshot::capture(surface, dirty);
+                    self.stroke_undo.borrow_mut().push(snapshot);
+                }
+                self.draw_segment(stroke.tool, stroke.last_image, point);
+                self.changed.set(true);
+                self.bump_generation();
             }
-
-            self.draw_segment(stroke.tool, stroke.last_image, point);
             stroke.last_image = point;
             stroke.moved = true;
             self.stroke.replace(Some(stroke));
-
-            // While a stroke is being drawn, only repaint the canvas itself.
-            // Emitting `changed` on every motion event rebuilds the header and
-            // the undo/save buttons on each pointer sample, which is what makes
-            // drawing feel sluggish.
-            self.changed.set(true);
             self.obj().queue_draw();
         }
     }
 
-    fn handle_drag_end(&self, offset_x: f64, offset_y: f64) {
+    fn handle_drag_end(&self, offset_x: f64, offset_y: f64, shift: bool) {
         if self.tool.get() == DrawTool::Move {
-            if let Some(float) = self.floating_selection.borrow_mut().take() {
-                let mut slot = self.surface.borrow_mut();
-                if let Some(surface) = slot.as_mut() {
-                    if let Ok(cr) = cairo::Context::new(surface) {
-                        let _ = cr.set_source_surface(&float.surface, float.current_pos.0, float.current_pos.1);
-                        let _ = cr.paint();
-                    }
-                }
-                drop(slot);
+            self.pending_move.set(None);
+            if self.finalize_floating_selection(true) {
                 self.suppress_click.set(true);
-                self.mark_changed();
-                self.obj().emit_by_name::<()>("selection-changed", &[]);
             }
             if self.is_panning.get() {
                 self.is_panning.set(false);
@@ -1738,53 +2825,82 @@ impl imp::LpDrawCanvas {
         }
 
         let stroke = self.stroke.borrow_mut().take();
+        let overlay = self.stroke_overlay.borrow_mut().take();
+        let overlay_bounds = self.stroke_overlay_bounds.take();
 
-        // Every segment captured during the drag becomes one undo step, so a
-        // single Ctrl+Z removes the whole stroke.
-        let segments = std::mem::take(&mut *self.stroke_undo.borrow_mut());
-        if !segments.is_empty() {
-            self.push_undo_pixels(UndoPixels::Segments(segments));
-            // The drag already drew the stroke; the click that follows must
-            // not add a stray dot.
+        if let Some(overlay) = overlay {
+            if let Some((x0, y0, x1, y1)) = overlay_bounds {
+                self.push_undo(Dirty::Rect(x0, y0, x1, y1));
+            } else {
+                self.push_undo_all();
+            }
+            let mut slot = self.surface.borrow_mut();
+            if let Some(surface) = slot.as_mut() {
+                if let Ok(cr) = cairo::Context::new(&*surface) {
+                    if let Some(sel) = *self.selection.borrow() {
+                        let (sx0, sy0, sx1, sy1) = normalized_selection(sel);
+                        cr.rectangle(sx0, sy0, sx1 - sx0, sy1 - sy0);
+                        cr.clip();
+                    }
+                    let _ = cr.set_source_surface(&overlay, 0., 0.);
+                    let _ = cr.paint_with_alpha(self.stroke_overlay_alpha.get());
+                }
+                surface.flush();
+            }
+            drop(slot);
+            self.invalidate_texture();
             self.suppress_click.set(true);
-        }
-
-        if let Some(stroke) = stroke
-            && stroke.moved
-        {
-            // Undo/Save state is only refreshed once the stroke is finished.
             self.mark_changed();
+        } else {
+            // Every segment captured during the drag becomes one undo step, so a
+            // single Ctrl+Z removes the whole stroke.
+            let segments = std::mem::take(&mut *self.stroke_undo.borrow_mut());
+            if !segments.is_empty() {
+                self.push_undo_pixels(UndoPixels::Segments(segments));
+                self.suppress_click.set(true);
+                self.mark_changed();
+            } else if stroke.is_some_and(|s| s.moved) {
+                self.mark_changed();
+            }
         }
 
-        if let Some(preview) = self.preview.borrow_mut().take() {
+        let preview = self.preview.borrow_mut().take();
+        if let Some(preview) = preview {
             let widget_x = preview.start_widget.0 + offset_x;
             let widget_y = preview.start_widget.1 + offset_y;
-            let end = self
+            let mut end = self
                 .clamped_image_point(widget_x, widget_y)
                 .unwrap_or(preview.current_image);
+            if shift && let Some(bounds) = self.image_size() {
+                end = constrain_point(preview.tool, preview.start_image, end, bounds);
+            }
 
             if preview.tool == DrawTool::Select {
                 let (x0, y0, x1, y1) =
                     normalized_selection((preview.start_image.0, preview.start_image.1, end.0, end.1));
-                if x1 - x0 > 1. && y1 - y0 > 1. {
+                let changed = if x1 - x0 > 1. && y1 - y0 > 1. {
                     self.selection.replace(Some((x0, y0, x1, y1)));
+                    true
                 } else {
-                    self.selection.borrow_mut().take();
-                }
-                // Keep the selection the drag just made instead of letting the
-                // trailing click clear it.
+                    self.selection.borrow_mut().take().is_some()
+                };
                 self.suppress_click.set(true);
                 self.obj().queue_draw();
-                self.obj().emit_by_name::<()>("selection-changed", &[]);
+                if changed {
+                    self.obj().emit_by_name::<()>("selection-changed", &[]);
+                }
                 return;
             }
 
             if (end.0 - preview.start_image.0).abs() > 0.5
                 || (end.1 - preview.start_image.1).abs() > 0.5
             {
-                // Shapes are drawn inside their own bounding box, grown by the
-                // stroke width and the arrow head.
-                self.push_undo(shape_dirty(preview.tool, self.line_width.get(), preview.start_image, end));
+                self.push_undo(shape_dirty(
+                    preview.tool,
+                    self.line_width.get(),
+                    preview.start_image,
+                    end,
+                ));
                 self.commit_shape(preview.tool, preview.start_image, end);
                 self.suppress_click.set(true);
                 self.mark_changed();
@@ -1792,18 +2908,6 @@ impl imp::LpDrawCanvas {
 
             self.obj().queue_draw();
         }
-    }
-
-    /// Keep a point inside the selection when one exists.
-    fn clamp_to_selection(&self, x: f64, y: f64) -> (f64, f64) {
-        let Some((x0, y0, x1, y1)) = *self.selection.borrow() else {
-            return (x, y);
-        };
-
-        (
-            x.clamp(x0.min(x1), x0.max(x1)),
-            y.clamp(y0.min(y1), y0.max(y1)),
-        )
     }
 
     fn point_in_selection(&self, x: f64, y: f64) -> bool {
@@ -1816,11 +2920,50 @@ impl imp::LpDrawCanvas {
 
     fn surface_color(&self) -> [f64; 4] {
         let color = self.color.borrow();
-        [color.red() as f64, color.green() as f64, color.blue() as f64, color.alpha() as f64]
+        [
+            color.red() as f64,
+            color.green() as f64,
+            color.blue() as f64,
+            color.alpha() as f64,
+        ]
     }
 
-    fn draw_dot(&self, tool: DrawTool, x: f64, y: f64) {
+    fn draw_dot_direct(&self, tool: DrawTool, x: f64, y: f64) {
         self.draw_segment(tool, (x, y), (x, y));
+    }
+
+    fn draw_overlay_segment(&self, tool: DrawTool, from: (f64, f64), to: (f64, f64)) {
+        let mut slot = self.stroke_overlay.borrow_mut();
+        let Some(overlay) = slot.as_mut() else {
+            return;
+        };
+        let Ok(cr) = cairo::Context::new(&*overlay) else {
+            return;
+        };
+
+        if let Some(sel) = *self.selection.borrow() {
+            let (sx0, sy0, sx1, sy1) = normalized_selection(sel);
+            cr.rectangle(sx0, sy0, sx1 - sx0, sy1 - sy0);
+            cr.clip();
+        }
+
+        let [red, green, blue, _] = self.surface_color();
+        let width = self.line_width.get();
+
+        cr.set_line_cap(cairo::LineCap::Round);
+        cr.set_line_join(cairo::LineJoin::Round);
+        cr.set_line_width(stroke_line_width(tool, width));
+        // Paint full-alpha onto the scratch overlay with Over so overlapping
+        // joints neither double-darken nor carve antialiased edge notches;
+        // alpha is applied once on composite.
+        cr.set_operator(cairo::Operator::Over);
+        cr.set_source_rgba(red, green, blue, 1.0);
+
+        cr.move_to(from.0, from.1);
+        cr.line_to(to.0, to.1);
+        let _ = cr.stroke();
+        drop(cr);
+        overlay.flush();
     }
 
     fn draw_segment(&self, tool: DrawTool, from: (f64, f64), to: (f64, f64)) {
@@ -1832,6 +2975,12 @@ impl imp::LpDrawCanvas {
             return;
         };
 
+        if let Some(sel) = *self.selection.borrow() {
+            let (sx0, sy0, sx1, sy1) = normalized_selection(sel);
+            cr.rectangle(sx0, sy0, sx1 - sx0, sy1 - sy0);
+            cr.clip();
+        }
+
         let [red, green, blue, alpha] = self.surface_color();
         let width = self.line_width.get();
 
@@ -1841,7 +2990,7 @@ impl imp::LpDrawCanvas {
 
         match tool {
             DrawTool::Eraser => {
-                let _ = cr.set_operator(cairo::Operator::Clear);
+                cr.set_operator(cairo::Operator::Clear);
             }
             DrawTool::Highlight => {
                 cr.set_source_rgba(red, green, blue, 0.35);
@@ -1856,6 +3005,8 @@ impl imp::LpDrawCanvas {
         let _ = cr.stroke();
         drop(cr);
         surface.flush();
+        drop(slot);
+        self.invalidate_texture();
     }
 
     fn commit_shape(&self, tool: DrawTool, start: (f64, f64), end: (f64, f64)) {
@@ -1867,81 +3018,129 @@ impl imp::LpDrawCanvas {
             return;
         };
 
+        if let Some(sel) = *self.selection.borrow() {
+            let (sx0, sy0, sx1, sy1) = normalized_selection(sel);
+            cr.rectangle(sx0, sy0, sx1 - sx0, sy1 - sy0);
+            cr.clip();
+        }
+
         let [red, green, blue, alpha] = self.surface_color();
         let width = self.line_width.get();
+        let fill_shape = self.fill_shape.get();
 
-        cr.set_line_cap(cairo::LineCap::Round);
-        cr.set_line_join(cairo::LineJoin::Round);
-        cr.set_line_width(width);
-        cr.set_source_rgba(red, green, blue, alpha);
-
-        if !shape_path(&cr, tool, start, end, width) {
-            return;
-        }
-
-        if self.fill_shape.get()
-            && matches!(
-                tool,
-                DrawTool::Rectangle | DrawTool::RoundedRectangle | DrawTool::Ellipse
-            )
-        {
-            let _ = cr.fill_preserve();
-        } else if tool == DrawTool::Arrow {
-            // The arrowhead is a closed triangle: fill it so the mark reads
-            // clearly even at small stroke widths.
-            let _ = cr.fill_preserve();
-        }
-
-        let _ = cr.stroke();
+        paint_shape(&cr, tool, start, end, width, [red, green, blue, alpha], fill_shape);
         drop(cr);
         surface.flush();
+        drop(slot);
+        self.invalidate_texture();
     }
 
-    fn bucket_fill(&self, x: f64, y: f64, color: gdk::RGBA) {
-        let mut slot = self.surface.borrow_mut();
-        let Some(surface) = slot.as_mut() else {
-            return;
-        };
-        let width = surface.width() as usize;
-        let height = surface.height() as usize;
-        let stride = surface.stride() as usize;
+    fn bucket_fill(&self, x: f64, y: f64, color: gdk::RGBA) -> bool {
+        let selection = *self.selection.borrow();
+        let new_pixel = rgba_to_premultiplied_bgra(color);
 
-        let Ok(mut data) = surface.data() else {
-            return;
+        let (px, py, bounds, dirty, target) = {
+            let mut slot = self.surface.borrow_mut();
+            let Some(surface) = slot.as_mut() else {
+                return false;
+            };
+            surface.flush();
+            let width = surface.width().max(0) as usize;
+            let height = surface.height().max(0) as usize;
+            let stride = surface.stride().max(0) as usize;
+            if width == 0 || height == 0 {
+                return false;
+            }
+
+            let px = (x.floor().max(0.) as usize).min(width - 1);
+            let py = (y.floor().max(0.) as usize).min(height - 1);
+
+            let bounds = selection.map(|sel| {
+                let (sx0, sy0, sx1, sy1) = normalized_selection(sel);
+                let min_x = (sx0.floor().max(0.) as usize).min(width);
+                let min_y = (sy0.floor().max(0.) as usize).min(height);
+                let max_x = (sx1.ceil().max(0.) as usize).min(width);
+                let max_y = (sy1.ceil().max(0.) as usize).min(height);
+                (min_x, min_y, max_x, max_y)
+            });
+
+            if let Some((min_x, min_y, max_x, max_y)) = bounds
+                && (px < min_x || px >= max_x || py < min_y || py >= max_y)
+            {
+                return false;
+            }
+
+            let Ok(data) = surface.data() else {
+                return false;
+            };
+            let idx = py * stride + px * 4;
+            if idx + 4 > data.len() {
+                return false;
+            }
+            let target = [data[idx], data[idx + 1], data[idx + 2], data[idx + 3]];
+            if target == new_pixel {
+                return false;
+            }
+
+            let dirty = match bounds {
+                Some((min_x, min_y, max_x, max_y)) => {
+                    Dirty::Rect(min_x as f64, min_y as f64, max_x as f64, max_y as f64)
+                }
+                None => Dirty::All,
+            };
+
+            (px, py, bounds, dirty, target)
         };
 
-        let x = x as usize;
-        let y = y as usize;
-        if x >= width || y >= height {
-            return;
+        let _ = target;
+        self.push_undo(dirty);
+
+        let changed = {
+            let mut slot = self.surface.borrow_mut();
+            let Some(surface) = slot.as_mut() else {
+                self.history.borrow_mut().discard_last();
+                return false;
+            };
+            let width = surface.width().max(0) as usize;
+            let height = surface.height().max(0) as usize;
+            let stride = surface.stride().max(0) as usize;
+            let Ok(mut data) = surface.data() else {
+                self.history.borrow_mut().discard_last();
+                return false;
+            };
+            let changed = flood_fill(&mut data, width, height, stride, px, py, new_pixel, bounds);
+            drop(data);
+            surface.mark_dirty();
+            changed
+        };
+
+        if changed {
+            self.invalidate_texture();
+        } else {
+            self.history.borrow_mut().discard_last();
         }
-
-        let alpha = (color.alpha() * 255.).round() as u8;
-        let new_pixel = [
-            (color.blue() * 255. * color.alpha()).round() as u8,
-            (color.green() * 255. * color.alpha()).round() as u8,
-            (color.red() * 255. * color.alpha()).round() as u8,
-            alpha,
-        ];
-
-        flood_fill(&mut data, width, height, stride, x, y, new_pixel);
+        changed
     }
 
     fn pick_color(&self, x: f64, y: f64) -> Option<gdk::RGBA> {
         let mut slot = self.surface.borrow_mut();
         let surface = slot.as_mut()?;
-        let width = surface.width() as usize;
-        let height = surface.height() as usize;
-        let stride = surface.stride() as usize;
-
-        let x = x as usize;
-        let y = y as usize;
-        if x >= width || y >= height {
+        surface.flush();
+        let width = surface.width().max(0) as usize;
+        let height = surface.height().max(0) as usize;
+        let stride = surface.stride().max(0) as usize;
+        if width == 0 || height == 0 {
             return None;
         }
 
+        let x = (x.floor().max(0.) as usize).min(width - 1);
+        let y = (y.floor().max(0.) as usize).min(height - 1);
+
         let data = surface.data().ok()?;
         let index = y * stride + x * 4;
+        if index + 4 > data.len() {
+            return None;
+        }
         let blue = data[index] as f64 / 255.;
         let green = data[index + 1] as f64 / 255.;
         let red = data[index + 2] as f64 / 255.;
@@ -1957,10 +3156,17 @@ impl imp::LpDrawCanvas {
             (0., 0., 0.)
         };
 
-        Some(gdk::RGBA::new(red as f32, green as f32, blue as f32, alpha as f32))
+        Some(gdk::RGBA::new(
+            red as f32,
+            green as f32,
+            blue as f32,
+            alpha as f32,
+        ))
     }
 
     fn show_text_popover(&self, widget_x: f64, widget_y: f64, image_x: f64, image_y: f64) {
+        self.close_active_popover();
+
         let obj = self.obj();
         let popover = gtk::Popover::new();
         popover.set_parent(&*obj);
@@ -1974,7 +3180,15 @@ impl imp::LpDrawCanvas {
         // 1. Controls bar
         let controls_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
 
-        let families = ["Sans", "Serif", "Monospace", "Cantarell", "DejaVu Sans", "Ubuntu", "Roboto"];
+        let families = [
+            "Sans",
+            "Serif",
+            "Monospace",
+            "Cantarell",
+            "DejaVu Sans",
+            "Ubuntu",
+            "Roboto",
+        ];
         let font_model = gtk::StringList::new(&families);
         let font_dropdown = gtk::DropDown::new(Some(font_model), gtk::Expression::NONE);
         font_dropdown.set_selected(0);
@@ -2061,8 +3275,30 @@ impl imp::LpDrawCanvas {
 
         let rect = gdk::Rectangle::new(widget_x as i32 - 8, widget_y as i32 - 8, 16, 16);
         popover.set_pointing_to(Some(&rect));
-        popover.connect_closed(|p| p.unparent());
 
+        *self.active_popover.borrow_mut() = Some(popover.downgrade());
+        popover.connect_closed(glib::clone!(
+            #[weak(rename_to = canvas)]
+            obj,
+            move |p| {
+                let mut slot = canvas.imp().active_popover.borrow_mut();
+                if slot.as_ref().and_then(|w| w.upgrade()).as_ref() == Some(p) {
+                    *slot = None;
+                }
+                drop(slot);
+                let weak_p = p.downgrade();
+                glib::idle_add_local_once(move || {
+                    if let Some(p) = weak_p.upgrade()
+                        && p.parent().is_some()
+                        && !p.is_visible()
+                    {
+                        p.unparent();
+                    }
+                });
+            }
+        ));
+
+        let committed = Rc::new(Cell::new(false));
         let commit_text = glib::clone!(
             #[weak(rename_to = canvas)]
             obj,
@@ -2080,18 +3316,27 @@ impl imp::LpDrawCanvas {
             italic_btn,
             #[weak]
             wrap_btn,
+            #[strong]
+            committed,
             move || {
+                if committed.replace(true) {
+                    return;
+                }
+                // Flush IME preedit buffer before reading text (fixes CJK/Vietnamese).
+                text_view.reset_im_context();
                 let buffer = text_view.buffer();
-                let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), false).to_string();
+                let text = buffer
+                    .text(&buffer.start_iter(), &buffer.end_iter(), false)
+                    .to_string();
                 if !text.trim().is_empty() {
                     let idx = font_dropdown.selected() as usize;
                     let family = families.get(idx).unwrap_or(&"Sans");
+                    size_spin.update();
                     let font_size = size_spin.value();
                     let bold = bold_btn.is_active();
                     let italic = italic_btn.is_active();
                     let wrap = wrap_btn.is_active();
 
-                    canvas.imp().push_undo_all();
                     canvas.imp().draw_text_styled(
                         &text,
                         image_x,
@@ -2102,7 +3347,6 @@ impl imp::LpDrawCanvas {
                         italic,
                         wrap,
                     );
-                    canvas.imp().mark_changed();
                 }
                 popover.popdown();
             }
@@ -2115,20 +3359,44 @@ impl imp::LpDrawCanvas {
         ));
 
         let key_controller = gtk::EventControllerKey::new();
+        key_controller.set_propagation_phase(gtk::PropagationPhase::Capture);
         key_controller.connect_key_pressed(glib::clone!(
-            #[weak]
-            popover,
             #[strong]
             commit_text,
-            #[upgrade_or]
-            glib::Propagation::Proceed,
             move |_, keyval, _, state| {
                 if state.contains(gdk::ModifierType::CONTROL_MASK)
                     && (keyval == gdk::Key::Return || keyval == gdk::Key::KP_Enter)
                 {
                     commit_text();
                     glib::Propagation::Stop
-                } else if keyval == gdk::Key::Escape {
+                } else {
+                    glib::Propagation::Proceed
+                }
+            }
+        ));
+        popover.add_controller(key_controller);
+
+        let esc_controller = gtk::EventControllerKey::new();
+        esc_controller.set_propagation_phase(gtk::PropagationPhase::Bubble);
+        esc_controller.connect_key_pressed(glib::clone!(
+            #[weak]
+            popover,
+            #[weak]
+            font_dropdown,
+            #[upgrade_or]
+            glib::Propagation::Proceed,
+            move |_, keyval, _, _| {
+                if keyval == gdk::Key::Escape {
+                    let mut child = font_dropdown.first_child();
+                    while let Some(widget) = child {
+                        if widget
+                            .downcast_ref::<gtk::Popover>()
+                            .is_some_and(|p| p.is_visible())
+                        {
+                            return glib::Propagation::Proceed;
+                        }
+                        child = widget.next_sibling();
+                    }
                     popover.popdown();
                     glib::Propagation::Stop
                 } else {
@@ -2136,12 +3404,13 @@ impl imp::LpDrawCanvas {
                 }
             }
         ));
-        text_view.add_controller(key_controller);
+        popover.add_controller(esc_controller);
 
         popover.popup();
         text_view.grab_focus();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_text_styled(
         &self,
         text: &str,
@@ -2153,43 +3422,376 @@ impl imp::LpDrawCanvas {
         italic: bool,
         wrap: bool,
     ) {
-        let mut slot = self.surface.borrow_mut();
-        let Some(surface) = slot.as_mut() else {
-            return;
+        let (layout, dirty) = {
+            let mut slot = self.surface.borrow_mut();
+            let Some(surface) = slot.as_mut() else {
+                return;
+            };
+            let Ok(cr) = cairo::Context::new(&*surface) else {
+                return;
+            };
+
+            let layout = pangocairo::functions::create_layout(&cr);
+            layout.set_text(text);
+
+            let mut font = pango::FontDescription::new();
+            font.set_family(family);
+            font.set_absolute_size(font_size * pango::SCALE as f64);
+            if bold {
+                font.set_weight(pango::Weight::Bold);
+            }
+            if italic {
+                font.set_style(pango::Style::Italic);
+            }
+            layout.set_font_description(Some(&font));
+
+            if wrap {
+                let image_width = surface.width() as f64;
+                let wrap_width = (image_width - x)
+                    .max(font_size.max(64.).min(image_width))
+                    .max(1.);
+                layout.set_width((wrap_width * pango::SCALE as f64) as i32);
+                layout.set_wrap(pango::WrapMode::WordChar);
+            }
+
+            let (ink, logical) = layout.pixel_extents();
+            let min_x = x + (ink.x().min(logical.x()) as f64) - 2.;
+            let min_y = y + (ink.y().min(logical.y()) as f64) - 2.;
+            let max_x =
+                x + ((ink.x() + ink.width()).max(logical.x() + logical.width()) as f64) + 2.;
+            let max_y =
+                y + ((ink.y() + ink.height()).max(logical.y() + logical.height()) as f64) + 2.;
+            (layout, Dirty::Rect(min_x, min_y, max_x, max_y))
         };
-        let Ok(cr) = cairo::Context::new(&*surface) else {
-            return;
-        };
 
-        let [red, green, blue, alpha] = self.surface_color();
-        cr.set_source_rgba(red, green, blue, alpha);
+        self.push_undo(dirty);
 
-        let layout = pangocairo::functions::create_layout(&cr);
-        layout.set_text(text);
+        {
+            let mut slot = self.surface.borrow_mut();
+            let Some(surface) = slot.as_mut() else {
+                return;
+            };
+            let Ok(cr) = cairo::Context::new(&*surface) else {
+                return;
+            };
 
-        let mut font = pango::FontDescription::new();
-        font.set_family(family);
-        font.set_absolute_size(font_size * pango::SCALE as f64);
-        if bold {
-            font.set_weight(pango::Weight::Bold);
-        }
-        if italic {
-            font.set_style(pango::Style::Italic);
-        }
-        layout.set_font_description(Some(&font));
+            if let Some(sel) = *self.selection.borrow() {
+                let (sx0, sy0, sx1, sy1) = normalized_selection(sel);
+                cr.rectangle(sx0, sy0, sx1 - sx0, sy1 - sy0);
+                cr.clip();
+            }
 
-        if wrap {
-            let (image_width, _) = self.image_size().unwrap_or((1920., 1080.));
-            let wrap_width = (image_width - x).max(120.);
-            layout.set_width((wrap_width * pango::SCALE as f64) as i32);
-            layout.set_wrap(pango::WrapMode::WordChar);
+            let [red, green, blue, alpha] = self.surface_color();
+            cr.set_source_rgba(red, green, blue, alpha);
+            cr.move_to(x, y);
+            pangocairo::functions::show_layout(&cr, &layout);
+            drop(cr);
+            surface.flush();
         }
 
-        cr.move_to(x, y);
-        pangocairo::functions::show_layout(&cr, &layout);
-        drop(cr);
-        surface.flush();
+        self.invalidate_texture();
+        self.mark_changed();
     }
+}
+
+fn crop_surface(
+    surface: &mut cairo::ImageSurface,
+    selection: (f64, f64, f64, f64),
+) -> Option<cairo::ImageSurface> {
+    surface.flush();
+    let surf_w = surface.width();
+    let surf_h = surface.height();
+    if surf_w <= 0 || surf_h <= 0 {
+        return None;
+    }
+    let (sx0, sy0, sx1, sy1) = normalized_selection(selection);
+    let x0 = (sx0.floor() as i32).clamp(0, surf_w);
+    let y0 = (sy0.floor() as i32).clamp(0, surf_h);
+    let x1 = (sx1.ceil() as i32).clamp(0, surf_w);
+    let y1 = (sy1.ceil() as i32).clamp(0, surf_h);
+
+    let crop_w = x1 - x0;
+    let crop_h = y1 - y0;
+    if crop_w < 1 || crop_h < 1 {
+        return None;
+    }
+
+    let src_stride = surface.stride().max(0) as usize;
+    let row_bytes = (crop_w as usize).checked_mul(4)?;
+    let src_data = surface.data().ok()?;
+
+    let mut dst = cairo::ImageSurface::create(cairo::Format::ARgb32, crop_w, crop_h).ok()?;
+    let dst_stride = dst.stride().max(0) as usize;
+    if dst_stride < row_bytes
+        || src_stride < (x0 as usize).saturating_mul(4).saturating_add(row_bytes)
+    {
+        return None;
+    }
+    {
+        let mut dst_data = dst.data().ok()?;
+        for row in 0..crop_h as usize {
+            let src_off = (y0 as usize + row) * src_stride + (x0 as usize) * 4;
+            let dst_off = row * dst_stride;
+            dst_data[dst_off..dst_off + row_bytes]
+                .copy_from_slice(&src_data[src_off..src_off + row_bytes]);
+        }
+    }
+    dst.mark_dirty();
+    Some(dst)
+}
+
+fn rotate_surface_90(
+    surface: &mut cairo::ImageSurface,
+    clockwise: bool,
+) -> Option<cairo::ImageSurface> {
+    surface.flush();
+    let w = surface.width();
+    let h = surface.height();
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let src_stride = surface.stride().max(0) as usize;
+    let src = surface.data().ok()?;
+
+    let new_w = h;
+    let new_h = w;
+    let mut dst = cairo::ImageSurface::create(cairo::Format::ARgb32, new_w, new_h).ok()?;
+    let dst_stride = dst.stride().max(0) as usize;
+    {
+        let mut dst_data = dst.data().ok()?;
+        let w_u = w as usize;
+        let h_u = h as usize;
+        for y in 0..h_u {
+            for x in 0..w_u {
+                let (dst_x, dst_y) = if clockwise {
+                    (h_u - 1 - y, x)
+                } else {
+                    (y, w_u - 1 - x)
+                };
+                let src_off = y * src_stride + x * 4;
+                let dst_off = dst_y * dst_stride + dst_x * 4;
+                dst_data[dst_off..dst_off + 4].copy_from_slice(&src[src_off..src_off + 4]);
+            }
+        }
+    }
+    dst.mark_dirty();
+    Some(dst)
+}
+
+fn flip_surface_horizontal(surface: &mut cairo::ImageSurface) -> bool {
+    surface.flush();
+    let w = surface.width();
+    let h = surface.height();
+    if w <= 0 || h <= 0 {
+        return false;
+    }
+    let stride = surface.stride().max(0) as usize;
+    let Ok(mut data) = surface.data() else {
+        return false;
+    };
+    let w_u = w as usize;
+    for y in 0..h as usize {
+        let row_start = y * stride;
+        for x in 0..(w_u / 2) {
+            let left = row_start + x * 4;
+            let right = row_start + (w_u - 1 - x) * 4;
+            for c in 0..4 {
+                data.swap(left + c, right + c);
+            }
+        }
+    }
+    drop(data);
+    surface.mark_dirty();
+    true
+}
+
+fn flip_surface_vertical(surface: &mut cairo::ImageSurface) -> bool {
+    surface.flush();
+    let w = surface.width();
+    let h = surface.height();
+    if w <= 0 || h <= 0 {
+        return false;
+    }
+    let stride = surface.stride().max(0) as usize;
+    let Some(row_bytes) = (w as usize).checked_mul(4) else {
+        return false;
+    };
+    let Ok(mut data) = surface.data() else {
+        return false;
+    };
+    let h_u = h as usize;
+    let mut tmp = vec![0u8; row_bytes];
+    for y in 0..(h_u / 2) {
+        let top = y * stride;
+        let bottom = (h_u - 1 - y) * stride;
+        tmp.copy_from_slice(&data[top..top + row_bytes]);
+        data.copy_within(bottom..bottom + row_bytes, top);
+        data[bottom..bottom + row_bytes].copy_from_slice(&tmp);
+    }
+    drop(data);
+    surface.mark_dirty();
+    true
+}
+
+fn encode_cropped_png(
+    surface: Option<&mut cairo::ImageSurface>,
+    float: Option<(&mut cairo::ImageSurface, (f64, f64))>,
+    selection: (f64, f64, f64, f64),
+) -> Option<Vec<u8>> {
+    let (x0, y0, x1, y1) = normalized_selection(selection);
+    let width_f = (x1 - x0).round().max(1.);
+    let height_f = (y1 - y0).round().max(1.);
+    if !width_f.is_finite()
+        || !height_f.is_finite()
+        || width_f > MAX_CANVAS_SIDE as f64
+        || height_f > MAX_CANVAS_SIDE as f64
+    {
+        return None;
+    }
+    let width = width_f as i32;
+    let height = height_f as i32;
+    if canvas_size_error(width, height).is_some() {
+        return None;
+    }
+
+    let row_bytes = (width as usize).checked_mul(4)?;
+    let total_bytes = row_bytes.checked_mul(height as usize)?;
+    let row_stride = i32::try_from(row_bytes).ok()?;
+
+    let mut cropped = cairo::ImageSurface::create(cairo::Format::ARgb32, width, height).ok()?;
+    let cr = cairo::Context::new(&cropped).ok()?;
+
+    if let Some(surface) = surface {
+        surface.flush();
+        let _ = cr.set_source_surface(surface, -x0, -y0);
+        let _ = cr.paint();
+    }
+
+    if let Some((float_surf, float_pos)) = float {
+        float_surf.flush();
+        let _ = cr.set_source_surface(float_surf, float_pos.0 - x0, float_pos.1 - y0);
+        let _ = cr.paint();
+    }
+
+    drop(cr);
+    cropped.flush();
+
+    let stride = cropped.stride().max(0) as usize;
+    let source = cropped.data().ok()?;
+    if stride < row_bytes || source.len() < stride.checked_mul(height as usize)? {
+        return None;
+    }
+
+    let mut pixels = vec![0u8; total_bytes];
+    for row in 0..height as usize {
+        for col in 0..width as usize {
+            let src_idx = row * stride + col * 4;
+            let dst_idx = (row * width as usize + col) * 4;
+            let blue = source[src_idx] as u32;
+            let green = source[src_idx + 1] as u32;
+            let red = source[src_idx + 2] as u32;
+            let alpha = source[src_idx + 3] as u32;
+
+            let unpremultiply = |channel: u32| {
+                (channel * 255 + alpha / 2)
+                    .checked_div(alpha)
+                    .map_or(0, |v| v.min(255) as u8)
+            };
+
+            pixels[dst_idx] = unpremultiply(red);
+            pixels[dst_idx + 1] = unpremultiply(green);
+            pixels[dst_idx + 2] = unpremultiply(blue);
+            pixels[dst_idx + 3] = alpha as u8;
+        }
+    }
+    drop(source);
+
+    let bytes = glib::Bytes::from_owned(pixels);
+    let pixbuf = gdk_pixbuf::Pixbuf::from_bytes(
+        &bytes,
+        gdk_pixbuf::Colorspace::Rgb,
+        true,
+        8,
+        width,
+        height,
+        row_stride,
+    );
+    pixbuf.save_to_bufferv("png", &[]).ok()
+}
+
+fn prepare_paste_pixbuf(
+    pixbuf: &gdk_pixbuf::Pixbuf,
+    canvas_width: f64,
+    canvas_height: f64,
+    selection: Option<(f64, f64, f64, f64)>,
+) -> Result<Option<(i32, i32, gdk_pixbuf::Pixbuf)>, glib::Error> {
+    if canvas_width < 1. || canvas_height < 1. {
+        return Ok(None);
+    }
+
+    let (origin_x, origin_y, slot_width, slot_height) = match selection {
+        Some((x0, y0, x1, y1)) => {
+            let (x0, y0, x1, y1) = normalized_selection((x0, y0, x1, y1));
+            let cx0 = x0.clamp(0., canvas_width);
+            let cy0 = y0.clamp(0., canvas_height);
+            let cx1 = x1.clamp(0., canvas_width);
+            let cy1 = y1.clamp(0., canvas_height);
+            (cx0, cy0, cx1 - cx0, cy1 - cy0)
+        }
+        None => (0., 0., canvas_width, canvas_height),
+    };
+
+    let target_x = (origin_x.round() as i32).clamp(0, canvas_width as i32);
+    let target_y = (origin_y.round() as i32).clamp(0, canvas_height as i32);
+    let avail_w = (canvas_width as i32 - target_x).min(slot_width.round() as i32);
+    let avail_h = (canvas_height as i32 - target_y).min(slot_height.round() as i32);
+    if avail_w < 1 || avail_h < 1 {
+        return Ok(None);
+    }
+
+    let scale = (avail_w as f64 / pixbuf.width() as f64)
+        .min(avail_h as f64 / pixbuf.height() as f64)
+        .min(1.);
+
+    let width = ((pixbuf.width() as f64 * scale).round() as i32).clamp(1, avail_w);
+    let height = ((pixbuf.height() as f64 * scale).round() as i32).clamp(1, avail_h);
+
+    let Some(scaled) = pixbuf.scale_simple(width, height, gdk_pixbuf::InterpType::Bilinear) else {
+        return Ok(None);
+    };
+    let scaled = if scaled.has_alpha() {
+        scaled
+    } else {
+        scaled
+            .add_alpha(false, 0, 0, 0)
+            .map_err(|e| glib::Error::new(gio::IOErrorEnum::Failed, &e.to_string()))?
+    };
+
+    Ok(Some((target_x, target_y, scaled)))
+}
+
+fn paste_pixbuf_onto_surface(
+    surface: &mut cairo::ImageSurface,
+    pixbuf: &gdk_pixbuf::Pixbuf,
+    target_x: i32,
+    target_y: i32,
+) -> bool {
+    let Ok(cr) = cairo::Context::new(&*surface) else {
+        return false;
+    };
+    cr.rectangle(
+        target_x as f64,
+        target_y as f64,
+        pixbuf.width() as f64,
+        pixbuf.height() as f64,
+    );
+    cr.clip();
+    cr.set_operator(cairo::Operator::Over);
+    cr.set_source_pixbuf(pixbuf, target_x as f64, target_y as f64);
+    let _ = cr.paint();
+    drop(cr);
+    surface.flush();
+    true
 }
 
 fn draw_checkerboard(cr: &cairo::Context, width: f64, height: f64) {
@@ -2231,21 +3833,26 @@ fn draw_checkerboard(cr: &cairo::Context, width: f64, height: f64) {
     pattern.set_extend(cairo::Extend::Repeat);
     pattern.set_filter(cairo::Filter::Nearest);
     let _ = cr.set_source(&pattern);
-    let _ = cr.rectangle(0., 0., width, height);
+    cr.rectangle(0., 0., width, height);
     let _ = cr.fill();
 }
 
-fn draw_selection(cr: &cairo::Context, start: &(f64, f64), end: &(f64, f64)) {
+fn draw_selection(cr: &cairo::Context, start: &(f64, f64), end: &(f64, f64), scale: f64) {
     let (x0, y0, x1, y1) = normalized_selection((start.0, start.1, end.0, end.1));
+    let inv = if scale > 0. && scale.is_finite() {
+        1. / scale
+    } else {
+        1.
+    };
 
-    cr.set_line_width(1.);
-    cr.set_dash(&[6., 4.], 0.);
+    cr.set_line_width(inv);
+    cr.set_dash(&[6. * inv, 4. * inv], 0.);
 
     cr.set_source_rgba(0., 0., 0., 0.8);
     cr.rectangle(x0, y0, x1 - x0, y1 - y0);
     let _ = cr.stroke();
 
-    cr.set_dash(&[6., 4.], 6.);
+    cr.set_dash(&[6. * inv, 4. * inv], 6. * inv);
     cr.set_source_rgba(1., 1., 1., 0.9);
     cr.rectangle(x0, y0, x1 - x0, y1 - y0);
     let _ = cr.stroke();
@@ -2255,6 +3862,61 @@ fn draw_selection(cr: &cairo::Context, start: &(f64, f64), end: &(f64, f64)) {
 
 fn normalized_selection((x0, y0, x1, y1): (f64, f64, f64, f64)) -> (f64, f64, f64, f64) {
     (x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1))
+}
+
+fn constrain_point(
+    tool: DrawTool,
+    start: (f64, f64),
+    end: (f64, f64),
+    bounds: (f64, f64),
+) -> (f64, f64) {
+    match tool {
+        DrawTool::Rectangle
+        | DrawTool::RoundedRectangle
+        | DrawTool::Ellipse
+        | DrawTool::Select => {
+            let dx = end.0 - start.0;
+            let dy = end.1 - start.1;
+            let max_x = if dx >= 0. { bounds.0 - start.0 } else { start.0 };
+            let max_y = if dy >= 0. { bounds.1 - start.1 } else { start.1 };
+            let side = dx.abs().max(dy.abs()).min(max_x).min(max_y);
+            let sx = if dx >= 0. { 1. } else { -1. };
+            let sy = if dy >= 0. { 1. } else { -1. };
+            (start.0 + sx * side, start.1 + sy * side)
+        }
+        DrawTool::Line | DrawTool::Arrow => {
+            let dx = end.0 - start.0;
+            let dy = end.1 - start.1;
+            let len = dx.hypot(dy);
+            if len < 1e-6 {
+                return end;
+            }
+            let step = std::f64::consts::FRAC_PI_4;
+            let angle = (dy.atan2(dx) / step).round() * step;
+            let cos = angle.cos();
+            let sin = angle.sin();
+            let max_x = if cos > 1e-6 {
+                (bounds.0 - start.0) / cos
+            } else if cos < -1e-6 {
+                -start.0 / cos
+            } else {
+                f64::INFINITY
+            };
+            let max_y = if sin > 1e-6 {
+                (bounds.1 - start.1) / sin
+            } else if sin < -1e-6 {
+                -start.1 / sin
+            } else {
+                f64::INFINITY
+            };
+            let clamped_len = len.min(max_x.max(0.)).min(max_y.max(0.));
+            (
+                (start.0 + clamped_len * cos).clamp(0., bounds.0),
+                (start.1 + clamped_len * sin).clamp(0., bounds.1),
+            )
+        }
+        _ => end,
+    }
 }
 
 /// Turn an image-space rectangle into an undo region.
@@ -2267,10 +3929,12 @@ fn dirty_rect((x0, y0, x1, y1): (f64, f64, f64, f64)) -> Dirty {
 /// arrow head, which sticks out beyond the drag itself.
 fn shape_dirty(tool: DrawTool, line_width: f64, start: (f64, f64), end: (f64, f64)) -> Dirty {
     let margin = match tool {
-        DrawTool::Arrow => (line_width * 4.).clamp(8., 64.),
-        _ => line_width,
-    } / 2.
-        + 2.;
+        DrawTool::Arrow => {
+            let head = (line_width * 4.).clamp(8., 64.);
+            head + line_width / 2. + 2.
+        }
+        _ => line_width / 2. + 2.,
+    };
 
     Dirty::Rect(
         start.0.min(end.0) - margin,
@@ -2312,166 +3976,277 @@ struct ImageRegion {
 /// This runs on a worker thread and owns its pixels outright, so a filter can
 /// take as long as it needs without freezing the window.
 fn filter_pixels(filter: DrawFilter, region: &mut ImageRegion) {
-    let ImageRegion { width, height, data, inner, .. } = region;
+    let ImageRegion {
+        width,
+        height,
+        data,
+        inner,
+        ..
+    } = region;
     let (width, height) = (*width, *height);
     let (left, top, right, bottom) = *inner;
+    if left >= right || top >= bottom || right > width || bottom > height {
+        return;
+    }
     let stride = width * 4;
     let data: &mut [u8] = data;
 
     match filter {
-                DrawFilter::Grayscale | DrawFilter::Invert => {
-                    for y in top..bottom {
-                        for x in left..right {
-                            let offset = y * stride + x * 4;
-                            let blue = data[offset] as f64;
-                            let green = data[offset + 1] as f64;
-                            let red = data[offset + 2] as f64;
-
-                            let (red, green, blue) = match filter {
-                                DrawFilter::Grayscale => {
-                                    let luma = 0.299 * red + 0.587 * green + 0.114 * blue;
-                                    (luma, luma, luma)
-                                }
-                                _ => (255. - red, 255. - green, 255. - blue),
-                            };
-
-                            data[offset] = blue.clamp(0., 255.) as u8;
-                            data[offset + 1] = green.clamp(0., 255.) as u8;
-                            data[offset + 2] = red.clamp(0., 255.) as u8;
-                        }
+        DrawFilter::Grayscale
+        | DrawFilter::Invert
+        | DrawFilter::Saturation(_)
+        | DrawFilter::Brightness(_)
+        | DrawFilter::Contrast(_) => {
+            for y in top..bottom {
+                for x in left..right {
+                    let offset = y * stride + x * 4;
+                    let alpha = data[offset + 3];
+                    if alpha == 0 {
+                        data[offset..offset + 4].fill(0);
+                        continue;
                     }
-                }
-                DrawFilter::Saturation(amount) => {
-                    for y in top..bottom {
-                        for x in left..right {
-                            let offset = y * stride + x * 4;
-                            let blue = data[offset] as f64;
-                            let green = data[offset + 1] as f64;
-                            let red = data[offset + 2] as f64;
+
+                    let a_f = alpha as f64 / 255.;
+                    let blue = (data[offset] as f64 / a_f).clamp(0., 255.);
+                    let green = (data[offset + 1] as f64 / a_f).clamp(0., 255.);
+                    let red = (data[offset + 2] as f64 / a_f).clamp(0., 255.);
+
+                    let (out_r, out_g, out_b) = match filter {
+                        DrawFilter::Grayscale => {
                             let luma = 0.299 * red + 0.587 * green + 0.114 * blue;
+                            (luma, luma, luma)
+                        }
+                        DrawFilter::Invert => (255. - red, 255. - green, 255. - blue),
+                        DrawFilter::Saturation(amount) => {
+                            let luma = 0.299 * red + 0.587 * green + 0.114 * blue;
+                            (
+                                luma + (red - luma) * (1. + amount),
+                                luma + (green - luma) * (1. + amount),
+                                luma + (blue - luma) * (1. + amount),
+                            )
+                        }
+                        DrawFilter::Brightness(amount) => {
+                            let delta = amount * 255.;
+                            (red + delta, green + delta, blue + delta)
+                        }
+                        DrawFilter::Contrast(amount) => {
+                            let factor = 1. + amount;
+                            (
+                                127.5 + (red - 127.5) * factor,
+                                127.5 + (green - 127.5) * factor,
+                                127.5 + (blue - 127.5) * factor,
+                            )
+                        }
+                        _ => unreachable!(),
+                    };
 
-                            data[offset] = (luma + (blue - luma) * (1. + amount)).clamp(0., 255.) as u8;
-                            data[offset + 1] =
-                                (luma + (green - luma) * (1. + amount)).clamp(0., 255.) as u8;
-                            data[offset + 2] = (luma + (red - luma) * (1. + amount)).clamp(0., 255.) as u8;
+                    let premul = |c: f64| -> u8 { ((c.clamp(0., 255.) * a_f) as u8).min(alpha) };
+                    data[offset] = premul(out_b);
+                    data[offset + 1] = premul(out_g);
+                    data[offset + 2] = premul(out_r);
+                }
+            }
+        }
+        DrawFilter::Pixelate(block) => {
+            let block = block.max(1) as usize;
+            let mut y = top;
+            while y < bottom {
+                let end_y = (y + block).min(bottom);
+                let mut x = left;
+                while x < right {
+                    let end_x = (x + block).min(right);
+                    let mut sums = [0u32; 4];
+                    let mut samples = 0u32;
+
+                    for sample_y in y..end_y {
+                        for sample_x in x..end_x {
+                            let offset = sample_y * stride + sample_x * 4;
+                            for (index, sum) in sums.iter_mut().enumerate() {
+                                *sum += data[offset + index] as u32;
+                            }
+                            samples += 1;
                         }
                     }
-                }
-                DrawFilter::Brightness(amount) => {
-                    let offset_value = amount * 255.;
-                    for y in top..bottom {
-                        for x in left..right {
-                            let offset = y * stride + x * 4;
-                            for channel in 0..3 {
-                                data[offset + channel] =
-                                    (data[offset + channel] as f64 + offset_value).clamp(0., 255.) as u8;
-                            }
-                        }
-                    }
-                }
-                DrawFilter::Contrast(amount) => {
-                    let factor = 1. + amount;
-                    for y in top..bottom {
-                        for x in left..right {
-                            let offset = y * stride + x * 4;
-                            for channel in 0..3 {
-                                let value = data[offset + channel] as f64;
-                                data[offset + channel] =
-                                    (127.5 + (value - 127.5) * factor).clamp(0., 255.) as u8;
-                            }
-                        }
-                    }
-                }
-                DrawFilter::Pixelate(block) => {
-                    let block = block.max(1) as usize;
-                    let mut y = top;
-                    while y < bottom {
-                        let end_y = (y + block).min(bottom);
-                        let mut x = left;
-                        while x < right {
-                            let end_x = (x + block).min(right);
-                            let mut sums = [0u32; 4];
-                            let mut samples = 0u32;
 
-                            for sample_y in y..end_y {
-                                for sample_x in x..end_x {
-                                    let offset = sample_y * stride + sample_x * 4;
-                                    for (index, sum) in sums.iter_mut().enumerate() {
-                                        *sum += data[offset + index] as u32;
-                                    }
-                                    samples += 1;
-                                }
-                            }
-
-                            if samples > 0 {
-                                for sample_y in y..end_y {
-                                    for sample_x in x..end_x {
-                                        let offset = sample_y * stride + sample_x * 4;
-                                        for (index, sum) in sums.iter().enumerate() {
-                                            data[offset + index] = (sum / samples) as u8;
-                                        }
-                                    }
-                                }
-                            }
-
-                            x = end_x;
-                        }
-                        y = end_y;
-                    }
-                }
-                DrawFilter::Blur(radius) => {
-                    let radius = radius.clamp(1, 32) as usize;
-                    let source = data.to_vec();
-                    for y in top..bottom {
-                        for x in left..right {
-                            let mut sums = [0u32; 4];
-                            let mut samples = 0u32;
-
-                            for sample_y in
-                                y.saturating_sub(radius)..(y + radius + 1).min(height)
-                            {
-                                for sample_x in
-                                    x.saturating_sub(radius)..(x + radius + 1).min(width)
-                                {
-                                    let offset = sample_y * stride + sample_x * 4;
-                                    for (index, sum) in sums.iter_mut().enumerate() {
-                                        *sum += source[offset + index] as u32;
-                                    }
-                                    samples += 1;
-                                }
-                            }
-
-                            let offset = y * stride + x * 4;
-                            for (index, sum) in sums.iter().enumerate() {
-                                data[offset + index] = (sum / samples.max(1)) as u8;
+                    if samples > 0 {
+                        let avg = sums.map(|sum| sum.checked_div(samples).unwrap_or(0) as u8);
+                        for sample_y in y..end_y {
+                            for sample_x in x..end_x {
+                                let offset = sample_y * stride + sample_x * 4;
+                                data[offset..offset + 4].copy_from_slice(&avg);
                             }
                         }
                     }
-                }
-                DrawFilter::Sharpen(amount) => {
-                    let source = data.to_vec();
-                    for y in top..bottom {
-                        for x in left..right {
-                            let mut sums = [0u32; 4];
-                            for sample_y in y.saturating_sub(1)..(y + 2).min(height) {
-                                for sample_x in x.saturating_sub(1)..(x + 2).min(width) {
-                                    let offset = sample_y * stride + sample_x * 4;
-                                    for (index, sum) in sums.iter_mut().enumerate() {
-                                        *sum += source[offset + index] as u32;
-                                    }
-                                }
-                            }
 
-                            let offset = y * stride + x * 4;
-                            for index in 0..4 {
-                                let blurred = sums[index] as f64 / 9.;
-                                let value = source[offset + index] as f64;
-                                data[offset + index] =
-                                    (value + (value - blurred) * amount).clamp(0., 255.) as u8;
-                            }
-                        }
+                    x = end_x;
+                }
+                y = end_y;
+            }
+        }
+        DrawFilter::Blur(radius) => {
+            // 2-pass separable sliding-window box blur: O(W * H) independent of radius.
+            let radius = radius.clamp(1, 32) as usize;
+            let inner_w = right - left;
+            let h_top = top.saturating_sub(radius);
+            let h_bottom = (bottom + radius).min(height);
+            let h_rows = h_bottom - h_top;
+            let mut horiz = vec![[0.0f32; 4]; h_rows * inner_w];
+
+            for y in h_top..h_bottom {
+                let wx0 = left.saturating_sub(radius);
+                let wx1 = (left + radius + 1).min(width);
+                let mut sum = [0u32; 4];
+                for sx in wx0..wx1 {
+                    let off = y * stride + sx * 4;
+                    for c in 0..4 {
+                        sum[c] += data[off + c] as u32;
                     }
                 }
+                let mut count = (wx1 - wx0) as u32;
+                let row_out = (y - h_top) * inner_w;
+                for c in 0..4 {
+                    horiz[row_out][c] = sum[c] as f32 / count.max(1) as f32;
+                }
+
+                for x in (left + 1)..right {
+                    if x > radius {
+                        let rem_x = x - radius - 1;
+                        let off = y * stride + rem_x * 4;
+                        for c in 0..4 {
+                            sum[c] -= data[off + c] as u32;
+                        }
+                        count -= 1;
+                    }
+                    if x + radius < width {
+                        let add_x = x + radius;
+                        let off = y * stride + add_x * 4;
+                        for c in 0..4 {
+                            sum[c] += data[off + c] as u32;
+                        }
+                        count += 1;
+                    }
+                    let out_idx = row_out + (x - left);
+                    for c in 0..4 {
+                        horiz[out_idx][c] = sum[c] as f32 / count.max(1) as f32;
+                    }
+                }
+            }
+
+            for x in left..right {
+                let col = x - left;
+                let wy0 = top.saturating_sub(radius);
+                let wy1 = (top + radius + 1).min(height);
+                let mut sum = [0.0f32; 4];
+                for sy in wy0..wy1 {
+                    let idx = (sy - h_top) * inner_w + col;
+                    for c in 0..4 {
+                        sum[c] += horiz[idx][c];
+                    }
+                }
+                let mut count = (wy1 - wy0) as f32;
+                let out_off = top * stride + x * 4;
+                for c in 0..4 {
+                    data[out_off + c] = (sum[c] / count.max(1.0)).round().clamp(0., 255.) as u8;
+                }
+
+                for y in (top + 1)..bottom {
+                    if y > radius {
+                        let rem_y = y - radius - 1;
+                        let idx = (rem_y - h_top) * inner_w + col;
+                        for c in 0..4 {
+                            sum[c] -= horiz[idx][c];
+                        }
+                        count -= 1.0;
+                    }
+                    if y + radius < height {
+                        let add_y = y + radius;
+                        let idx = (add_y - h_top) * inner_w + col;
+                        for c in 0..4 {
+                            sum[c] += horiz[idx][c];
+                        }
+                        count += 1.0;
+                    }
+                    let out_off = y * stride + x * 4;
+                    for c in 0..4 {
+                        data[out_off + c] =
+                            (sum[c] / count.max(1.0)).round().clamp(0., 255.) as u8;
+                    }
+                }
+            }
+        }
+        DrawFilter::Sharpen(amount) => {
+            let source = data.to_vec();
+            for y in top..bottom {
+                for x in left..right {
+                    let mut sums = [0u32; 3];
+                    let mut samples = 0u32;
+                    for sample_y in y.saturating_sub(1)..(y + 2).min(height) {
+                        for sample_x in x.saturating_sub(1)..(x + 2).min(width) {
+                            let offset = sample_y * stride + sample_x * 4;
+                            for index in 0..3 {
+                                sums[index] += source[offset + index] as u32;
+                            }
+                            samples += 1;
+                        }
+                    }
+
+                    let offset = y * stride + x * 4;
+                    let alpha = source[offset + 3] as f64;
+                    let samples = samples.max(1) as f64;
+                    for index in 0..3 {
+                        let blurred = sums[index] as f64 / samples;
+                        let value = source[offset + index] as f64;
+                        data[offset + index] =
+                            (value + (value - blurred) * amount).clamp(0., alpha) as u8;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn paint_shape(
+    cr: &cairo::Context,
+    tool: DrawTool,
+    start: (f64, f64),
+    end: (f64, f64),
+    width: f64,
+    color: [f64; 4],
+    fill_shape: bool,
+) {
+    let [red, green, blue, alpha] = color;
+    let has_fill = (fill_shape
+        && matches!(
+            tool,
+            DrawTool::Rectangle | DrawTool::RoundedRectangle | DrawTool::Ellipse
+        ))
+        || tool == DrawTool::Arrow;
+
+    cr.set_line_cap(cairo::LineCap::Round);
+    cr.set_line_join(cairo::LineJoin::Round);
+    cr.set_line_width(width);
+
+    if has_fill && alpha < 1.0 - f64::EPSILON {
+        cr.push_group();
+        cr.set_source_rgba(red, green, blue, 1.0);
+        if !shape_path(cr, tool, start, end, width) {
+            let _ = cr.pop_group_to_source();
+            return;
+        }
+        let _ = cr.fill_preserve();
+        let _ = cr.stroke();
+        if cr.pop_group_to_source().is_ok() {
+            let _ = cr.paint_with_alpha(alpha);
+        }
+    } else {
+        cr.set_source_rgba(red, green, blue, alpha);
+        if !shape_path(cr, tool, start, end, width) {
+            return;
+        }
+        if has_fill {
+            let _ = cr.fill_preserve();
+        }
+        let _ = cr.stroke();
     }
 }
 
@@ -2530,8 +4305,14 @@ fn arrow_path(cr: &cairo::Context, start: (f64, f64), end: (f64, f64), line_widt
     cr.move_to(x0, y0);
     cr.line_to(shaft_x, shaft_y);
 
-    let left = (x1 - head * (angle - spread).cos(), y1 - head * (angle - spread).sin());
-    let right = (x1 - head * (angle + spread).cos(), y1 - head * (angle + spread).sin());
+    let left = (
+        x1 - head * (angle - spread).cos(),
+        y1 - head * (angle - spread).sin(),
+    );
+    let right = (
+        x1 - head * (angle + spread).cos(),
+        y1 - head * (angle + spread).sin(),
+    );
 
     cr.move_to(x1, y1);
     cr.line_to(left.0, left.1);
@@ -2544,7 +4325,10 @@ fn rounded_rect_path(cr: &cairo::Context, x0: f64, y0: f64, x1: f64, y1: f64, li
     let top = y0.min(y1);
     let width = (x1 - x0).abs();
     let height = (y1 - y0).abs();
-    let radius = (line_width * 3.).clamp(6., 48.).min(width / 2.).min(height / 2.);
+    let radius = (line_width * 3.)
+        .clamp(6., 48.)
+        .min(width / 2.)
+        .min(height / 2.);
 
     if radius <= 0.5 {
         cr.rectangle(left, top, width, height);
@@ -2559,38 +4343,74 @@ fn rounded_rect_path(cr: &cairo::Context, x0: f64, y0: f64, x1: f64, y1: f64, li
     cr.new_sub_path();
     cr.move_to(left + r, top);
     cr.line_to(right - r, top);
-    cr.curve_to(right - r + KAPPA * r, top, right, top + r - KAPPA * r, right, top + r);
+    cr.curve_to(
+        right - r + KAPPA * r,
+        top,
+        right,
+        top + r - KAPPA * r,
+        right,
+        top + r,
+    );
     cr.line_to(right, bottom - r);
-    cr.curve_to(right, bottom - r + KAPPA * r, right - r + KAPPA * r, bottom, right - r, bottom);
+    cr.curve_to(
+        right,
+        bottom - r + KAPPA * r,
+        right - r + KAPPA * r,
+        bottom,
+        right - r,
+        bottom,
+    );
     cr.line_to(left + r, bottom);
-    cr.curve_to(left + r - KAPPA * r, bottom, left, bottom - r + KAPPA * r, left, bottom - r);
+    cr.curve_to(
+        left + r - KAPPA * r,
+        bottom,
+        left,
+        bottom - r + KAPPA * r,
+        left,
+        bottom - r,
+    );
     cr.line_to(left, top + r);
-    cr.curve_to(left, top + r - KAPPA * r, left + r - KAPPA * r, top, left + r, top);
+    cr.curve_to(
+        left,
+        top + r - KAPPA * r,
+        left + r - KAPPA * r,
+        top,
+        left + r,
+        top,
+    );
     cr.close_path();
 }
 
-fn draw_preview(cr: &cairo::Context, preview: &Preview, color: &gdk::RGBA, width: f64) {
-    cr.set_line_width(width);
-    cr.set_line_cap(cairo::LineCap::Round);
-    cr.set_line_join(cairo::LineJoin::Round);
-    cr.set_source_rgba(
-        color.red() as f64,
-        color.green() as f64,
-        color.blue() as f64,
-        0.8,
-    );
+fn draw_preview(
+    cr: &cairo::Context,
+    preview: &Preview,
+    color: &gdk::RGBA,
+    width: f64,
+    fill_shape: bool,
+    selection: Option<(f64, f64, f64, f64)>,
+) {
+    let _ = cr.save();
+    if let Some(sel) = selection {
+        let (sx0, sy0, sx1, sy1) = normalized_selection(sel);
+        cr.rectangle(sx0, sy0, sx1 - sx0, sy1 - sy0);
+        cr.clip();
+    }
 
-    if !shape_path(
+    paint_shape(
         cr,
         preview.tool,
         preview.start_image,
         preview.current_image,
         width,
-    ) {
-        return;
-    }
-
-    let _ = cr.stroke();
+        [
+            color.red() as f64,
+            color.green() as f64,
+            color.blue() as f64,
+            color.alpha() as f64,
+        ],
+        fill_shape,
+    );
+    let _ = cr.restore();
 }
 
 fn ellipse_path(cr: &cairo::Context, x0: f64, y0: f64, x1: f64, y1: f64) {
@@ -2638,6 +4458,76 @@ fn ellipse_path(cr: &cairo::Context, x0: f64, y0: f64, x1: f64, y1: f64) {
     cr.close_path();
 }
 
+fn rgba_to_premultiplied_bgra(color: gdk::RGBA) -> [u8; 4] {
+    let r = (color.red() as f64).clamp(0., 1.);
+    let g = (color.green() as f64).clamp(0., 1.);
+    let b = (color.blue() as f64).clamp(0., 1.);
+    let a = (color.alpha() as f64).clamp(0., 1.);
+    let alpha = (a * 255.).round() as u8;
+    [
+        ((b * a * 255.).round() as u8).min(alpha),
+        ((g * a * 255.).round() as u8).min(alpha),
+        ((r * a * 255.).round() as u8).min(alpha),
+        alpha,
+    ]
+}
+
+fn unpremultiply_pixel(pixel: [u8; 4]) -> [u8; 4] {
+    let a = pixel[3] as u32;
+    let unpremul = |c: u8| {
+        (c as u32 * 255 + a / 2)
+            .checked_div(a)
+            .map_or(0, |v| v.min(255) as u8)
+    };
+    [
+        unpremul(pixel[0]),
+        unpremul(pixel[1]),
+        unpremul(pixel[2]),
+        pixel[3],
+    ]
+}
+
+fn pixel_matches(
+    pixel: [u8; 4],
+    target: [u8; 4],
+    target_straight: [u8; 4],
+    tolerance: u8,
+) -> bool {
+    if pixel[3].abs_diff(target[3]) > tolerance {
+        return false;
+    }
+    if pixel[3] == 0 || target[3] == 0 {
+        return true;
+    }
+    let straight = unpremultiply_pixel(pixel);
+    straight[0].abs_diff(target_straight[0]) <= tolerance
+        && straight[1].abs_diff(target_straight[1]) <= tolerance
+        && straight[2].abs_diff(target_straight[2]) <= tolerance
+}
+
+struct BitSet {
+    words: Vec<u64>,
+}
+
+impl BitSet {
+    fn new(bits: usize) -> Self {
+        Self {
+            words: vec![0; bits.div_ceil(64)],
+        }
+    }
+
+    #[inline]
+    fn get(&self, idx: usize) -> bool {
+        (self.words[idx >> 6] >> (idx & 63)) & 1 != 0
+    }
+
+    #[inline]
+    fn set(&mut self, idx: usize) {
+        self.words[idx >> 6] |= 1u64 << (idx & 63);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn flood_fill(
     data: &mut [u8],
     width: usize,
@@ -2646,51 +4536,106 @@ fn flood_fill(
     start_x: usize,
     start_y: usize,
     new_pixel: [u8; 4],
-) {
-    let index = start_y * stride + start_x * 4;
-    let target = [data[index], data[index + 1], data[index + 2], data[index + 3]];
+    bounds: Option<(usize, usize, usize, usize)>,
+) -> bool {
+    let (min_x, min_y, max_x, max_y) = bounds.unwrap_or((0, 0, width, height));
+    let min_x = min_x.min(width);
+    let max_x = max_x.min(width);
+    let min_y = min_y.min(height);
+    let max_y = max_y.min(height);
 
-    if target == new_pixel {
-        return;
+    if start_x < min_x || start_x >= max_x || start_y < min_y || start_y >= max_y {
+        return false;
     }
 
+    let index = start_y * stride + start_x * 4;
+    if index + 4 > data.len() {
+        return false;
+    }
+    let target = [data[index], data[index + 1], data[index + 2], data[index + 3]];
+    if target == new_pixel {
+        return false;
+    }
+
+    let target_straight = unpremultiply_pixel(target);
     let tolerance = 24u8;
-    let mut visited = vec![false; width * height];
-    let mut stack = vec![(start_x, start_y)];
+    let region_w = max_x - min_x;
+    let region_h = max_y - min_y;
+    let Some(total_pixels) = region_w.checked_mul(region_h) else {
+        return false;
+    };
+
+    let mut visited = BitSet::new(total_pixels);
+    let mut stack = Vec::with_capacity(256);
+    stack.push((start_x, start_y));
+    let mut changed = false;
+
+    let is_match = |data: &[u8], x: usize, y: usize| -> bool {
+        let idx = y * stride + x * 4;
+        let pixel = [data[idx], data[idx + 1], data[idx + 2], data[idx + 3]];
+        pixel_matches(pixel, target, target_straight, tolerance)
+    };
 
     while let Some((x, y)) = stack.pop() {
-        let visited_index = y * width + x;
-        if visited[visited_index] {
-            continue;
-        }
-        visited[visited_index] = true;
-
-        let index = y * stride + x * 4;
-        let pixel = [data[index], data[index + 1], data[index + 2], data[index + 3]];
-
-        let matches = pixel
-            .iter()
-            .zip(target.iter())
-            .all(|(a, b)| a.abs_diff(*b) <= tolerance);
-        if !matches {
+        let vy = y - min_y;
+        if visited.get(vy * region_w + (x - min_x)) || !is_match(data, x, y) {
             continue;
         }
 
-        data[index..index + 4].copy_from_slice(&new_pixel);
+        let mut span_left = x;
+        while span_left > min_x
+            && !visited.get(vy * region_w + (span_left - 1 - min_x))
+            && is_match(data, span_left - 1, y)
+        {
+            span_left -= 1;
+        }
 
-        if x > 0 {
-            stack.push((x - 1, y));
+        let mut span_right = x;
+        while span_right + 1 < max_x
+            && !visited.get(vy * region_w + (span_right + 1 - min_x))
+            && is_match(data, span_right + 1, y)
+        {
+            span_right += 1;
         }
-        if x + 1 < width {
-            stack.push((x + 1, y));
-        }
-        if y > 0 {
-            stack.push((x, y - 1));
-        }
-        if y + 1 < height {
-            stack.push((x, y + 1));
+
+        let mut above_added = false;
+        let mut below_added = false;
+
+        for cx in span_left..=span_right {
+            visited.set(vy * region_w + (cx - min_x));
+            let idx = y * stride + cx * 4;
+            data[idx..idx + 4].copy_from_slice(&new_pixel);
+            changed = true;
+
+            if y > min_y {
+                let ay = y - 1;
+                let avis = (ay - min_y) * region_w + (cx - min_x);
+                if !visited.get(avis) && is_match(data, cx, ay) {
+                    if !above_added {
+                        stack.push((cx, ay));
+                        above_added = true;
+                    }
+                } else {
+                    above_added = false;
+                }
+            }
+
+            if y + 1 < max_y {
+                let by = y + 1;
+                let bvis = (by - min_y) * region_w + (cx - min_x);
+                if !visited.get(bvis) && is_match(data, cx, by) {
+                    if !below_added {
+                        stack.push((cx, by));
+                        below_added = true;
+                    }
+                } else {
+                    below_added = false;
+                }
+            }
         }
     }
+
+    changed
 }
 
 #[cfg(test)]
@@ -2711,12 +4656,43 @@ mod tests {
                 data.extend_from_slice(&pixel(x, y));
             }
         }
-        ImageRegion { left: 0, top: 0, width, height, inner, data }
+        ImageRegion {
+            left: 0,
+            top: 0,
+            width,
+            height,
+            inner,
+            data,
+        }
     }
 
     fn pixel_at(region: &ImageRegion, x: usize, y: usize) -> [u8; 4] {
         let offset = (y * region.width + x) * 4;
         region.data[offset..offset + 4].try_into().unwrap()
+    }
+
+    fn make_surface(width: i32, height: i32, fill: impl Fn(i32, i32) -> [u8; 4]) -> cairo::ImageSurface {
+        let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, width, height).unwrap();
+        let stride = surface.stride() as usize;
+        {
+            let mut data = surface.data().unwrap();
+            for y in 0..height {
+                for x in 0..width {
+                    let off = y as usize * stride + x as usize * 4;
+                    data[off..off + 4].copy_from_slice(&fill(x, y));
+                }
+            }
+        }
+        surface.mark_dirty();
+        surface
+    }
+
+    fn read_surface_pixel(surface: &mut cairo::ImageSurface, x: i32, y: i32) -> [u8; 4] {
+        surface.flush();
+        let stride = surface.stride() as usize;
+        let data = surface.data().unwrap();
+        let off = y as usize * stride + x as usize * 4;
+        data[off..off + 4].try_into().unwrap()
     }
 
     /// Spatially uniform regions must survive the neighbourhood filters
@@ -2736,6 +4712,11 @@ mod tests {
                 pixel_at(&area, 3, 3),
                 [120, 120, 120, 255],
                 "{filter:?} changed a uniform region"
+            );
+            assert_eq!(
+                pixel_at(&area, 0, 0),
+                [120, 120, 120, 255],
+                "{filter:?} changed corner pixel of uniform region"
             );
         }
 
@@ -2765,12 +4746,51 @@ mod tests {
         assert_eq!(pixel_at(&area, 0, 0), [255 - 10, 255 - 20, 255 - 40, 255]);
     }
 
+    /// Filters must unpremultiply semi-transparent pixels, leave alpha==0
+    /// untouched, and keep premultiplied channels <= alpha.
+    #[test]
+    fn filter_pixels_respects_premultiplied_alpha() {
+        // Pure red at ~50% alpha: B=0, G=0, R=128, A=128.
+        // Transparent pixel: [0, 0, 0, 0].
+        let mut area = region(2, 2, (0, 0, 2, 2), |x, _| {
+            if x == 0 { [0, 0, 128, 128] } else { [0, 0, 0, 0] }
+        });
+        filter_pixels(DrawFilter::Invert, &mut area);
+
+        let semi = pixel_at(&area, 0, 0);
+        assert_eq!(semi[3], 128);
+        assert!(semi[0] <= semi[3] && semi[1] <= semi[3] && semi[2] <= semi[3]);
+        // Inverted straight red (255,0,0) -> cyan (0,255,255), premul by 128/255 -> [128,128,0,128]
+        assert_eq!(semi, [128, 128, 0, 128]);
+        assert_eq!(pixel_at(&area, 1, 0), [0, 0, 0, 0]);
+
+        // Brightness + Contrast + Saturation on semi-transparent must keep c <= alpha.
+        for filter in [
+            DrawFilter::Brightness(0.5),
+            DrawFilter::Contrast(0.5),
+            DrawFilter::Saturation(1.0),
+            DrawFilter::Sharpen(1.0),
+        ] {
+            let mut area = region(3, 3, (0, 0, 3, 3), |x, _| {
+                if x == 1 { [50, 100, 120, 128] } else { [0, 0, 0, 0] }
+            });
+            filter_pixels(filter, &mut area);
+            for y in 0..3 {
+                for x in 0..3 {
+                    let p = pixel_at(&area, x, y);
+                    assert!(
+                        p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3],
+                        "{filter:?} violated premultiplied invariant at ({x},{y}): {p:?}"
+                    );
+                }
+            }
+        }
+    }
+
     /// The margin exists so blur can read real neighbours; the pixels outside
     /// `inner` must be left exactly as they were.
     #[test]
     fn filter_leaves_the_margin_untouched() {
-        // Alternating light and dark rows, so blurring really does change the
-        // inner pixels.
         let mut area = region(8, 8, (2, 2, 6, 6), |x, y| {
             let value = if (x + y) % 2 == 0 { 0 } else { 240 };
             [value, value, value, 255]
@@ -2804,7 +4824,6 @@ mod tests {
     /// whole reason `read_region` copies a margin.
     #[test]
     fn blur_samples_beyond_the_inner_rectangle() {
-        // A dark image with a single bright pixel row *outside* the inner area.
         let mut area = region(6, 6, (1, 3, 5, 5), |_, y| {
             if y == 2 {
                 [240, 240, 240, 255]
@@ -2813,9 +4832,6 @@ mod tests {
             }
         });
         filter_pixels(DrawFilter::Blur(2), &mut area);
-
-        // The inner rows sit directly under the bright row, so they must have
-        // been brightened by it.
         assert!(pixel_at(&area, 3, 3)[0] > 0, "blur ignored the row outside inner");
     }
 
@@ -2844,5 +4860,423 @@ mod tests {
         assert!(canvas_size_error(1, 1).is_none());
         assert!(canvas_size_error(640, 480).is_none());
         assert!(canvas_size_error(MAX_CANVAS_SIDE, MAX_CANVAS_SIDE).is_none());
+    }
+
+    #[test]
+    fn cropped_png_overflow_safety() {
+        let mut surface = make_surface(8, 8, |_, _| [10, 20, 30, 255]);
+        // Huge selection exceeding MAX_CANVAS_SIDE must return None cleanly instead of overflowing.
+        assert!(encode_cropped_png(
+            Some(&mut surface),
+            None,
+            (0., 0., (MAX_CANVAS_SIDE + 10) as f64, 100.),
+        )
+        .is_none());
+        assert!(encode_cropped_png(
+            Some(&mut surface),
+            None,
+            (0., 0., f64::INFINITY, 100.),
+        )
+        .is_none());
+
+        // Valid selection encodes a valid PNG.
+        let png = encode_cropped_png(Some(&mut surface), None, (1., 1., 5., 5.)).unwrap();
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+
+    #[test]
+    fn paste_pixbuf_undo_order_and_rgb_handling() {
+        let mut surface = make_surface(8, 8, |_, _| [10, 20, 30, 255]);
+        let mut history = UndoHistory::default();
+        history.reset();
+
+        // Create a 3-channel (no alpha) RGB pixbuf.
+        let rgb_bytes = glib::Bytes::from_owned([200u8, 100, 50].repeat(4 * 4));
+        let pixbuf = gdk_pixbuf::Pixbuf::from_bytes(
+            &rgb_bytes,
+            gdk_pixbuf::Colorspace::Rgb,
+            false,
+            8,
+            4,
+            4,
+            4 * 3,
+        );
+
+        let (tx, ty, scaled) =
+            prepare_paste_pixbuf(&pixbuf, 8., 8., Some((2., 2., 6., 6.)))
+                .unwrap()
+                .unwrap();
+        assert_eq!((tx, ty), (2, 2));
+
+        // Undo snapshot MUST be captured before mutating surface.
+        let snap = UndoSnapshot::capture(
+            &mut surface,
+            Dirty::Rect(tx as f64, ty as f64, (tx + scaled.width()) as f64, (ty + scaled.height()) as f64),
+        );
+        history.push(UndoPixels::Snapshot(snap), None);
+        assert!(paste_pixbuf_onto_surface(&mut surface, &scaled, tx, ty));
+
+        // Pasted pixel at (3, 3) is BGRA [50, 100, 200, 255].
+        assert_eq!(read_surface_pixel(&mut surface, 3, 3), [50, 100, 200, 255]);
+        assert_eq!(read_surface_pixel(&mut surface, 0, 0), [10, 20, 30, 255]);
+
+        // Undo must restore the pre-paste pixel.
+        let mut slot = Some(surface);
+        assert!(matches!(history.undo(&mut slot), UndoOutcome::Applied { .. }));
+        let mut surface = slot.unwrap();
+        assert_eq!(read_surface_pixel(&mut surface, 3, 3), [10, 20, 30, 255]);
+        assert!(!history.is_changed());
+    }
+
+    #[test]
+    fn flood_fill_scanline_and_selection_bounds() {
+        let width = 8usize;
+        let height = 8usize;
+        let stride = width * 4;
+        let mut data = vec![0u8; width * height * 4];
+        // Fill all pixels with opaque white [255, 255, 255, 255].
+        for chunk in data.as_chunks_mut::<4>().0 {
+            chunk.copy_from_slice(&[255, 255, 255, 255]);
+        }
+        // Constrain fill to inner selection (2, 2, 6, 6).
+        let changed = flood_fill(
+            &mut data,
+            width,
+            height,
+            stride,
+            3,
+            3,
+            [0, 0, 255, 255],
+            Some((2, 2, 6, 6)),
+        );
+        assert!(changed);
+
+        for y in 0..height {
+            for x in 0..width {
+                let off = y * stride + x * 4;
+                let px = &data[off..off + 4];
+                if (2..6).contains(&x) && (2..6).contains(&y) {
+                    assert_eq!(px, &[0, 0, 255, 255]);
+                } else {
+                    assert_eq!(px, &[255, 255, 255, 255]);
+                }
+            }
+        }
+
+        // Clicking an already-matching pixel must return false (no-op).
+        assert!(!flood_fill(
+            &mut data,
+            width,
+            height,
+            stride,
+            3,
+            3,
+            [0, 0, 255, 255],
+            Some((2, 2, 6, 6)),
+        ));
+        // Clicking outside selection bounds must return false.
+        assert!(!flood_fill(
+            &mut data,
+            width,
+            height,
+            stride,
+            0,
+            0,
+            [0, 255, 0, 255],
+            Some((2, 2, 6, 6)),
+        ));
+    }
+
+    #[test]
+    fn undo_snapshot_capture_uses_floor_and_ceil_and_skips_transparent_alloc() {
+        let mut surface = make_surface(6, 6, |x, y| {
+            if x == 3 && y == 3 {
+                [10, 20, 30, 255]
+            } else {
+                [0, 0, 0, 0]
+            }
+        });
+
+        // Fractional bounds covering (1.8, 1.8) .. (3.2, 3.2) must floor to 1 and ceil to 4.
+        let snap = UndoSnapshot::capture(&mut surface, Dirty::Rect(1.8, 1.8, 3.2, 3.2));
+        assert_eq!(snap.x0, 1);
+        assert_eq!(snap.y0, 1);
+        assert_eq!(snap.width, 3);
+        assert_eq!(snap.height, 3);
+        assert!(snap.data.is_some());
+
+        // Fully transparent region must not allocate a buffer.
+        let transparent_snap = UndoSnapshot::capture(&mut surface, Dirty::Rect(0.2, 0.2, 2.8, 2.8));
+        assert_eq!(transparent_snap.width, 3);
+        assert_eq!(transparent_snap.height, 3);
+        assert!(transparent_snap.data.is_none());
+    }
+
+    #[test]
+    fn arrow_shape_dirty_covers_full_arrowhead_and_stroke() {
+        let Dirty::Rect(x0, y0, x1, y1) = shape_dirty(DrawTool::Arrow, 10., (50., 50.), (100., 50.))
+        else {
+            panic!("expected Dirty::Rect");
+        };
+        // head = (10 * 4).clamp(8, 64) = 40; margin = 40 + 5 + 2 = 47
+        assert!((x0 - 3.).abs() < 1e-6);
+        assert!((y0 - 3.).abs() < 1e-6);
+        assert!((x1 - 147.).abs() < 1e-6);
+        assert!((y1 - 97.).abs() < 1e-6);
+    }
+
+    #[test]
+    fn crop_rotate_flip_and_full_undo_redo() {
+        // 4x2 image with distinct corners.
+        let mut surface = make_surface(4, 2, |x, y| [x as u8 * 10, y as u8 * 50, 100, 255]);
+        let mut history = UndoHistory::default();
+        history.reset();
+
+        // 1. Crop to (1, 0, 3, 2) -> 2x2.
+        let full = UndoPixels::capture_full(&mut surface).unwrap();
+        let cropped = crop_surface(&mut surface, (1., 0., 3., 2.)).unwrap();
+        assert_eq!((cropped.width(), cropped.height()), (2, 2));
+        history.push(full, Some((Some((1., 0., 3., 2.)), None)));
+        let mut slot = Some(cropped);
+        assert_eq!(read_surface_pixel(slot.as_mut().unwrap(), 0, 0), [10, 0, 100, 255]);
+
+        // 2. Rotate 90 CW -> 2x2, (0,0) had [10,0,100,255] -> moves to (1,0).
+        let full = UndoPixels::capture_full(slot.as_mut().unwrap()).unwrap();
+        let rotated = rotate_surface_90(slot.as_mut().unwrap(), true).unwrap();
+        assert_eq!((rotated.width(), rotated.height()), (2, 2));
+        history.push(full, None);
+        slot = Some(rotated);
+        assert_eq!(read_surface_pixel(slot.as_mut().unwrap(), 1, 0), [10, 0, 100, 255]);
+
+        // 3. Flip horizontal & vertical.
+        let full = UndoPixels::capture_full(slot.as_mut().unwrap()).unwrap();
+        assert!(flip_surface_horizontal(slot.as_mut().unwrap()));
+        history.push(full, None);
+        assert_eq!(read_surface_pixel(slot.as_mut().unwrap(), 0, 0), [10, 0, 100, 255]);
+
+        let full = UndoPixels::capture_full(slot.as_mut().unwrap()).unwrap();
+        assert!(flip_surface_vertical(slot.as_mut().unwrap()));
+        history.push(full, None);
+        assert_eq!(read_surface_pixel(slot.as_mut().unwrap(), 0, 1), [10, 0, 100, 255]);
+
+        // Undo all 4 steps back to original 4x2 and verify `is_changed()` clears!
+        for _ in 0..4 {
+            assert!(matches!(history.undo(&mut slot), UndoOutcome::Applied { .. }));
+        }
+        assert!(!history.is_changed());
+        let orig = slot.as_mut().unwrap();
+        assert_eq!((orig.width(), orig.height()), (4, 2));
+        assert_eq!(read_surface_pixel(orig, 3, 1), [30, 50, 100, 255]);
+
+        // Redo all 4 steps.
+        for _ in 0..4 {
+            assert!(matches!(history.redo(&mut slot), UndoOutcome::Applied { .. }));
+        }
+        assert!(history.is_changed());
+        let final_surf = slot.as_mut().unwrap();
+        assert_eq!((final_surf.width(), final_surf.height()), (2, 2));
+        assert_eq!(read_surface_pixel(final_surf, 0, 1), [10, 0, 100, 255]);
+    }
+
+    fn flush_gtk_events() {
+        let ctx = glib::MainContext::default();
+        for _ in 0..50 {
+            if !ctx.iteration(false) {
+                break;
+            }
+        }
+    }
+
+    fn find_widget_of_type<T: IsA<gtk::Widget>>(root: &impl IsA<gtk::Widget>) -> Option<T> {
+        let mut child = root.first_child();
+        while let Some(widget) = child {
+            if let Ok(found) = widget.clone().downcast::<T>() {
+                return Some(found);
+            }
+            if let Some(found) = find_widget_of_type::<T>(&widget) {
+                return Some(found);
+            }
+            child = widget.next_sibling();
+        }
+        None
+    }
+
+    fn find_button_by_label(root: &impl IsA<gtk::Widget>, label: &str) -> Option<gtk::Button> {
+        let mut child = root.first_child();
+        while let Some(widget) = child {
+            if let Ok(btn) = widget.clone().downcast::<gtk::Button>()
+                && btn.label().as_deref() == Some(label)
+            {
+                return Some(btn);
+            }
+            if let Some(found) = find_button_by_label(&widget, label) {
+                return Some(found);
+            }
+            child = widget.next_sibling();
+        }
+        None
+    }
+
+    #[test]
+    fn live_draw_canvas_text_apply_and_all_tools_no_crash() {
+        if gtk::init().is_err() {
+            // Skip gracefully only if no display server is available at all.
+            return;
+        }
+
+        let window = gtk::Window::new();
+        window.set_default_size(400, 300);
+        let canvas = glib::Object::new::<LpDrawCanvas>();
+        window.set_child(Some(&canvas));
+        window.present();
+        flush_gtk_events();
+
+        // Install a 200x150 opaque canvas surface and reset undo history.
+        {
+            let imp = canvas.imp();
+            imp.surface
+                .replace(Some(make_surface(200, 150, |_, _| [255, 255, 255, 255])));
+            imp.history.borrow_mut().reset();
+            imp.changed.set(false);
+            imp.invalidate_texture();
+            imp.bump_generation();
+        }
+        canvas.queue_draw();
+        flush_gtk_events();
+
+        // 1. Test Text Tool Apply (the exact crash scenario) + resize + tool-switch + dispose.
+        canvas.set_tool(DrawTool::Text);
+        canvas.imp().show_text_popover(150., 120., 50., 40.);
+        flush_gtk_events();
+        assert!(canvas.has_active_text_popover());
+
+        // Simulate allocation resize while popover is open (must not BorrowMutError).
+        canvas.allocate(420, 320, -1, None);
+        flush_gtk_events();
+
+        let popover = canvas
+            .imp()
+            .active_popover
+            .borrow()
+            .as_ref()
+            .and_then(|w| w.upgrade())
+            .expect("active popover should exist");
+        let text_view =
+            find_widget_of_type::<gtk::TextView>(&popover).expect("TextView inside popover");
+        text_view.buffer().set_text("Xin chào Tiếng Việt!");
+        let apply_btn =
+            find_button_by_label(&popover, &gettext("Apply")).expect("Apply button inside popover");
+        apply_btn.emit_clicked();
+        flush_gtk_events();
+
+        assert!(!canvas.has_active_text_popover());
+        assert!(canvas.has_changes());
+        assert!(canvas.can_undo());
+        assert!(canvas.first_child().is_none(), "popover must unparent cleanly after Apply");
+
+        // Re-open Text popover and immediately replace it + switch tool (no BorrowMutError).
+        canvas.imp().show_text_popover(100., 100., 20., 20.);
+        flush_gtk_events();
+        canvas.imp().show_text_popover(120., 120., 30., 30.);
+        flush_gtk_events();
+        canvas.set_tool(DrawTool::Brush);
+        flush_gtk_events();
+        assert!(!canvas.has_active_text_popover());
+
+        // 2. Exercise Select + preservation across tool switch + Paint/Highlight/Shapes/Move/Bucket/Picker.
+        canvas.set_tool(DrawTool::Select);
+        canvas.imp().handle_drag_begin(10., 10.);
+        canvas.imp().handle_drag_update(120., 100., true);
+        canvas.imp().handle_drag_end(120., 100., true);
+        assert!(canvas.has_selection());
+
+        // Switching to Brush/Highlight/Shapes/Bucket must preserve selection.
+        for tool in [
+            DrawTool::Pencil,
+            DrawTool::Brush,
+            DrawTool::Eraser,
+            DrawTool::Highlight,
+        ] {
+            canvas.set_tool(tool);
+            assert!(canvas.has_selection(), "selection lost switching to {tool:?}");
+            canvas.imp().handle_drag_begin(120., 100.);
+            canvas.imp().handle_drag_update(40., 30., false);
+            canvas.imp().handle_drag_end(40., 30., false);
+        }
+
+        canvas.set_fill_shape(true);
+        for tool in [
+            DrawTool::Line,
+            DrawTool::Arrow,
+            DrawTool::Rectangle,
+            DrawTool::RoundedRectangle,
+            DrawTool::Ellipse,
+        ] {
+            canvas.set_tool(tool);
+            canvas.imp().handle_drag_begin(110., 90.);
+            canvas.imp().handle_drag_update(60., 40., true);
+            canvas.imp().handle_drag_end(60., 40., true);
+        }
+
+        // Move drag + cancel must not corrupt UndoHistory::current_revision.
+        let before_move_undo = canvas.can_undo();
+        canvas.set_tool(DrawTool::Move);
+        canvas.imp().handle_drag_begin(130., 110.);
+        canvas.imp().handle_drag_update(20., 15., false);
+        canvas.imp().cancel_primary_drag();
+        assert_eq!(canvas.can_undo(), before_move_undo);
+
+        // Move drag + commit via tool switch.
+        canvas.imp().handle_drag_begin(130., 110.);
+        canvas.imp().handle_drag_update(20., 15., false);
+        canvas.imp().handle_drag_end(20., 15., false);
+
+        // Bucket, Picker, Fill, Delete, Copy/Cut, Rotate, Flip, Crop, Filters.
+        canvas.set_tool(DrawTool::Bucket);
+        canvas.imp().handle_click(130., 110.);
+        canvas.set_tool(DrawTool::Picker);
+        canvas.imp().handle_click(130., 110.);
+
+        assert!(canvas.fill_selection(gdk::RGBA::BLUE));
+        assert!(canvas.delete_selection());
+        assert!(canvas.copy_selection().is_some());
+        assert!(canvas.rotate_90(true));
+        assert!(canvas.flip_horizontal());
+        assert!(canvas.flip_vertical());
+        assert!(canvas.crop_to_selection());
+
+        // Snapshot render test.
+        let snapshot = gtk::Snapshot::new();
+        canvas.imp().snapshot(&snapshot);
+        let _ = snapshot.to_node();
+
+        // Undo all steps (< MAX_UNDO_STEPS=24) back to clean state.
+        while canvas.can_undo() {
+            canvas.undo();
+        }
+        assert!(!canvas.has_changes());
+        assert_eq!(canvas.canvas_dimensions(), Some((200, 150)));
+
+        // Exercise all 8 filters on live canvas.
+        assert!(canvas.apply_filter(DrawFilter::Blur(2)));
+        assert!(canvas.apply_filter(DrawFilter::Sharpen(0.5)));
+        assert!(canvas.apply_filter(DrawFilter::Pixelate(4)));
+        assert!(canvas.apply_filter(DrawFilter::Grayscale));
+        assert!(canvas.apply_filter(DrawFilter::Invert));
+        assert!(canvas.apply_filter(DrawFilter::Brightness(0.1)));
+        assert!(canvas.apply_filter(DrawFilter::Contrast(0.1)));
+        assert!(canvas.apply_filter(DrawFilter::Saturation(0.1)));
+        while canvas.can_undo() {
+            canvas.undo();
+        }
+        assert!(!canvas.has_changes());
+
+        // 3. Open Text popover and destroy window immediately (must dispose cleanly with 0 criticals).
+        canvas.set_tool(DrawTool::Text);
+        canvas.imp().show_text_popover(100., 100., 50., 50.);
+        flush_gtk_events();
+        window.close();
+        window.destroy();
+        flush_gtk_events();
     }
 }

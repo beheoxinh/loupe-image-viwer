@@ -15,12 +15,11 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-pub mod preview;
-
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use glycin::{EditOutcome, Operations};
+use gtk::gio::prelude::FileExt;
 
 use crate::deps::*;
 use crate::widgets::LpImage;
@@ -50,17 +49,23 @@ impl Queue {
         let image = image.clone();
         glib::spawn_future_local(async move {
             let lock: async_lock::MutexGuard<()> = queue.lock.lock().await;
-            if let Err(err) = queue.apply(image).await {
-                tracing::error!("Err: {err}");
+            match queue.apply(&image).await {
+                Ok(true) => {
+                    image.reload_file_info().await;
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    tracing::error!("Failed to write image edit operations: {err}");
+                }
             }
             drop(lock);
         });
     }
 
-    async fn apply(&self, image: LpImage) -> anyhow::Result<()> {
-        let file = image.file().unwrap();
-        #[allow(unused_mut)]
-        let editor = glycin::Editor::new(file.clone()).edit().await?;
+    async fn apply(&self, image: &LpImage) -> anyhow::Result<bool> {
+        let Some(file) = image.file() else {
+            anyhow::bail!("No file");
+        };
 
         let mut list = Vec::new();
         self.operations.rcu(|current_operations| {
@@ -68,13 +73,33 @@ impl Queue {
             Vec::new()
         });
 
-        let operations = Operations::new(list);
-        let edit_instruction = editor.apply_sparse(&operations).await?;
-
-        if edit_instruction.apply_to(file).await? == EditOutcome::Unchanged {
-            tracing::warn!("Writing new files is not supported yet");
+        if list.is_empty() {
+            return Ok(false);
         }
 
-        Ok(())
+        let result = async {
+            let editor = glycin::Editor::new(file.clone()).edit().await?;
+            let operations = Operations::new(list.clone());
+            let edit_instruction = editor.apply_sparse(&operations).await?;
+            let outcome = edit_instruction.apply_to(file.clone()).await?;
+
+            if outcome == EditOutcome::Unchanged {
+                tracing::warn!("Writing new files is not supported yet");
+            }
+
+            Ok(outcome == EditOutcome::Changed)
+        }
+        .await;
+
+        if result.is_err() && image.file().is_some_and(|f| f.equal(&file)) {
+            // Preserve failed operations in front of any operations queued in the meantime
+            self.operations.rcu(move |current_operations| {
+                let mut combined = list.clone();
+                combined.extend((**current_operations).iter().cloned());
+                combined
+            });
+        }
+
+        result
     }
 }

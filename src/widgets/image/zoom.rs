@@ -39,31 +39,40 @@ impl imp::LpImage {
     ///
     /// Used for calculating the required zoom level after rotation
     pub(super) fn zoom_level_best_fit_for_rotation(&self, rotation: f64) -> f64 {
-        let rotated = rotation.to_radians().sin().abs();
-        let (image_width, image_height) = (
-            self.untransformed_dimensions().0 as f64 / self.scaling(),
-            self.untransformed_dimensions().1 as f64 / self.scaling(),
-        );
+        let (dim_w, dim_h) = self.untransformed_dimensions();
+        let scaling = self.scaling();
+        if dim_w <= 0 || dim_h <= 0 || !scaling.is_finite() || scaling <= 0. {
+            return 1.;
+        }
+
+        let widget_width = self.widget_width();
+        let widget_height = self.widget_height();
+        if widget_width <= 0. || widget_height <= 0. {
+            return 1.;
+        }
+
+        let rotated = Self::rotation_sin_abs(rotation);
+        let (image_width, image_height) = (dim_w as f64 / scaling, dim_h as f64 / scaling);
         let texture_aspect_ratio = image_width / image_height;
-        let widget_aspect_ratio = self.widget_width() / self.widget_height();
+        let widget_aspect_ratio = widget_width / widget_height;
 
         let max_zoom_factor = match self.fit_mode.get() {
             // Do not allow to zoom larger than original size
             FitMode::BestFit | FitMode::ExactVolatile => 1.,
             // Allow arbitrary zoom
-            FitMode::LargeFit => f64::MAX,
+            FitMode::LargeFit => self.max_zoom(),
         };
 
         let default_zoom = if texture_aspect_ratio > widget_aspect_ratio {
-            (self.widget_width() / image_width).min(max_zoom_factor)
+            (widget_width / image_width).min(max_zoom_factor)
         } else {
-            (self.widget_height() / image_height).min(max_zoom_factor)
+            (widget_height / image_height).min(max_zoom_factor)
         };
 
         let rotated_zoom = if 1. / texture_aspect_ratio > widget_aspect_ratio {
-            (self.widget_width() / image_height).min(max_zoom_factor)
+            (widget_width / image_height).min(max_zoom_factor)
         } else {
-            (self.widget_height() / image_width).min(max_zoom_factor)
+            (widget_height / image_width).min(max_zoom_factor)
         };
 
         rotated * rotated_zoom + (1. - rotated) * default_zoom
@@ -82,7 +91,9 @@ impl imp::LpImage {
                 let best_fit_level = self.zoom_level_best_fit();
                 self.zoom.set(best_fit_level);
                 self.set_zoom_target(best_fit_level);
-                self.zoom_animation().pause();
+                if let Some(anim) = self.zoom_animation.get() {
+                    anim.pause();
+                }
             }
             self.configure_adjustments();
         }
@@ -146,18 +157,23 @@ impl imp::LpImage {
         zoom: f64,
     ) -> (f64, f64) {
         let zoom = self.applicable_zoom_for(zoom);
+        let (dx, dy) = self.untrans_to_disp_coord((img_x, img_y));
 
-        // Transform image coordiantes to view coordinates
-        let (img_x, img_y) = (img_x * zoom, img_y * zoom);
+        // Transform displayed image coordinates to view coordinates
+        let (view_x, view_y) = (dx * zoom, dy * zoom);
 
-        let h_adj = f64::max(0., img_x - cur_x);
-        let v_adj = f64::max(0., img_y - cur_y);
+        let h_adj = f64::max(0., view_x - cur_x);
+        let v_adj = f64::max(0., view_y - cur_y);
 
         (h_adj, v_adj)
     }
 
     /// Set zoom level aiming for given position or center if not available
     pub(super) fn set_zoom_aiming(&self, mut zoom: f64, cur: Option<(f64, f64)>) {
+        if !zoom.is_finite() || zoom <= 0. {
+            return;
+        }
+
         let obj = self.obj();
 
         let max_zoom = self.max_zoom();
@@ -186,26 +202,17 @@ impl imp::LpImage {
             return;
         }
 
-        // Point in image that should stay under the cursor
-        let img_pos = if let Some(img_pos) = self.zoom_cursor_target.get() {
-            // Point is stored for animation
-            img_pos
-        } else {
-            // Use center of viewport
-            obj.widget_to_img_coord((self.widget_width() / 2., self.widget_height() / 2.))
-        };
-
-        let cur_pos = if let Some(cur) = cur {
-            if self.zoom_cursor_target.get().is_some() {
-                cur
+        // Point in widget & image that should stay aligned
+        let (cur_pos, img_pos) =
+            if let Some((target_cur, target_img)) = self.zoom_cursor_target.get() {
+                // Point is stored for animation; preserve cur_pos even if pointer leaves
+                (target_cur, target_img)
+            } else if let Some(cur) = cur {
+                (cur, obj.widget_to_img_coord(cur))
             } else {
-                // Use center of widget for cursor since `img_pos` is locked in on center
-                (self.widget_width() / 2., self.widget_height() / 2.)
-            }
-        } else {
-            // Use center of widget since no cursor position available
-            (self.widget_width() / 2., self.widget_height() / 2.)
-        };
+                let center = (self.widget_width() / 2., self.widget_height() / 2.);
+                (center, obj.widget_to_img_coord(center))
+            };
 
         let (h_adj, v_adj) = self.adj_for_position(cur_pos, img_pos, zoom);
 
@@ -237,6 +244,10 @@ impl imp::LpImage {
         snap_best_fit: bool,
         force_cursor_center: bool,
     ) {
+        if !zoom.is_finite() || zoom <= 0. {
+            return;
+        }
+
         let obj = self.obj().to_owned();
 
         tracing::trace!(zoom, animated, snap_best_fit, force_cursor_center, fit_mode=?obj.fit_mode(), "Zoom instruction");
@@ -295,6 +306,12 @@ impl imp::LpImage {
         // abort if already at correct zoom level
         if zoom == obj.zoom() {
             tracing::trace!("Already at correct zoom level");
+            if let Some(animation) = self.zoom_animation.get() {
+                animation.pause();
+            }
+            self.zoom_cursor_target.set(None);
+            self.configure_adjustments();
+            obj.queue_draw();
             return;
         }
 
@@ -302,16 +319,17 @@ impl imp::LpImage {
             let animation = self.zoom_animation();
 
             if force_cursor_center {
-                self.zoom_cursor_target.set(None);
+                let center = (self.widget_width() / 2., self.widget_height() / 2.);
+                let img_pos = obj.widget_to_img_coord(center);
+                self.zoom_cursor_target.set(Some((center, img_pos)));
             } else {
                 // Set new point in image that should remain under the cursor while zooming if
                 // there isn't one already
-                if self.zoom_cursor_target.get().is_none() {
-                    let img_pos: Option<(f64, f64)> = self
-                        .pointer_position
-                        .get()
-                        .map(|x| obj.widget_to_img_coord(x));
-                    self.zoom_cursor_target.set(img_pos);
+                if self.zoom_cursor_target.get().is_none()
+                    && let Some(cur_pos) = self.pointer_position.get()
+                {
+                    let img_pos = obj.widget_to_img_coord(cur_pos);
+                    self.zoom_cursor_target.set(Some((cur_pos, img_pos)));
                 }
             }
 
@@ -319,6 +337,10 @@ impl imp::LpImage {
             animation.set_value_to(zoom);
             animation.play();
         } else {
+            if let Some(animation) = self.zoom_animation.get() {
+                animation.pause();
+            }
+            self.zoom_cursor_target.set(None);
             self.set_zoom(zoom);
             self.set_zoom_target(zoom);
         }
@@ -343,6 +365,8 @@ impl imp::LpImage {
                     let imp = obj.imp();
                     imp.zoom_cursor_target.set(None);
                     imp.set_zoom_target(obj.imp().zoom_target.get());
+                    imp.configure_adjustments();
+                    obj.queue_draw();
                 }
             ));
 

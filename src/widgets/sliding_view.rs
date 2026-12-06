@@ -83,7 +83,7 @@ impl PositionTracking {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct StackedCards {
     prev_image: LpImagePage,
     progress: f64,
@@ -242,12 +242,13 @@ mod imp {
         fn size_allocate(&self, width: i32, height: i32, _baseline: i32) {
             let obj = self.obj();
 
-            // Unparent deleted children if not in animation that might contain them
-            if matches!(
+            let is_position_tracking = matches!(
                 *self.position_tracking.borrow(),
                 PositionTracking::Position(_)
-            ) && let Some(mut child) = obj.first_child()
-            {
+            );
+
+            // Unparent deleted children if not in animation that might contain them
+            if is_position_tracking && let Some(mut child) = obj.first_child() {
                 let mut children = vec![child.clone()];
                 while let Some(new_child) = child.next_sibling() {
                     child = new_child;
@@ -263,15 +264,18 @@ mod imp {
                 }
             }
 
-            for (page_index, page) in self.pages.borrow().iter().enumerate() {
-                match *self.position_tracking.borrow() {
-                    PositionTracking::Position(_) => {
-                        self.size_allocate_position(page_index, page, width, height);
-                    }
-                    PositionTracking::StackedCards(_) => {
-                        // Hide all and show to relevant widgets later
-                        page.set_child_visible(false);
-                    }
+            let pages: Vec<LpImagePage> = self.pages.borrow().iter().cloned().collect();
+            let stacked_cards = match &*self.position_tracking.borrow() {
+                PositionTracking::Position(_) => None,
+                PositionTracking::StackedCards(cards) => Some(cards.clone()),
+            };
+
+            for (page_index, page) in pages.iter().enumerate() {
+                if stacked_cards.is_none() {
+                    self.size_allocate_position(page_index, page, width, height);
+                } else {
+                    // Hide all and show to relevant widgets later
+                    page.set_child_visible(false);
                 }
 
                 if !page.scrolled_window().is_mapped() {
@@ -280,25 +284,60 @@ mod imp {
                 }
             }
 
-            if let PositionTracking::StackedCards(stacked_cards) = &*self.position_tracking.borrow()
-            {
-                self.size_allocate_stacked_cards(stacked_cards, width, height);
+            if let Some(stacked_cards) = stacked_cards {
+                self.size_allocate_stacked_cards(&stacked_cards, width, height);
             }
         }
 
         fn measure(&self, orientation: gtk::Orientation, for_size: i32) -> (i32, i32, i32, i32) {
             let obj = self.obj();
+            let pages: Vec<LpImagePage> = self.pages.borrow().iter().cloned().collect();
+            let current_page = obj.current_page();
 
-            for page in self.pages.borrow().iter() {
-                if Some(page) != obj.current_page().as_ref() {
+            for page in &pages {
+                if Some(page) != current_page.as_ref() {
                     page.measure(orientation, for_size);
                 }
             }
 
-            if let Some(current_page) = obj.current_page() {
+            if let Some(current_page) = current_page {
                 current_page.measure(orientation, for_size)
             } else {
                 (0, 0, -1, -1)
+            }
+        }
+
+        fn snapshot(&self, snapshot: &gtk::Snapshot) {
+            let prev_page = match &*self.position_tracking.borrow() {
+                PositionTracking::StackedCards(cards) => Some(cards.prev_image.clone()),
+                PositionTracking::Position(_) => None,
+            };
+
+            if let Some(prev_page) = prev_page {
+                let obj = self.obj();
+                let new_page = obj.current_page();
+
+                let mut child = obj.first_child();
+                while let Some(c) = child {
+                    let next = c.next_sibling();
+                    if c.upcast_ref::<gtk::Widget>() != prev_page.upcast_ref::<gtk::Widget>()
+                        && new_page
+                            .as_ref()
+                            .is_none_or(|np| c.upcast_ref::<gtk::Widget>() != np.upcast_ref::<gtk::Widget>())
+                    {
+                        obj.snapshot_child(&c, snapshot);
+                    }
+                    child = next;
+                }
+
+                obj.snapshot_child(&prev_page, snapshot);
+                if let Some(new_page) = new_page
+                    && new_page != prev_page
+                {
+                    obj.snapshot_child(&new_page, snapshot);
+                }
+            } else {
+                self.parent_snapshot(snapshot);
             }
         }
 
@@ -397,17 +436,11 @@ mod imp {
 
                 let progress = stacked_cards.progress;
 
-                //New Page
-
-                // Ensure that new image is on top
-                new_page.unparent();
-                new_page.insert_after(&obj, Some(prev_page));
-
+                // New Page
                 // Don't show spinner or error during animation
                 if new_page.image().is_loaded() {
                     new_page.set_child_visible(true);
                 } else {
-                    // Set explicity since re-parenting resets the state
                     new_page.set_child_visible(false);
                 }
 
@@ -419,6 +452,8 @@ mod imp {
                 // Prev Page
                 if prev_page.image().is_loaded() {
                     prev_page.set_child_visible(true);
+                } else {
+                    prev_page.set_child_visible(false);
                 }
 
                 let x = -direction_sign
@@ -491,12 +526,21 @@ impl LpSlidingView {
     pub fn move_to(&self, page: &LpImagePage, new_index: usize) {
         if let Some(index) = self.index_of(page) {
             let current_index = self.current_index();
-            {
+            let moved = {
                 let mut vec = self.imp().pages.borrow_mut();
-                let page = vec.remove(index);
-                vec.insert(new_index, page);
+                let target_index = new_index.min(vec.len().saturating_sub(1));
+                if index == target_index {
+                    false
+                } else {
+                    let page = vec.remove(index);
+                    vec.insert(target_index, page);
+                    true
+                }
+            };
+            if moved {
+                self.shift_position(current_index);
+                self.queue_allocate();
             }
-            self.shift_position(current_index);
         } else {
             tracing::error!("Page to move not found: {}", page.file().uri());
         }
@@ -543,11 +587,12 @@ impl LpSlidingView {
         self.scroll_animation().pause();
         self.step_animation().pause();
 
-        for page in self.imp().pages.borrow().iter() {
-            page.unparent();
+        self.imp().pages.borrow_mut().clear();
+
+        while let Some(child) = self.first_child() {
+            child.unparent();
         }
 
-        self.imp().pages.borrow_mut().clear();
         self.set_position(0.);
         self.imp().position_shift.set(0.);
 
@@ -610,6 +655,7 @@ impl LpSlidingView {
 
     /// Move to image with cards animation
     fn step_to(&self, page: &LpImagePage) {
+        self.scroll_animation().pause();
         let animation = self.step_animation();
         if let Some(prev_page) = self.current_page()
             && let (Some(prev_index), Some(new_index)) =
@@ -619,16 +665,20 @@ impl LpSlidingView {
 
             *self.imp().position_tracking.borrow_mut() =
                 PositionTracking::StackedCards(StackedCards::new(prev_page, backward));
+            animation.reset();
             // Set current page here as well, to make sure it's set when animation completes
             // for disabled animations
             self.set_current_page(Some(page));
             animation.play();
+        } else {
+            self.set_current_page(Some(page));
         }
-        self.set_current_page(Some(page));
     }
 
     /// Move to image with scroll animation
     fn scroll_to(&self, page: &LpImagePage, initial_velocity: f64) {
+        self.step_animation().pause();
+
         if let Some(index) = self.index_of(page) {
             let animation = self.scroll_animation();
 
@@ -669,7 +719,7 @@ impl LpSlidingView {
     }
 
     fn page_at(&self, position: f64) -> Option<LpImagePage> {
-        let index = (position + self.position_shift()) as usize;
+        let index = (position + self.position_shift()).round().max(0.) as usize;
         self.imp().pages.borrow().get(index).cloned()
     }
 
@@ -686,12 +736,20 @@ impl LpSlidingView {
     }
 
     fn position(&self) -> f64 {
-        match &*self.imp().position_tracking.borrow() {
-            PositionTracking::Position(position) => *position,
-            PositionTracking::StackedCards(_) => {
-                tracing::error!("Using SlidindView position while in StackedCards animation");
-                0.
+        let stacked = match &*self.imp().position_tracking.borrow() {
+            PositionTracking::Position(position) => return *position,
+            PositionTracking::StackedCards(cards) => (cards.prev_image.clone(), cards.progress),
+        };
+
+        let (prev_image, progress) = stacked;
+        let shift = self.position_shift();
+        match (self.index_of(&prev_image), self.current_index()) {
+            (Some(prev_idx), Some(new_idx)) => {
+                prev_idx as f64 + (new_idx as f64 - prev_idx as f64) * progress - shift
             }
+            (None, Some(new_idx)) => new_idx as f64 - shift,
+            (Some(prev_idx), None) => prev_idx as f64 - shift,
+            (None, None) => 0.,
         }
     }
 

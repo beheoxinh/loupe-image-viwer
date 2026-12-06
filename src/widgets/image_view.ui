@@ -140,7 +140,7 @@
                                         <property name="hexpand">true</property>
                                         <property name="label">Ctrl+3</property>
                                         <style>
-                                          <class name="dim-label" />
+                                          <class name="dimmed" />
                                         </style>
                                       </object>
                                     </child>
@@ -164,7 +164,7 @@
                                         <property name="hexpand">true</property>
                                         <property name="label">Ctrl+2</property>
                                         <style>
-                                          <class name="dim-label" />
+                                          <class name="dimmed" />
                                         </style>
                                       </object>
                                     </child>
@@ -188,7 +188,7 @@
                                         <property name="hexpand">true</property>
                                         <property name="label">Ctrl+1</property>
                                         <style>
-                                          <class name="dim-label" />
+                                          <class name="dimmed" />
                                         </style>
                                       </object>
                                     </child>

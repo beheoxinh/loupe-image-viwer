@@ -33,7 +33,6 @@
 
 mod background_color;
 mod drag;
-mod editing;
 mod input_handling;
 mod loading;
 mod metadata;
@@ -53,7 +52,6 @@ use adw::prelude::*;
 use adw::subclass::prelude::*;
 use glib::subclass::Signal;
 use glib::{Properties, SignalGroup};
-use gufo::common::orientation::Orientation;
 
 use crate::decoder::tiling::SharedFrameBuffer;
 use crate::decoder::{self, Decoder, DecoderUpdate, tiling};
@@ -147,7 +145,6 @@ pub enum FitMode {
 }
 
 use decoder::DecoderError;
-use glycin::Operations;
 
 mod imp {
     use super::*;
@@ -156,6 +153,9 @@ mod imp {
     #[properties(wrapper_type = super::LpImage)]
     pub struct LpImage {
         pub(super) file: RefCell<Option<gio::File>>,
+        /// Monotonic generation ID for active `load()` calls
+        pub(super) load_id: Cell<u64>,
+        pub(super) load_cancellable: RefCell<Option<gio::Cancellable>>,
         /// Contains a file from which to reload the image after animation has
         /// finished.
         pub(super) queued_reload: RefCell<Option<gio::File>>,
@@ -170,6 +170,8 @@ mod imp {
         pub(super) is_loaded: Cell<bool>,
         pub(super) background_color: RefCell<Option<gdk::RGBA>>,
         pub(super) fixed_background_color: RefCell<Option<gdk::RGBA>>,
+        pub(super) bg_guess_in_flight: Cell<bool>,
+        pub(super) bg_guess_id: Cell<u64>,
         /// Animations disabled
         pub(super) still: Cell<bool>,
         /// Editor can be used on image
@@ -181,7 +183,6 @@ mod imp {
         pub(super) frame_buffer: Arc<SharedFrameBuffer>,
         pub(super) previous_frame_buffer: SharedFrameBuffer,
         pub(super) decoder: RefCell<Option<Arc<Decoder>>>,
-        pub(super) overwrite_dimensions: Cell<Option<(u32, u32)>>,
 
         /// Rotation CCW final value (can differ from `rotation` during
         /// animation)
@@ -204,9 +205,10 @@ mod imp {
         /// running
         #[property(get, set = Self::set_zoom_target)]
         pub(super) zoom_target: Cell<f64>,
-        /// Point in image that should stay under the cursor during animation.
-        /// The value is in image coordinates.
-        pub(super) zoom_cursor_target: Cell<Option<(f64, f64)>>,
+        /// Cursor widget position and image coordinate that should stay under
+        /// the cursor during animation.
+        #[allow(clippy::type_complexity)]
+        pub(super) zoom_cursor_target: Cell<Option<((f64, f64), (f64, f64))>>,
 
         /// Always fit image into window, causes `zoom` to change automatically
         #[property(get, set)]
@@ -235,7 +237,6 @@ mod imp {
 
         /// Currently EXIF data
         pub(super) metadata: RefCell<Metadata>,
-        pub(super) original_orientation: Cell<Option<Orientation>>,
 
         #[property(get=Self::image_size_available)]
         _image_size_available: bool,
@@ -250,6 +251,8 @@ mod imp {
         pub(super) zoom_gesture_center: Cell<Option<(f64, f64)>>,
         /// Required for calculating delta while moving window around
         pub(super) last_drag_value: Cell<Option<(f64, f64)>>,
+        /// Whether the current scroll gesture performed zooming
+        pub(super) scroll_zoomed: Cell<bool>,
 
         /// Ticks callback for animated image formats
         pub(super) tick_callback: RefCell<Option<gtk::TickCallbackId>>,
@@ -268,7 +271,6 @@ mod imp {
 
         /// Editing queue
         pub(super) editing_queue: crate::editing::Queue,
-        pub(super) operations: RefCell<Option<Arc<Operations>>>,
     }
 
     #[glib::object_subclass]
@@ -338,8 +340,25 @@ mod imp {
                 surface_signals,
                 move |obj| {
                     surface_signals.set_target(obj.native().and_then(|x| x.surface()).as_ref());
+                    let imp = obj.imp();
+                    if obj.is_loaded()
+                        && imp.background_color.borrow().is_none()
+                        && imp.fixed_background_color.borrow().is_none()
+                    {
+                        imp.spawn_background_color_guess(imp.load_id.get());
+                    }
                 }
             ));
+
+            obj.connect_map(|obj| {
+                let imp = obj.imp();
+                if obj.is_loaded()
+                    && imp.background_color.borrow().is_none()
+                    && imp.fixed_background_color.borrow().is_none()
+                {
+                    imp.spawn_background_color_guess(imp.load_id.get());
+                }
+            });
 
             obj.connect_unrealize(glib::clone!(
                 #[weak]
@@ -353,15 +372,14 @@ mod imp {
                 #[weak]
                 obj,
                 move |_| {
-                    glib::spawn_future_local(async move {
-                        let imp = obj.imp();
-
-                        let color = imp.background_color_guess().await;
-                        imp.set_background_color(color);
-                        if obj.is_mapped() {
-                            obj.queue_draw();
-                        }
-                    });
+                    let imp = obj.imp();
+                    imp.set_background_color(None);
+                    imp.bg_guess_in_flight.set(false);
+                    if obj.is_loaded() {
+                        imp.spawn_background_color_guess(imp.load_id.get());
+                    } else if obj.is_mapped() {
+                        obj.queue_draw();
+                    }
                 }
             ));
         }
@@ -369,11 +387,29 @@ mod imp {
         fn dispose(&self) {
             tracing::debug!("Disposing LpImage");
 
-            // remove target from zoom animation because it's property of this object
-            self.rotation_animation()
-                .set_target(&adw::CallbackAnimationTarget::new(|_| {}));
-            self.zoom_animation()
-                .set_target(&adw::CallbackAnimationTarget::new(|_| {}));
+            self.stop_animation();
+
+            if let Some(cancellable) = self.load_cancellable.take() {
+                cancellable.cancel();
+            }
+
+            if let Some(monitor) = self.file_monitor.take() {
+                monitor.cancel();
+            }
+
+            self.decoder.take();
+            self.frame_buffer.reset();
+            self.previous_frame_buffer.reset();
+
+            // Remove target from animations because it's a property of this object
+            if let Some(animation) = self.rotation_animation.get() {
+                animation.pause();
+                animation.set_target(&adw::CallbackAnimationTarget::new(|_| {}));
+            }
+            if let Some(animation) = self.zoom_animation.get() {
+                animation.pause();
+                animation.set_target(&adw::CallbackAnimationTarget::new(|_| {}));
+            }
         }
     }
 }
@@ -394,18 +430,5 @@ impl LpImage {
         let image = Self::new();
         image.imp().still.replace(true);
         image
-    }
-
-    pub fn duplicate_from(&self, original: &LpImage) {
-        let original_imp = original.imp();
-
-        let imp = self.imp();
-
-        *imp.file.borrow_mut() = original_imp.file.borrow().clone();
-        imp.frame_buffer
-            .swap(Arc::new((*(original_imp.frame_buffer).load_full()).clone()));
-
-        imp.original_orientation
-            .set(Some(original_imp.metadata.borrow().orientation()));
     }
 }

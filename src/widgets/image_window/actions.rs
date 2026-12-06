@@ -291,7 +291,7 @@ impl Action {
                 }
 
                 Action::Edit => {
-                    klass.install_action_async(&action, None, move |obj, _, _| async move {
+                    klass.install_action(&action, None, move |obj, _, _| {
                         obj.window_inspect(|w| w.show_edit());
                     });
                 }

@@ -11,7 +11,6 @@ src/decoder/formats/glycin_proxy.rs
 src/decoder/formats/svg.rs
 src/decoder/tiling.rs
 src/editing.rs
-src/editing/preview.rs
 src/file_model.rs
 src/lib.rs
 src/main.rs
@@ -23,11 +22,7 @@ src/util/root.rs
 src/widgets.rs
 src/widgets/drag_overlay.rs
 src/widgets/drag_overlay.ui
-src/widgets/edit.rs
-src/widgets/edit/crop.rs
-src/widgets/edit/crop.ui
-src/widgets/edit/crop_selection.rs
-src/widgets/edit/crop_selection.ui
+src/widgets/draw.rs
 src/widgets/edit_window.rs
 src/widgets/edit_window.ui
 src/widgets/error_details.rs
@@ -35,7 +30,6 @@ src/widgets/error_details.ui
 src/widgets/image.rs
 src/widgets/image/background_color.rs
 src/widgets/image/drag.rs
-src/widgets/image/editing.rs
 src/widgets/image/input_handling.rs
 src/widgets/image/loading.rs
 src/widgets/image/metadata.rs

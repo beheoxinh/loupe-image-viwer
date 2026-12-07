@@ -96,6 +96,7 @@ impl WidgetImpl for imp::LpImage {
         };
 
         // Don't use current frame buffer if it empty during an image reload
+        let is_current_buffer = !self.frame_buffer.load().is_empty();
         let frame_buffer = self.active_frame_buffer();
 
         let (multiple_layers, multiple_tiles) = frame_buffer
@@ -143,7 +144,8 @@ impl WidgetImpl for imp::LpImage {
         // Apply rotation and mirroring
         self.snapshot_rotate_mirror(snapshot, obj.rotation(), obj.mirrored(), applicable_zoom);
 
-        let visible_100 = if multiple_tiles {
+        let is_axis_aligned = (obj.rotation() % 90.0).abs() < 1e-3;
+        let visible_100 = if multiple_tiles && is_current_buffer && is_axis_aligned {
             let zoom_phys = applicable_zoom * scaling;
             if zoom_phys.is_finite() && zoom_phys > 0. {
                 let inv_zoom = (1. / zoom_phys) as f32;

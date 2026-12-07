@@ -3188,7 +3188,9 @@ impl imp::LpDrawCanvas {
     }
 
     fn handle_click(&self, x: f64, y: f64) {
-        self.obj().grab_focus();
+        if self.active_text.borrow().is_none() {
+            self.obj().grab_focus();
+        }
         // A drag is always followed by a click, so a drag that already applied
         // its edit swallows this one even if the pointer ended outside the image.
         if self.suppress_click.take() {
@@ -3292,7 +3294,9 @@ impl imp::LpDrawCanvas {
     }
 
     fn handle_drag_begin(&self, x: f64, y: f64) {
-        self.obj().grab_focus();
+        if self.active_text.borrow().is_none() {
+            self.obj().grab_focus();
+        }
         let tool = self.tool.get();
         if let Some(at_pos) = self.active_text.borrow().as_ref().map(|at| (at.x, at.y))
             && let Some((scale, ox, oy)) = self.fit()
@@ -3380,20 +3384,19 @@ impl imp::LpDrawCanvas {
             DrawTool::Eraser => {
                 self.stroke_undo.borrow_mut().clear();
                 self.stroke_tiles.borrow_mut().take();
-                *self.cached_texture.borrow_mut() = None;
 
-                let dirty = Dirty::for_stroke(
-                    tool,
-                    self.line_width.get(),
-                    (image_x, image_y),
-                    (image_x, image_y),
-                );
-                if let Some(surface) = self.surface.borrow_mut().as_mut() {
-                    let snapshot = UndoSnapshot::capture(surface, dirty);
-                    self.stroke_undo.borrow_mut().push(snapshot);
+                let width = self.line_width.get();
+                if self.segment_intersects_selection((image_x, image_y), (image_x, image_y), width)
+                {
+                    *self.cached_texture.borrow_mut() = None;
+                    let dirty = Dirty::for_stroke(tool, width, (image_x, image_y), (image_x, image_y));
+                    if let Some(surface) = self.surface.borrow_mut().as_mut() {
+                        let snapshot = UndoSnapshot::capture(surface, dirty);
+                        self.stroke_undo.borrow_mut().push(snapshot);
+                    }
+                    self.draw_segment(tool, (image_x, image_y), (image_x, image_y));
+                    self.mark_changed();
                 }
-                self.draw_segment(tool, (image_x, image_y), (image_x, image_y));
-                self.mark_changed();
 
                 self.stroke.replace(Some(Stroke {
                     tool,
@@ -3522,19 +3525,18 @@ impl imp::LpDrawCanvas {
             if self.stroke_tiles.borrow().is_some() {
                 self.draw_tile_segment(stroke.tool, stroke.last_image, point);
             } else {
-                let dirty = Dirty::for_stroke(
-                    stroke.tool,
-                    self.line_width.get(),
-                    stroke.last_image,
-                    point,
-                );
-                if let Some(surface) = self.surface.borrow_mut().as_mut() {
-                    let snapshot = UndoSnapshot::capture(surface, dirty);
-                    self.stroke_undo.borrow_mut().push(snapshot);
+                let width = self.line_width.get();
+                if self.segment_intersects_selection(stroke.last_image, point, width) {
+                    *self.cached_texture.borrow_mut() = None;
+                    let dirty = Dirty::for_stroke(stroke.tool, width, stroke.last_image, point);
+                    if let Some(surface) = self.surface.borrow_mut().as_mut() {
+                        let snapshot = UndoSnapshot::capture(surface, dirty);
+                        self.stroke_undo.borrow_mut().push(snapshot);
+                    }
+                    self.draw_segment(stroke.tool, stroke.last_image, point);
+                    self.changed.set(true);
+                    self.bump_generation();
                 }
-                self.draw_segment(stroke.tool, stroke.last_image, point);
-                self.changed.set(true);
-                self.bump_generation();
             }
             stroke.last_image = point;
             stroke.moved = true;
@@ -3599,14 +3601,14 @@ impl imp::LpDrawCanvas {
             // Every segment captured during the drag becomes one undo step, so a
             // single Ctrl+Z removes the whole stroke.
             let segments = std::mem::take(&mut *self.stroke_undo.borrow_mut());
-            if stroke.is_some_and(|s| s.tool == DrawTool::Eraser) {
+            if stroke.is_some_and(|s| s.tool == DrawTool::Eraser)
+                && self.cached_texture.borrow().is_none()
+            {
                 self.rebuild_cached_texture();
             }
             if !segments.is_empty() {
                 self.push_undo_pixels(UndoPixels::Segments(segments));
                 self.suppress_click.set(true);
-                self.mark_changed();
-            } else if stroke.is_some_and(|s| s.moved) {
                 self.mark_changed();
             }
         }
@@ -3663,6 +3665,19 @@ impl imp::LpDrawCanvas {
         };
 
         x >= x0.min(x1) && x <= x0.max(x1) && y >= y0.min(y1) && y <= y0.max(y1)
+    }
+
+    fn segment_intersects_selection(&self, from: (f64, f64), to: (f64, f64), width: f64) -> bool {
+        let Some(sel) = *self.selection.borrow() else {
+            return true;
+        };
+        let (sx0, sy0, sx1, sy1) = normalized_selection(sel);
+        let pad = (width / 2.0).ceil() + 2.0;
+        let bx0 = from.0.min(to.0) - pad;
+        let by0 = from.1.min(to.1) - pad;
+        let bx1 = from.0.max(to.0) + pad;
+        let by1 = from.1.max(to.1) + pad;
+        bx1 >= sx0 && bx0 <= sx1 && by1 >= sy0 && by0 <= sy1
     }
 
     fn surface_color(&self) -> [f64; 4] {
@@ -6012,6 +6027,16 @@ mod tests {
         assert!(!canvas.has_changes());
         assert_eq!(canvas.canvas_dimensions(), Some((200, 150)));
 
+        // Eraser outside active selection must be a clean no-op (no phantom undo).
+        canvas.imp().selection.replace(Some((100., 80., 160., 130.)));
+        canvas.set_tool(DrawTool::Eraser);
+        assert!(!canvas.has_changes());
+        canvas.imp().handle_drag_begin(5., 5.);
+        canvas.imp().handle_drag_update(15., 15., false);
+        canvas.imp().handle_drag_end(10., 10., false);
+        assert!(!canvas.has_changes());
+        assert!(!canvas.can_undo());
+
         // Exercise all 8 filters on live canvas.
         assert!(canvas.apply_filter(DrawFilter::Blur(2)));
         assert!(canvas.apply_filter(DrawFilter::Sharpen(0.5)));
@@ -6026,10 +6051,24 @@ mod tests {
         }
         assert!(!canvas.has_changes());
 
-        // 3. Open active text and destroy window immediately (must dispose cleanly with 0 criticals).
+        // 3. Open active text, drag to reposition (must not steal focus), and destroy window cleanly.
+        let focus_sentinel = gtk::Entry::new();
+        window.set_child(None::<&gtk::Widget>);
+        let vbox = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        vbox.append(&focus_sentinel);
+        vbox.append(&canvas);
+        window.set_child(Some(&vbox));
+        focus_sentinel.grab_focus();
         canvas.set_tool(DrawTool::Text);
         canvas.begin_text_at(50., 50.);
         canvas.set_active_text_content("Cleanup on destroy");
+        canvas.imp().handle_drag_begin(55., 55.);
+        canvas.imp().handle_drag_update(75., 75., false);
+        canvas.imp().handle_drag_end(20., 20., false);
+        assert!(
+            !canvas.has_focus(),
+            "dragging active text must not steal focus from the text editor"
+        );
         flush_gtk_events();
         window.close();
         window.destroy();

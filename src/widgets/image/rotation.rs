@@ -58,6 +58,7 @@ impl imp::LpImage {
                 move |_| {
                     let imp = obj.imp();
                     imp.configure_adjustments();
+                    imp.request_tiles();
                     obj.queue_draw();
                     if let Some(new_file) = imp.queued_reload.replace(None) {
                         glib::spawn_future_local(async move {

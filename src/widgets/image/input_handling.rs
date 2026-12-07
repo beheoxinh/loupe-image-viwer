@@ -318,6 +318,7 @@ impl imp::LpImage {
                     imp.locked_gestured.set(None);
                 }
                 imp.configure_adjustments();
+                imp.request_tiles();
                 obj.queue_draw();
             }
         ));
@@ -426,6 +427,7 @@ impl imp::LpImage {
                     imp.locked_gestured.set(None);
                 }
                 imp.configure_adjustments();
+                imp.request_tiles();
                 obj.queue_draw();
             }
         ));

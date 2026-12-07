@@ -667,6 +667,38 @@ mod imp {
                 })),
             ));
 
+            // Ctrl+Enter applies live WYSIWYG text even if focus moved to a
+            // text-bar style button or the canvas while dragging text.
+            for key in [gdk::Key::Return, gdk::Key::KP_Enter] {
+                self.shortcut_controller.add_shortcut(gtk::Shortcut::new(
+                    Some(gtk::KeyvalTrigger::new(key, gdk::ModifierType::CONTROL_MASK)),
+                    Some(gtk::CallbackAction::new(|widget, _| {
+                        let Some(window) = widget.downcast_ref::<super::LpEditWindow>() else {
+                            return glib::Propagation::Proceed;
+                        };
+                        if window
+                            .root()
+                            .and_then(|r| RootExt::focus(&r))
+                            .is_some_and(|f| f.ancestor(gtk::Popover::static_type()).is_some())
+                            || window
+                                .try_window()
+                                .is_some_and(|w| w.visible_dialog().is_some())
+                        {
+                            return glib::Propagation::Proceed;
+                        }
+                        let imp = window.imp();
+                        if !imp.filter_busy.get()
+                            && !imp.is_saving.get()
+                            && imp.draw_canvas.is_text_editing()
+                        {
+                            imp.commit_text_editor();
+                            return glib::Propagation::Stop;
+                        }
+                        glib::Propagation::Proceed
+                    })),
+                ));
+            }
+
             type ShortcutCallback = Box<
                 dyn Fn(&super::LpEditWindow, Option<&glib::Variant>) -> glib::Propagation + 'static,
             >;

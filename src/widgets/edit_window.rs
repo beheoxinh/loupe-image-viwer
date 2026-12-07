@@ -1696,6 +1696,16 @@ mod imp {
             self.update_draw_buttons();
         }
 
+        fn set_clipboard_texture(&self, texture: &gdk::Texture) -> bool {
+            let provider = gdk::ContentProvider::for_value(&texture.to_value());
+            if let Err(err) = self.obj().clipboard().set_content(Some(&provider)) {
+                tracing::error!("Failed to copy image to clipboard: {err}");
+                false
+            } else {
+                true
+            }
+        }
+
         /// Put the current drawing (or the selection when one exists) on the
         /// system clipboard as a `gdk::Texture` without eager PNG encoding.
         pub fn copy_to_clipboard(&self) {
@@ -1703,12 +1713,12 @@ mod imp {
                 return;
             };
 
-            let provider = gdk::ContentProvider::for_value(&texture.to_value());
-            let _ = self.obj().clipboard().set_content(Some(&provider));
-            self.obj().window_show_toast(
-                &gettext("Image copied to clipboard"),
-                adw::ToastPriority::Normal,
-            );
+            if self.set_clipboard_texture(&texture) {
+                self.obj().window_show_toast(
+                    &gettext("Image copied to clipboard"),
+                    adw::ToastPriority::Normal,
+                );
+            }
         }
 
         /// Cut the selection to the clipboard, clearing it from the canvas.
@@ -1720,14 +1730,14 @@ mod imp {
                 return;
             };
 
-            self.draw_canvas.delete_selection();
-            let provider = gdk::ContentProvider::for_value(&texture.to_value());
-            let _ = self.obj().clipboard().set_content(Some(&provider));
-            self.obj().window_show_toast(
-                &gettext("Image cut to clipboard"),
-                adw::ToastPriority::Normal,
-            );
-            self.update_draw_buttons();
+            if self.set_clipboard_texture(&texture) {
+                self.draw_canvas.delete_selection();
+                self.obj().window_show_toast(
+                    &gettext("Image cut to clipboard"),
+                    adw::ToastPriority::Normal,
+                );
+                self.update_draw_buttons();
+            }
         }
 
         /// Paste the clipboard texture into the canvas, scaled down to fit when

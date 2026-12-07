@@ -2145,9 +2145,10 @@ impl LpDrawCanvas {
         self.cropped_png(selection)
     }
 
-    /// Copy the selection (or whole image) directly as a `gdk::MemoryTexture`
-    /// without encoding to PNG.
-    pub fn cropped_texture(&self) -> Option<gdk::MemoryTexture> {
+    /// Copy the selection (or whole image) directly as a `gdk::Texture`
+    /// without encoding to PNG. Upcasts `MemoryTexture` to `gdk::Texture` so
+    /// `GdkContentProvider` advertises standard image MIME serializers (`image/png`, etc.).
+    pub fn cropped_texture(&self) -> Option<gdk::Texture> {
         self.commit_active_text();
         self.commit_floating_selection();
         let selection = self.selection().or_else(|| {
@@ -2160,7 +2161,7 @@ impl LpDrawCanvas {
             .as_mut()
             .map(|f| (&mut f.surface, f.current_pos));
         let mut cropped = render_cropped_surface(surface_slot.as_mut(), float, selection)?;
-        build_memory_texture_from_surface(&mut cropped)
+        build_memory_texture_from_surface(&mut cropped).map(Cast::upcast)
     }
 
     /// Paste a `gdk::Texture` directly into the canvas without PNG round-trip.
@@ -5990,7 +5991,14 @@ mod tests {
         assert!(canvas.flip_vertical());
         assert!(canvas.crop_to_selection());
         let tex = canvas.cropped_texture().expect("cropped_texture");
-        assert!(canvas.paste_texture(tex.upcast_ref()));
+        let provider = gdk::ContentProvider::for_value(&tex.to_value());
+        let serialized = provider.formats().union_serialize_mime_types();
+        assert!(serialized.contain_mime_type("image/png"));
+        assert!(serialized.contain_mime_type("image/jpeg"));
+        assert!(serialized.contain_mime_type("image/bmp"));
+        assert!(canvas.clipboard().set_content(Some(&provider)).is_ok());
+        assert!(canvas.clipboard().formats().contain_mime_type("image/png"));
+        assert!(canvas.paste_texture(&tex));
 
         // Snapshot render test.
         let snapshot = gtk::Snapshot::new();

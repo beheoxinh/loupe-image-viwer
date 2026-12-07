@@ -462,20 +462,19 @@ impl LpPrint {
         parent: gtk::Window,
         print_setup: Option<gtk::PrintSetup>,
     ) {
+        Self::show_print_dialog_with_preview(image, None, parent, print_setup);
+    }
+
+    fn show_print_dialog_with_preview(
+        image: LpImage,
+        preview_image: Option<LpImage>,
+        parent: gtk::Window,
+        print_setup: Option<gtk::PrintSetup>,
+    ) {
         let Some(file) = image.file() else {
             tracing::error!("Tried to print LpImage without GFile");
             return;
         };
-
-        let preview_image = LpImage::new_still();
-        preview_image.set_fixed_background_color(Some(gdk::RGBA::new(0.94, 0.94, 0.94, 1.)));
-        glib::spawn_future_local(glib::clone!(
-            #[strong]
-            preview_image,
-            #[strong]
-            file,
-            async move { preview_image.load(&file).await }
-        ));
 
         let print_dialog = gtk::PrintDialog::builder()
             .accept_label(gettext("Continue…"))
@@ -513,7 +512,36 @@ impl LpPrint {
                 Ok(print_setup) => print_setup,
             };
 
-            Self::new(image, preview_image, parent, print_dialog, print_setup);
+            let (preview_image, needs_load) = match preview_image {
+                Some(existing)
+                    if existing.file().is_some_and(|f| f.equal(&file)) && !existing.is_error() =>
+                {
+                    (existing, false)
+                }
+                _ => {
+                    let img = LpImage::new_still();
+                    img.set_fixed_background_color(Some(gdk::RGBA::new(0.94, 0.94, 0.94, 1.)));
+                    (img, true)
+                }
+            };
+
+            Self::new(
+                image,
+                preview_image.clone(),
+                parent,
+                print_dialog,
+                print_setup,
+            );
+
+            if needs_load {
+                glib::spawn_future_local(glib::clone!(
+                    #[weak]
+                    preview_image,
+                    #[strong]
+                    file,
+                    async move { preview_image.load(&file).await }
+                ));
+            }
         });
     }
 
@@ -941,8 +969,15 @@ impl LpPrint {
 
     /// Go back to print dialog from image layout
     fn back(&self) {
+        let preview_image = self.preview_image();
+        preview_image.unparent();
         self.close();
-        Self::show_print_dialog(self.image(), self.parent_window(), Some(self.print_setup()));
+        Self::show_print_dialog_with_preview(
+            self.image(),
+            Some(preview_image),
+            self.parent_window(),
+            Some(self.print_setup()),
+        );
     }
 
     /// Initialize actual print operation
@@ -984,6 +1019,9 @@ impl LpPrint {
     /// Draw PDF for printing
     async fn draw_page(&self, output_stream: gio::OutputStream) -> anyhow::Result<()> {
         const MAX_SURFACE_DIM: i32 = 32767;
+        const MAX_PRINT_DPI: f64 = 600.0;
+        const MAX_PRINT_DIM: f64 = 8192.0;
+        const MAX_PRINT_PIXELS: f64 = 64_000_000.0;
 
         tracing::debug!("Drawing image to print");
         let image = self.image();
@@ -1015,8 +1053,11 @@ impl LpPrint {
             if !texture_scale.is_finite() || texture_scale <= 0.0 {
                 anyhow::bail!("Invalid print scale: {texture_scale}");
             }
-            let max_scale =
-                (MAX_SURFACE_DIM as f64 / raw_width as f64).min(MAX_SURFACE_DIM as f64 / raw_height as f64);
+            let dpi_cap = (MAX_PRINT_DPI / self.dpi()).min(1.0);
+            let dim_cap =
+                (MAX_PRINT_DIM / raw_width as f64).min(MAX_PRINT_DIM / raw_height as f64);
+            let area_cap = (MAX_PRINT_PIXELS / (raw_width as f64 * raw_height as f64)).sqrt();
+            let max_scale = (texture_scale * dpi_cap).min(dim_cap).min(area_cap);
             texture_scale = texture_scale.min(max_scale);
 
             image
@@ -1025,14 +1066,18 @@ impl LpPrint {
         };
 
         let (image_surface, surface_width, surface_height) = {
+            let width = texture.width();
+            let height = texture.height();
             let mut downloader = gdk::TextureDownloader::new(&texture);
             downloader.set_format(gdk::MemoryFormat::B8g8r8a8Premultiplied);
 
-            let (data, stride) = downloader.download_bytes();
-            let data = data.to_vec();
+            let (bytes, stride) = downloader.download_bytes();
+            drop(downloader);
+            drop(texture);
 
-            let width = texture.width();
-            let height = texture.height();
+            let data = bytes.to_vec();
+            drop(bytes);
+
             if !(1..=MAX_SURFACE_DIM).contains(&width) || !(1..=MAX_SURFACE_DIM).contains(&height) {
                 anyhow::bail!("Invalid rendered print surface dimensions: {width}x{height}");
             }
@@ -1070,7 +1115,9 @@ impl LpPrint {
         let margin_left = self.effective_margin_left();
         let margin_top = self.effective_margin_top();
 
-        if user_width > MAX_SURFACE_DIM as f64 || user_height > MAX_SURFACE_DIM as f64 {
+        if (surface_width as f64 - user_width).abs() > 0.5
+            || (surface_height as f64 - user_height).abs() > 0.5
+        {
             cairo_context.translate(margin_left, margin_top);
             cairo_context.scale(
                 user_width / surface_width as f64,

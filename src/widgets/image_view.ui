@@ -26,6 +26,16 @@
                 <property name="tooltip-text" translatable="yes">Previous Image</property>
                 <style>
                   <class name="flat" />
+                  <class name="circular" />
+                </style>
+              </object>
+            </child>
+            <child>
+              <object class="GtkLabel" id="image_counter_label">
+                <property name="valign">center</property>
+                <property name="visible">False</property>
+                <style>
+                  <class name="hud-counter" />
                 </style>
               </object>
             </child>
@@ -36,6 +46,37 @@
                 <property name="tooltip-text" translatable="yes">Next Image</property>
                 <style>
                   <class name="flat" />
+                  <class name="circular" />
+                </style>
+              </object>
+            </child>
+            <child>
+              <object class="GtkSeparator">
+                <property name="orientation">vertical</property>
+                <style>
+                  <class name="hud-separator" />
+                </style>
+              </object>
+            </child>
+            <child>
+              <object class="GtkButton">
+                <property name="icon-name">object-rotate-left-symbolic</property>
+                <property name="action-name">win.rotate-ccw</property>
+                <property name="tooltip-text" translatable="yes">Rotate Left</property>
+                <style>
+                  <class name="flat" />
+                  <class name="circular" />
+                </style>
+              </object>
+            </child>
+            <child>
+              <object class="GtkButton">
+                <property name="icon-name">object-rotate-right-symbolic</property>
+                <property name="action-name">win.rotate-cw</property>
+                <property name="tooltip-text" translatable="yes">Rotate Right</property>
+                <style>
+                  <class name="flat" />
+                  <class name="circular" />
                 </style>
               </object>
             </child>
@@ -66,6 +107,7 @@
                         <property name="tooltip-text" translatable="yes">Zoom Out</property>
                         <style>
                           <class name="flat" />
+                          <class name="circular" />
                         </style>
                       </object>
                     </child>
@@ -77,6 +119,7 @@
                         <property name="tooltip-text" translatable="yes">Zoom In</property>
                         <style>
                           <class name="flat" />
+                          <class name="circular" />
                         </style>
                       </object>
                     </child>
@@ -92,6 +135,7 @@
                 <property name="tooltip-text" translatable="yes">Toggle Zoom</property>
                 <style>
                   <class name="flat" />
+                  <class name="circular" />
                 </style>
               </object>
             </child>
@@ -99,10 +143,26 @@
               <object class="GtkMenuButton" id="zoom_menu_button">
                 <property name="tooltip-text" translatable="yes">Zoom to Specific Level</property>
                 <property name="direction">up</property>
-                <property name="icon-name">pan-down-symbolic</property>
                 <style>
                   <class name="flat" />
+                  <class name="hud-zoom-btn" />
                 </style>
+                <property name="child">
+                  <object class="GtkBox">
+                    <property name="spacing">4</property>
+                    <property name="valign">center</property>
+                    <child>
+                      <object class="GtkLabel" id="zoom_percent_label">
+                        <property name="label" translatable="yes">Fit</property>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkImage">
+                        <property name="icon-name">pan-down-symbolic</property>
+                      </object>
+                    </child>
+                  </object>
+                </property>
                 <property name="popover">
                   <!--
                     Use manual implementation instead of GtkPopoverMenu because:

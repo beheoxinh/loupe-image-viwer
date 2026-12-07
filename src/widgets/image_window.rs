@@ -68,6 +68,8 @@ mod imp {
         #[template_child]
         pub(super) headerbar: TemplateChild<adw::HeaderBar>,
         #[template_child]
+        pub(super) header_title: TemplateChild<adw::WindowTitle>,
+        #[template_child]
         pub(super) headerbar_events: TemplateChild<gtk::EventControllerMotion>,
 
         #[template_child]
@@ -112,8 +114,11 @@ mod imp {
         pub(super) show_controls_animation: OnceCell<adw::TimedAnimation>,
         pub(super) hide_controls_animation: OnceCell<adw::TimedAnimation>,
         pub(super) hide_controls_timeout: RefCell<Option<glib::SourceId>>,
+        pub(super) last_motion_time: Cell<i64>,
+        pub(super) cursor_hidden: Cell<bool>,
 
-        pub(super) window_signals: OnceCell<glib::SignalGroup>,
+        pub(super) window_handlers:
+            RefCell<Option<(glib::WeakRef<LpWindow>, Vec<glib::SignalHandlerId>)>>,
         pub(super) actions_disabled_while_unmapped: Cell<bool>,
         pub(super) pick_file_busy: Cell<bool>,
         pub(super) external_editor_busy: Cell<bool>,
@@ -192,6 +197,20 @@ mod imp {
                 move |_| obj.on_current_page_changed()
             ));
 
+            self.image_view.connect_local(
+                "model-changed",
+                false,
+                glib::clone!(
+                    #[weak]
+                    obj,
+                    #[upgrade_or_default]
+                    move |_| {
+                        obj.update_title();
+                        None
+                    }
+                ),
+            );
+
             self.motion_controller.connect_motion(glib::clone!(
                 #[weak]
                 obj,
@@ -267,6 +286,7 @@ mod imp {
                     obj,
                     move |_: &LpImage, _: &glib::ParamSpec| {
                         obj.image_size_available();
+                        obj.update_title();
                     }
                 ),
             );
@@ -348,42 +368,6 @@ mod imp {
                     }
                 ));
 
-            let window_signals = glib::SignalGroup::new::<LpWindow>();
-            window_signals.connect_closure(
-                "notify::fullscreened",
-                false,
-                glib::closure_local!(
-                    #[watch]
-                    obj,
-                    move |_: &LpWindow, _: &glib::ParamSpec| {
-                        obj.on_fullscreen_changed();
-                    }
-                ),
-            );
-            window_signals.connect_closure(
-                "notify::visible-dialog",
-                false,
-                glib::closure_local!(
-                    #[watch]
-                    obj,
-                    move |_: &LpWindow, _: &glib::ParamSpec| {
-                        obj.update_accel_status();
-                    }
-                ),
-            );
-            window_signals.connect_closure(
-                "notify::is-active",
-                false,
-                glib::closure_local!(
-                    #[watch]
-                    obj,
-                    move |_: &LpWindow, _: &glib::ParamSpec| {
-                        obj.update_accel_status();
-                    }
-                ),
-            );
-            let _ = self.window_signals.set(window_signals);
-
             obj.connect_unmap(|win| win.update_accel_status());
             obj.connect_map(|win| win.update_accel_status());
 
@@ -451,8 +435,6 @@ mod imp {
                     true
                 }
             ));
-
-            obj.on_current_page_changed();
         }
 
         fn dispose(&self) {
@@ -467,9 +449,7 @@ mod imp {
                 anim.pause();
                 anim.set_target(&adw::CallbackAnimationTarget::new(|_| {}));
             }
-            if let Some(signals) = self.window_signals.get() {
-                signals.set_target(None::<&LpWindow>);
-            }
+            self.obj().disconnect_window_handlers();
         }
     }
 
@@ -483,18 +463,36 @@ mod imp {
             self.parent_root();
 
             let obj = self.obj();
-            if let Some(signals) = self.window_signals.get() {
-                signals.set_target(obj.try_window().as_ref());
+            obj.disconnect_window_handlers();
+
+            if let Some(window) = obj.try_window() {
+                let handlers = vec![
+                    window.connect_fullscreened_notify(glib::clone!(
+                        #[weak]
+                        obj,
+                        move |_| obj.on_fullscreen_changed()
+                    )),
+                    window.connect_visible_dialog_notify(glib::clone!(
+                        #[weak]
+                        obj,
+                        move |_| obj.update_accel_status()
+                    )),
+                    window.connect_is_active_notify(glib::clone!(
+                        #[weak]
+                        obj,
+                        move |_| obj.update_accel_status()
+                    )),
+                ];
+                *self.window_handlers.borrow_mut() = Some((window.downgrade(), handlers));
             }
 
+            obj.on_current_page_changed();
             obj.on_fullscreen_changed();
             obj.update_accel_status();
         }
 
         fn unroot(&self) {
-            if let Some(signals) = self.window_signals.get() {
-                signals.set_target(None::<&LpWindow>);
-            }
+            self.obj().disconnect_window_handlers();
             self.parent_unroot();
         }
     }
@@ -754,10 +752,35 @@ impl LpImageWindow {
             return;
         }
 
-        let Some(app_info) = gio::AppInfo::all()
-            .into_iter()
-            .find(|app| app.id().is_some_and(|id| id.as_str() == app_id.as_str()))
-        else {
+        let app_info = if let Some(desktop_info) = gio_unix::DesktopAppInfo::new(&app_id) {
+            Some(desktop_info.upcast::<gio::AppInfo>())
+        } else {
+            let app_id_owned = app_id.to_string();
+            let found = gio::spawn_blocking(move || {
+                gio::AppInfo::all()
+                    .into_iter()
+                    .find(|app| app.id().is_some_and(|id| id.as_str() == app_id_owned))
+                    .map(|app| {
+                        app.downcast_ref::<gio_unix::DesktopAppInfo>()
+                            .and_then(|d| d.filename())
+                    })
+            })
+            .await
+            .ok()
+            .flatten();
+
+            match found {
+                Some(Some(filename)) => {
+                    gio_unix::DesktopAppInfo::from_filename(filename).map(|d| d.upcast())
+                }
+                Some(None) => gio::AppInfo::all()
+                    .into_iter()
+                    .find(|app| app.id().is_some_and(|id| id.as_str() == app_id.as_str())),
+                None => None,
+            }
+        };
+
+        let Some(app_info) = app_info else {
             tracing::error!("Could not find external editor: {}", app_id);
             self.window_show_toast(
                 &gettext("The configured image editor is not available"),
@@ -1172,14 +1195,44 @@ impl LpImageWindow {
     }
 
     pub fn update_title(&self) {
-        let title = self
-            .imp()
-            .image_view
-            .current_image()
+        let imp = self.imp();
+        let image = imp.image_view.current_image();
+
+        let title = image
+            .as_ref()
             .and_then(|x| x.metadata().file_name())
             .unwrap_or_else(|| gettext("Image Viewer"));
 
-        self.window_inspect(|x| x.set_title(Some(&title)));
+        let subtitle = if let Some(image) = image.as_ref() {
+            let mut parts = Vec::new();
+            let (w, h) = image.image_size();
+            if w > 0 && h > 0 {
+                parts.push(format!("{w} × {h}"));
+            }
+            if let Some(file_size) = image.metadata().file_size() {
+                parts.push(file_size);
+            }
+            if let Some((idx, total)) = imp.image_view.current_index_and_total()
+                && total > 0
+            {
+                parts.push(format!("{} / {}", idx + 1, total));
+            }
+            parts.join(" • ")
+        } else {
+            String::new()
+        };
+
+        if imp.header_title.title().as_str() != title {
+            imp.header_title.set_title(&title);
+        }
+        if imp.header_title.subtitle().as_str() != subtitle {
+            imp.header_title.set_subtitle(&subtitle);
+        }
+        self.window_inspect(|x| {
+            if x.title().as_deref() != Some(title.as_str()) {
+                x.set_title(Some(&title));
+            }
+        });
     }
 
     pub fn image_size_available(&self) {
@@ -1234,7 +1287,9 @@ impl LpImageWindow {
         self.update_headerbar_style();
 
         if !is_fullscreen {
-            self.set_cursor(None);
+            if self.imp().cursor_hidden.replace(false) {
+                self.set_cursor(None);
+            }
             self.show_controls();
         }
         self.schedule_hide_controls();
@@ -1250,6 +1305,16 @@ impl LpImageWindow {
     fn is_content_extended_to_top(&self) -> bool {
         self.try_window().is_some_and(|w| w.is_fullscreen())
             && !self.imp().properties_button.is_active()
+    }
+
+    fn disconnect_window_handlers(&self) {
+        if let Some((weak_win, handlers)) = self.imp().window_handlers.borrow_mut().take()
+            && let Some(window) = weak_win.upgrade()
+        {
+            for handler in handlers {
+                window.disconnect(handler);
+            }
+        }
     }
 
     fn update_accel_status(&self) {
@@ -1273,7 +1338,6 @@ impl LpImageWindow {
             }
             self.imp().actions_disabled_while_unmapped.set(true);
         } else if self.imp().actions_disabled_while_unmapped.replace(false) {
-            self.update_image_actions_status();
             self.on_current_page_changed();
         }
 

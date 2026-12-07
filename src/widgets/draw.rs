@@ -22,7 +22,7 @@
 //! regardless of the zoom level used for displaying the image.
 
 use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use adw::prelude::*;
@@ -52,13 +52,51 @@ pub enum DrawTool {
     Move,
 }
 
-#[derive(Clone)]
 struct FloatingSelection {
     surface: cairo::ImageSurface,
     start_pos: (f64, f64),
     current_pos: (f64, f64),
     width: f64,
     height: f64,
+    src_undo: UndoSnapshot,
+    orig_selection: Option<(f64, f64, f64, f64)>,
+}
+
+const STROKE_TILE_SIZE: i32 = 256;
+
+struct StrokeTileOverlay {
+    tiles: HashMap<(i32, i32), cairo::ImageSurface>,
+    dirty_rect: Option<(i32, i32, i32, i32)>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct TextLayoutKey {
+    text_version: u64,
+    is_placeholder: bool,
+    family: String,
+    font_size_bits: u64,
+    bold: bool,
+    italic: bool,
+    wrap: bool,
+    wrap_width_bits: u64,
+}
+
+struct CachedTextLayout {
+    key: TextLayoutKey,
+    layout: pango::Layout,
+    rel_bounds: (f64, f64, f64, f64),
+}
+
+#[derive(Clone, Debug)]
+struct ActiveText {
+    x: f64,
+    y: f64,
+    text: String,
+    family: String,
+    font_size: f64,
+    bold: bool,
+    italic: bool,
+    wrap: bool,
 }
 
 impl DrawTool {
@@ -179,16 +217,28 @@ enum UndoPixels {
     Snapshot(UndoSnapshot),
     /// Pieces of the surface that were painted over during a single drag.
     Segments(Vec<UndoSnapshot>),
-    /// Full-surface snapshot with dimensions, used for resize/rotate/crop.
+    /// Source and destination rectangles for a Move tool operation.
+    MovePair {
+        src: UndoSnapshot,
+        dst: UndoSnapshot,
+    },
+    /// Full-surface snapshot with dimensions, used for crop.
     Full {
         width: i32,
         height: i32,
         data: Vec<u8>,
     },
+    /// Zero-byte lossless horizontal flip.
+    FlipH,
+    /// Zero-byte lossless vertical flip.
+    FlipV,
+    /// Zero-byte lossless 90-degree rotation.
+    Rotate90 { clockwise: bool },
 }
 
 /// A rectangular piece of a surface, kept as a flat buffer of `width * 4`
 /// bytes per row.
+#[derive(Clone)]
 struct UndoSnapshot {
     x0: usize,
     y0: usize,
@@ -239,13 +289,22 @@ impl UndoSnapshot {
         let Some(row_bytes) = width.checked_mul(4) else {
             return empty;
         };
+        let Some(total_bytes) = row_bytes.checked_mul(height) else {
+            return empty;
+        };
         if surface_stride < row_bytes {
             return empty;
         }
+        let Some(required_bytes) = y1.checked_mul(surface_stride) else {
+            return empty;
+        };
 
         let Ok(source) = surface.data() else {
             return empty;
         };
+        if source.len() < required_bytes {
+            return empty;
+        }
 
         // Scan before allocating so fully transparent regions cost zero heap memory.
         let mut is_transparent = true;
@@ -263,7 +322,7 @@ impl UndoSnapshot {
         let data = if is_transparent {
             None
         } else {
-            let mut buf = Vec::with_capacity(row_bytes * height);
+            let mut buf = Vec::with_capacity(total_bytes);
             for row in y0..y1 {
                 let start = row * surface_stride + x0 * 4;
                 buf.extend_from_slice(&source[start..start + row_bytes]);
@@ -397,6 +456,19 @@ impl UndoPixels {
                     (true, false)
                 }
             }
+            UndoPixels::Rotate90 { clockwise } => {
+                let Some(surface) = surface_slot.as_mut() else {
+                    return (false, false);
+                };
+                let old_w = surface.width();
+                let old_h = surface.height();
+                let Some(rotated) = rotate_surface_90(surface, *clockwise) else {
+                    return (false, false);
+                };
+                let dims_changed = rotated.width() != old_w || rotated.height() != old_h;
+                *surface = rotated;
+                (true, dims_changed)
+            }
             _ => {
                 let Some(surface) = surface_slot.as_mut() else {
                     return (false, false);
@@ -426,6 +498,23 @@ impl UndoPixels {
                     .iter()
                     .rev()
                     .all(|snapshot| restore_snapshot(surface, snapshot))
+            }
+            UndoPixels::MovePair { src, dst } => {
+                // Restore `dst` first, then `src`, so overlapping regions return
+                // to `src`'s original pixels.
+                restore_snapshot(surface, dst) && restore_snapshot(surface, src)
+            }
+            UndoPixels::FlipH => flip_surface_horizontal(surface),
+            UndoPixels::FlipV => flip_surface_vertical(surface),
+            UndoPixels::Rotate90 { clockwise } => {
+                let Some(rotated) = rotate_surface_90(surface, *clockwise) else {
+                    return false;
+                };
+                if rotated.width() != surface.width() || rotated.height() != surface.height() {
+                    return false;
+                }
+                *surface = rotated;
+                true
             }
             UndoPixels::Full {
                 width,
@@ -488,11 +577,25 @@ impl UndoPixels {
                     .map(|snapshot| capture(surface, snapshot))
                     .collect(),
             )),
+            UndoPixels::MovePair { src, dst } => {
+                // Capture dst then src from the pre-restore surface so redo restores cleanly even when overlapping.
+                let cur_dst = capture(surface, dst);
+                let cur_src = capture(surface, src);
+                Some(UndoPixels::MovePair {
+                    src: cur_src,
+                    dst: cur_dst,
+                })
+            }
             UndoPixels::Full { .. } => UndoPixels::capture_full(surface),
+            UndoPixels::FlipH => Some(UndoPixels::FlipH),
+            UndoPixels::FlipV => Some(UndoPixels::FlipV),
+            UndoPixels::Rotate90 { clockwise } => Some(UndoPixels::Rotate90 {
+                clockwise: !*clockwise,
+            }),
         }
     }
 
-    fn pixels(&self) -> u64 {
+    fn byte_len(&self) -> u64 {
         let captured = |snapshot: &UndoSnapshot| {
             snapshot.data.as_ref().map_or(0, |data| data.len() as u64)
         };
@@ -500,7 +603,9 @@ impl UndoPixels {
         match self {
             UndoPixels::Snapshot(snapshot) => captured(snapshot),
             UndoPixels::Segments(segments) => segments.iter().map(captured).sum(),
+            UndoPixels::MovePair { src, dst } => captured(src) + captured(dst),
             UndoPixels::Full { data, .. } => data.len() as u64,
+            UndoPixels::FlipH | UndoPixels::FlipV | UndoPixels::Rotate90 { .. } => 0,
         }
     }
 }
@@ -631,7 +736,7 @@ impl UndoHistory {
                 || self
                     .undo_stack
                     .iter()
-                    .map(|entry| entry.pixels.pixels())
+                    .map(|entry| entry.pixels.byte_len())
                     .sum::<u64>()
                     > MAX_UNDO_BYTES as u64)
         {
@@ -743,9 +848,9 @@ mod imp {
         pub(super) history: RefCell<UndoHistory>,
         pub(super) preview: RefCell<Option<Preview>>,
         pub(super) stroke: RefCell<Option<Stroke>>,
-        pub(super) stroke_overlay: RefCell<Option<cairo::ImageSurface>>,
+        pub(super) stroke_tiles: RefCell<Option<StrokeTileOverlay>>,
         pub(super) stroke_overlay_alpha: Cell<f64>,
-        pub(super) stroke_overlay_bounds: Cell<Option<(f64, f64, f64, f64)>>,
+        pub(super) stroke_overlay_grouped: Cell<bool>,
         pub(super) tool: Cell<DrawTool>,
         pub(super) color: RefCell<gdk::RGBA>,
         pub(super) line_width: Cell<f64>,
@@ -761,12 +866,16 @@ mod imp {
         pub(super) stroke_undo: RefCell<Vec<UndoSnapshot>>,
         /// Deferred Move lift `(x0, y0, w, h)` waiting for actual pointer motion.
         pub(super) pending_move: Cell<Option<(f64, f64, i32, i32)>>,
-        /// Whether the active floating Move operation pushed an undo entry.
-        pub(super) move_undo_pushed: Cell<bool>,
         /// Floating selection lifted from the canvas for moving.
         pub(super) floating_selection: RefCell<Option<FloatingSelection>>,
-        /// Active text input popover weak reference.
-        pub(super) active_popover: RefCell<Option<glib::WeakRef<gtk::Popover>>>,
+        /// Live on-canvas active text edit state.
+        pub(super) active_text: RefCell<Option<ActiveText>>,
+        pub(super) text_version: Cell<u64>,
+        pub(super) cached_text_layout: RefCell<Option<CachedTextLayout>>,
+        /// Starting `(x, y)` in image coords while dragging the active text box.
+        pub(super) text_drag_start: Cell<Option<(f64, f64)>>,
+        /// Default text styling `(family, font_size, bold, italic, wrap)`.
+        pub(super) text_style_defaults: RefCell<(String, f64, bool, bool, bool)>,
         /// Zoom multiplier (1.0 = best fit, up to 50.0).
         pub(super) zoom: Cell<f64>,
         /// Pan offset in display pixels.
@@ -791,9 +900,9 @@ mod imp {
                 history: RefCell::new(UndoHistory::default()),
                 preview: RefCell::new(None),
                 stroke: RefCell::new(None),
-                stroke_overlay: RefCell::new(None),
+                stroke_tiles: RefCell::new(None),
                 stroke_overlay_alpha: Cell::new(1.0),
-                stroke_overlay_bounds: Cell::new(None),
+                stroke_overlay_grouped: Cell::new(false),
                 tool: Cell::new(DrawTool::default()),
                 color: RefCell::new(gdk::RGBA::new(1., 0., 0., 1.)),
                 line_width: Cell::new(4.),
@@ -803,9 +912,12 @@ mod imp {
                 suppress_click: Cell::new(false),
                 stroke_undo: RefCell::new(Vec::new()),
                 pending_move: Cell::new(None),
-                move_undo_pushed: Cell::new(false),
                 floating_selection: RefCell::new(None),
-                active_popover: RefCell::new(None),
+                active_text: RefCell::new(None),
+                text_version: Cell::new(0),
+                cached_text_layout: RefCell::new(None),
+                text_drag_start: Cell::new(None),
+                text_style_defaults: RefCell::new(("Sans".to_string(), 24.0, false, false, true)),
                 zoom: Cell::new(1.0),
                 pan: Cell::new((0.0, 0.0)),
                 pan_drag_start: Cell::new((0.0, 0.0)),
@@ -985,10 +1097,21 @@ mod imp {
         }
 
         fn dispose(&self) {
-            self.close_active_popover();
+            self.obj().cancel_active_text();
             while let Some(child) = self.obj().first_child() {
                 child.unparent();
             }
+            *self.surface.borrow_mut() = None;
+            *self.cached_texture.borrow_mut() = None;
+            *self.history.borrow_mut() = UndoHistory::default();
+            *self.floating_selection.borrow_mut() = None;
+            *self.stroke_tiles.borrow_mut() = None;
+            {
+                let mut undo = self.stroke_undo.borrow_mut();
+                undo.clear();
+                undo.shrink_to_fit();
+            }
+            *self.cached_text_layout.borrow_mut() = None;
         }
 
         fn signals() -> &'static [glib::subclass::Signal] {
@@ -1001,6 +1124,9 @@ mod imp {
                     glib::subclass::Signal::builder("selection-changed").build(),
                     glib::subclass::Signal::builder("zoom-changed")
                         .param_types([f64::static_type()])
+                        .build(),
+                    glib::subclass::Signal::builder("text-editing-changed")
+                        .param_types([bool::static_type()])
                         .build(),
                 ]
             });
@@ -1015,21 +1141,10 @@ mod imp {
 
         fn size_allocate(&self, width: i32, height: i32, baseline: i32) {
             self.parent_size_allocate(width, height, baseline);
-            let popover = self
-                .active_popover
-                .borrow()
-                .as_ref()
-                .and_then(|weak| weak.upgrade());
-            if let Some(popover) = popover
-                && popover.is_visible()
-            {
-                popover.present();
-            }
         }
 
         fn snapshot(&self, snapshot: &gtk::Snapshot) {
             let obj = self.obj();
-            obj.set_focusable(true);
             let widget_width = obj.width() as f64;
             let widget_height = obj.height() as f64;
             if widget_width < 1. || widget_height < 1. {
@@ -1037,14 +1152,23 @@ mod imp {
             }
             let bounds = graphene::Rect::new(0., 0., widget_width as f32, widget_height as f32);
 
-            {
-                let cr = snapshot.append_cairo(&bounds);
-                draw_checkerboard(&cr, widget_width, widget_height);
-            }
+            let is_dark = adw::StyleManager::default().is_dark();
+            let backdrop = if is_dark {
+                gdk::RGBA::new(0.102, 0.102, 0.122, 1.0)
+            } else {
+                gdk::RGBA::new(0.878, 0.878, 0.902, 1.0)
+            };
+            snapshot.append_color(&backdrop, &bounds);
 
             let Some((scale, offset_x, offset_y)) = self.fit() else {
                 return;
             };
+
+            let eraser_dragging = self
+                .stroke
+                .borrow()
+                .as_ref()
+                .is_some_and(|s| s.tool == DrawTool::Eraser);
 
             let (width, height, use_gpu) = {
                 let mut surface_slot = self.surface.borrow_mut();
@@ -1058,27 +1182,10 @@ mod imp {
                 }
                 let gpu = w <= MAX_GPU_TEXTURE_SIDE && h <= MAX_GPU_TEXTURE_SIDE;
                 if gpu {
-                    if self.texture_dirty.get() || self.cached_texture.borrow().is_none() {
-                        surface.flush();
-                        let stride = surface.stride().max(0) as usize;
-                        let row_bytes = (w as usize).saturating_mul(4);
-                        let tex = if stride >= row_bytes {
-                            surface.data().ok().and_then(|data| {
-                                let required = stride.saturating_mul(h as usize);
-                                (data.len() >= required).then(|| {
-                                    let bytes = glib::Bytes::from(&*data);
-                                    gdk::MemoryTexture::new(
-                                        w,
-                                        h,
-                                        gdk::MemoryFormat::B8g8r8a8Premultiplied,
-                                        &bytes,
-                                        stride,
-                                    )
-                                })
-                            })
-                        } else {
-                            None
-                        };
+                    if eraser_dragging {
+                        *self.cached_texture.borrow_mut() = None;
+                    } else if self.texture_dirty.get() || self.cached_texture.borrow().is_none() {
+                        let tex = build_memory_texture_from_surface(surface);
                         *self.cached_texture.borrow_mut() = tex;
                         if self.cached_texture.borrow().is_some() {
                             self.texture_dirty.set(false);
@@ -1093,35 +1200,84 @@ mod imp {
 
             let image_width = width as f64;
             let image_height = height as f64;
+            let disp_width = image_width * scale;
+            let disp_height = image_height * scale;
+            let image_rect = graphene::Rect::new(
+                offset_x as f32,
+                offset_y as f32,
+                disp_width as f32,
+                disp_height as f32,
+            );
+
+            snapshot.push_clip(&bounds);
+
+            let rounded = gsk::RoundedRect::from_rect(image_rect, 0.);
+            snapshot.append_outset_shadow(
+                &rounded,
+                &gdk::RGBA::new(0., 0., 0., if is_dark { 0.45 } else { 0.22 }),
+                0.,
+                4.,
+                0.,
+                16.,
+            );
+            snapshot.append_border(
+                &rounded,
+                &[1.0; 4],
+                &[gdk::RGBA::new(0.5, 0.5, 0.55, 0.28); 4],
+            );
+
+            if let Some(clipped_checker) = image_rect.intersection(&bounds)
+                && let Some(tile_tex) = checkerboard_tile_texture(is_dark)
+            {
+                let tile_rect = graphene::Rect::new(offset_x as f32, offset_y as f32, 24.0, 24.0);
+                snapshot.push_repeat(&clipped_checker, Some(&tile_rect));
+                snapshot.append_scaled_texture(&tile_tex, gsk::ScalingFilter::Nearest, &tile_rect);
+                snapshot.pop();
+            }
 
             if use_gpu {
                 let texture = self.cached_texture.borrow().clone();
                 if let Some(texture) = texture {
-                    let image_rect = graphene::Rect::new(
-                        offset_x as f32,
-                        offset_y as f32,
-                        (image_width * scale) as f32,
-                        (image_height * scale) as f32,
-                    );
                     let filter = if scale >= 2.0 {
                         gsk::ScalingFilter::Nearest
                     } else {
                         gsk::ScalingFilter::Linear
                     };
                     snapshot.append_scaled_texture(&texture, filter, &image_rect);
-                }
-
-                let has_overlay = self.floating_selection.borrow().is_some()
-                    || self.stroke_overlay.borrow().is_some()
-                    || self.preview.borrow().is_some()
-                    || self.selection.borrow().is_some();
-
-                if has_overlay {
-                    let cr = snapshot.append_cairo(&bounds);
+                } else if eraser_dragging
+                    && let Some(visible_rect) = image_rect.intersection(&bounds)
+                {
+                    let cr = snapshot.append_cairo(&visible_rect);
                     let _ = cr.save();
                     cr.translate(offset_x, offset_y);
                     cr.scale(scale, scale);
-                    self.draw_overlays(&cr, scale);
+                    if let Some(surface) = self.surface.borrow().as_ref() {
+                        let pattern = cairo::SurfacePattern::create(surface);
+                        pattern.set_filter(if scale >= 2.0 {
+                            cairo::Filter::Nearest
+                        } else {
+                            cairo::Filter::Bilinear
+                        });
+                        let _ = cr.set_source(&pattern);
+                        let _ = cr.paint();
+                    }
+                    let _ = cr.restore();
+                }
+
+                if let Some(overlay_bounds) =
+                    self.compute_overlay_widget_bounds(&bounds, scale, offset_x, offset_y, image_width)
+                {
+                    let vis_img = (
+                        (overlay_bounds.x() as f64 - offset_x) / scale,
+                        (overlay_bounds.y() as f64 - offset_y) / scale,
+                        ((overlay_bounds.x() + overlay_bounds.width()) as f64 - offset_x) / scale,
+                        ((overlay_bounds.y() + overlay_bounds.height()) as f64 - offset_y) / scale,
+                    );
+                    let cr = snapshot.append_cairo(&overlay_bounds);
+                    let _ = cr.save();
+                    cr.translate(offset_x, offset_y);
+                    cr.scale(scale, scale);
+                    self.draw_overlays(&cr, scale, vis_img);
                     let _ = cr.restore();
                 }
             } else {
@@ -1141,9 +1297,17 @@ mod imp {
                     let _ = cr.paint();
                 }
 
-                self.draw_overlays(&cr, scale);
+                let vis_img = (
+                    -offset_x / scale,
+                    -offset_y / scale,
+                    (widget_width - offset_x) / scale,
+                    (widget_height - offset_y) / scale,
+                );
+                self.draw_overlays(&cr, scale, vis_img);
                 let _ = cr.restore();
             }
+
+            snapshot.pop();
         }
 
         fn realize(&self) {
@@ -1244,8 +1408,8 @@ impl LpDrawCanvas {
         }
         surface.mark_dirty();
 
+        self.cancel_active_text();
         let imp = self.imp();
-        imp.close_active_popover();
         imp.surface.replace(Some(surface));
         *imp.cached_texture.borrow_mut() = None;
         imp.invalidate_texture();
@@ -1253,13 +1417,12 @@ impl LpDrawCanvas {
         imp.history.borrow_mut().reset();
         imp.selection.borrow_mut().take();
         imp.pending_move.set(None);
-        imp.move_undo_pushed.set(false);
         imp.floating_selection.borrow_mut().take();
         imp.preview.borrow_mut().take();
         imp.stroke.borrow_mut().take();
         imp.stroke_undo.borrow_mut().clear();
-        imp.stroke_overlay.borrow_mut().take();
-        imp.stroke_overlay_bounds.set(None);
+        imp.stroke_tiles.borrow_mut().take();
+        imp.cached_text_layout.borrow_mut().take();
         imp.zoom.set(1.0);
         imp.pan.set((0.0, 0.0));
         imp.is_panning.set(false);
@@ -1286,13 +1449,201 @@ impl LpDrawCanvas {
             .map(|surface| (surface.width(), surface.height()))
     }
 
+    pub fn is_text_editing(&self) -> bool {
+        self.imp().active_text.borrow().is_some()
+    }
+
     pub fn has_active_text_popover(&self) -> bool {
-        self.imp()
-            .active_popover
-            .borrow()
-            .as_ref()
-            .and_then(|weak| weak.upgrade())
-            .is_some_and(|popover| popover.is_visible())
+        self.is_text_editing()
+    }
+
+    pub fn begin_text_at(&self, image_x: f64, image_y: f64) {
+        if self.is_text_editing() {
+            self.commit_active_text();
+        }
+        let Some((img_w, img_h)) = self.imp().image_size() else {
+            return;
+        };
+        let x = image_x.round().clamp(0., (img_w - 8.).max(0.));
+        let y = image_y.round().clamp(0., (img_h - 8.).max(0.));
+        let (family, font_size, bold, italic, wrap) =
+            self.imp().text_style_defaults.borrow().clone();
+        *self.imp().active_text.borrow_mut() = Some(ActiveText {
+            x,
+            y,
+            text: String::new(),
+            family,
+            font_size,
+            bold,
+            italic,
+            wrap,
+        });
+        let imp = self.imp();
+        imp.text_version.set(imp.text_version.get().wrapping_add(1));
+        imp.cached_text_layout.borrow_mut().take();
+        imp.text_drag_start.set(None);
+        self.queue_draw();
+        self.emit_by_name::<()>("text-editing-changed", &[&true]);
+    }
+
+    pub fn set_active_text_content(&self, text: &str) {
+        let changed = {
+            let mut slot = self.imp().active_text.borrow_mut();
+            let Some(at) = slot.as_mut() else {
+                return;
+            };
+            if at.text == text {
+                return;
+            }
+            at.text = text.to_string();
+            true
+        };
+        if changed {
+            let imp = self.imp();
+            imp.text_version.set(imp.text_version.get().wrapping_add(1));
+            self.queue_draw();
+        }
+    }
+
+    pub fn set_active_text_style(
+        &self,
+        family: &str,
+        font_size: f64,
+        bold: bool,
+        italic: bool,
+        wrap: bool,
+    ) {
+        let clamped_size = if font_size.is_finite() {
+            font_size.clamp(6., 400.)
+        } else {
+            24.0
+        };
+        *self.imp().text_style_defaults.borrow_mut() =
+            (family.to_string(), clamped_size, bold, italic, wrap);
+        let updated = {
+            let mut slot = self.imp().active_text.borrow_mut();
+            if let Some(at) = slot.as_mut() {
+                at.family = family.to_string();
+                at.font_size = clamped_size;
+                at.bold = bold;
+                at.italic = italic;
+                at.wrap = wrap;
+                true
+            } else {
+                false
+            }
+        };
+        if updated {
+            self.queue_draw();
+        }
+    }
+
+    pub fn active_text_style(&self) -> (String, f64, bool, bool, bool) {
+        if let Some(at) = self.imp().active_text.borrow().as_ref() {
+            (at.family.clone(), at.font_size, at.bold, at.italic, at.wrap)
+        } else {
+            self.imp().text_style_defaults.borrow().clone()
+        }
+    }
+
+    pub fn active_text_position(&self) -> Option<(f64, f64)> {
+        self.imp().active_text.borrow().as_ref().map(|at| (at.x, at.y))
+    }
+
+    pub fn nudge_active_text(&self, dx: f64, dy: f64) {
+        let (img_w, img_h) = self.imp().image_size().unwrap_or((1000., 1000.));
+        let updated = {
+            let mut slot = self.imp().active_text.borrow_mut();
+            if let Some(at) = slot.as_mut() {
+                at.x = (at.x + dx).round().clamp(-img_w * 0.5, (img_w - 8.).max(0.));
+                at.y = (at.y + dy).round().clamp(-img_h * 0.5, (img_h - 8.).max(0.));
+                true
+            } else {
+                false
+            }
+        };
+        if updated {
+            self.queue_draw();
+        }
+    }
+
+    pub fn commit_active_text(&self) -> bool {
+        let imp = self.imp();
+        let at = imp.active_text.borrow_mut().take();
+        imp.cached_text_layout.borrow_mut().take();
+        imp.text_drag_start.set(None);
+        let Some(at) = at else {
+            return false;
+        };
+        self.set_cursor_from_name(Some(tool_cursor(imp.tool.get())));
+
+        if at.text.trim().is_empty() {
+            self.queue_draw();
+            self.emit_by_name::<()>("text-editing-changed", &[&false]);
+            return false;
+        }
+
+        let Some((image_width, _)) = imp.image_size() else {
+            self.queue_draw();
+            self.emit_by_name::<()>("text-editing-changed", &[&false]);
+            return false;
+        };
+        let layout = self.create_pango_layout(None);
+        let (rel_min_x, rel_min_y, rel_max_x, rel_max_y) =
+            configure_text_layout(&layout, &at, &at.text, image_width);
+        let min_x = at.x + rel_min_x;
+        let min_y = at.y + rel_min_y;
+        let max_x = (at.x + rel_max_x).max(min_x + 1.);
+        let max_y = (at.y + rel_max_y).max(min_y + 1.);
+        let dirty = Dirty::Rect(min_x, min_y, max_x, max_y);
+
+        imp.push_undo(dirty);
+
+        {
+            let mut slot = imp.surface.borrow_mut();
+            let Some(surface) = slot.as_mut() else {
+                imp.history.borrow_mut().discard_last();
+                self.queue_draw();
+                self.emit_by_name::<()>("text-editing-changed", &[&false]);
+                return false;
+            };
+            let Ok(cr) = cairo::Context::new(&*surface) else {
+                imp.history.borrow_mut().discard_last();
+                self.queue_draw();
+                self.emit_by_name::<()>("text-editing-changed", &[&false]);
+                return false;
+            };
+
+            if let Some(sel) = *imp.selection.borrow() {
+                let (sx0, sy0, sx1, sy1) = normalized_selection(sel);
+                cr.rectangle(sx0, sy0, sx1 - sx0, sy1 - sy0);
+                cr.clip();
+            }
+
+            let [red, green, blue, alpha] = imp.surface_color();
+            cr.set_source_rgba(red, green, blue, alpha);
+            cr.move_to(at.x, at.y);
+            pangocairo::functions::show_layout(&cr, &layout);
+            drop(cr);
+            surface.flush();
+        }
+
+        imp.invalidate_texture();
+        imp.mark_changed();
+        self.emit_by_name::<()>("text-editing-changed", &[&false]);
+        true
+    }
+
+    pub fn cancel_active_text(&self) {
+        let imp = self.imp();
+        let had = imp.active_text.borrow_mut().take().is_some();
+        imp.cached_text_layout.borrow_mut().take();
+        imp.text_drag_start.set(None);
+        if had {
+            self.set_cursor_from_name(Some(tool_cursor(imp.tool.get())));
+            self.queue_draw();
+            self.emit_by_name::<()>("text-editing-changed", &[&false]);
+        }
     }
 
     pub fn set_tool(&self, tool: DrawTool) {
@@ -1300,17 +1651,11 @@ impl LpDrawCanvas {
             self.commit_floating_selection();
         }
         if tool != DrawTool::Text {
-            self.imp().close_active_popover();
+            self.commit_active_text();
         }
         self.imp().abort_active_drawing();
         self.imp().tool.set(tool);
-        let cursor = match tool {
-            DrawTool::Text => "text",
-            DrawTool::Picker => "cell",
-            DrawTool::Move => "move",
-            _ => "crosshair",
-        };
-        self.set_cursor_from_name(Some(cursor));
+        self.set_cursor_from_name(Some(tool_cursor(tool)));
     }
 
     /// Bake any floating selection into the main image surface.
@@ -1324,6 +1669,9 @@ impl LpDrawCanvas {
 
     pub fn set_color(&self, color: gdk::RGBA) {
         self.imp().color.replace(color);
+        if self.imp().active_text.borrow().is_some() {
+            self.queue_draw();
+        }
     }
 
     pub fn color(&self) -> gdk::RGBA {
@@ -1386,7 +1734,7 @@ impl LpDrawCanvas {
     }
 
     pub fn undo(&self) {
-        self.imp().close_active_popover();
+        self.commit_active_text();
         self.commit_floating_selection();
         let imp = self.imp();
         imp.abort_active_drawing();
@@ -1403,7 +1751,7 @@ impl LpDrawCanvas {
     }
 
     pub fn redo(&self) {
-        self.imp().close_active_popover();
+        self.commit_active_text();
         self.commit_floating_selection();
         let imp = self.imp();
         imp.abort_active_drawing();
@@ -1464,7 +1812,7 @@ impl LpDrawCanvas {
 
     /// Remove everything from the canvas.
     pub fn clear(&self) {
-        self.imp().close_active_popover();
+        self.commit_active_text();
         self.commit_floating_selection();
         let imp = self.imp();
         imp.abort_active_drawing();
@@ -1492,7 +1840,7 @@ impl LpDrawCanvas {
 
     /// Crop the canvas to the current selection.
     pub fn crop_to_selection(&self) -> bool {
-        self.imp().close_active_popover();
+        self.commit_active_text();
         self.commit_floating_selection();
         let imp = self.imp();
         imp.abort_active_drawing();
@@ -1537,26 +1885,23 @@ impl LpDrawCanvas {
     /// Rotate the entire canvas 90 degrees clockwise (`clockwise == true`) or
     /// counter-clockwise (`clockwise == false`).
     pub fn rotate_90(&self, clockwise: bool) -> bool {
-        self.imp().close_active_popover();
+        self.commit_active_text();
         self.commit_floating_selection();
         let imp = self.imp();
         imp.abort_active_drawing();
 
         let old_selection = *imp.selection.borrow();
-        let (full_undo, rotated, orig_w, orig_h) = {
+        let (rotated, orig_w, orig_h) = {
             let mut slot = imp.surface.borrow_mut();
             let Some(surface) = slot.as_mut() else {
                 return false;
             };
             let w = surface.width() as f64;
             let h = surface.height() as f64;
-            let Some(undo) = UndoPixels::capture_full(surface) else {
-                return false;
-            };
             let Some(rotated) = rotate_surface_90(surface, clockwise) else {
                 return false;
             };
-            (undo, rotated, w, h)
+            (rotated, w, h)
         };
 
         let new_selection = old_selection.and_then(|sel| {
@@ -1574,9 +1919,12 @@ impl LpDrawCanvas {
                 .then_some(rotated_sel)
         });
 
-        imp.history
-            .borrow_mut()
-            .push(full_undo, Some((old_selection, new_selection)));
+        imp.history.borrow_mut().push(
+            UndoPixels::Rotate90 {
+                clockwise: !clockwise,
+            },
+            Some((old_selection, new_selection)),
+        );
         imp.surface.replace(Some(rotated));
         *imp.cached_texture.borrow_mut() = None;
         imp.invalidate_texture();
@@ -1595,25 +1943,22 @@ impl LpDrawCanvas {
 
     /// Mirror the canvas horizontally (left-to-right).
     pub fn flip_horizontal(&self) -> bool {
-        self.imp().close_active_popover();
+        self.commit_active_text();
         self.commit_floating_selection();
         let imp = self.imp();
         imp.abort_active_drawing();
 
         let old_selection = *imp.selection.borrow();
-        let (full_undo, width) = {
+        let width = {
             let mut slot = imp.surface.borrow_mut();
             let Some(surface) = slot.as_mut() else {
-                return false;
-            };
-            let Some(undo) = UndoPixels::capture_full(surface) else {
                 return false;
             };
             let w = surface.width() as f64;
             if !flip_surface_horizontal(surface) {
                 return false;
             }
-            (undo, w)
+            w
         };
 
         let new_selection = old_selection.map(|sel| {
@@ -1623,7 +1968,7 @@ impl LpDrawCanvas {
 
         imp.history
             .borrow_mut()
-            .push(full_undo, Some((old_selection, new_selection)));
+            .push(UndoPixels::FlipH, Some((old_selection, new_selection)));
         if new_selection != old_selection {
             *imp.selection.borrow_mut() = new_selection;
             self.emit_by_name::<()>("selection-changed", &[]);
@@ -1636,25 +1981,22 @@ impl LpDrawCanvas {
 
     /// Mirror the canvas vertically (top-to-bottom).
     pub fn flip_vertical(&self) -> bool {
-        self.imp().close_active_popover();
+        self.commit_active_text();
         self.commit_floating_selection();
         let imp = self.imp();
         imp.abort_active_drawing();
 
         let old_selection = *imp.selection.borrow();
-        let (full_undo, height) = {
+        let height = {
             let mut slot = imp.surface.borrow_mut();
             let Some(surface) = slot.as_mut() else {
-                return false;
-            };
-            let Some(undo) = UndoPixels::capture_full(surface) else {
                 return false;
             };
             let h = surface.height() as f64;
             if !flip_surface_vertical(surface) {
                 return false;
             }
-            (undo, h)
+            h
         };
 
         let new_selection = old_selection.map(|sel| {
@@ -1664,7 +2006,7 @@ impl LpDrawCanvas {
 
         imp.history
             .borrow_mut()
-            .push(full_undo, Some((old_selection, new_selection)));
+            .push(UndoPixels::FlipV, Some((old_selection, new_selection)));
         if new_selection != old_selection {
             *imp.selection.borrow_mut() = new_selection;
             self.emit_by_name::<()>("selection-changed", &[]);
@@ -1677,6 +2019,7 @@ impl LpDrawCanvas {
 
     /// Return a copy of the current pixels, its dimensions and stride.
     pub fn surface_snapshot(&self) -> Option<(Vec<u8>, i32, i32, i32)> {
+        self.commit_active_text();
         self.commit_floating_selection();
         let mut slot = self.imp().surface.borrow_mut();
         let surface = slot.as_mut()?;
@@ -1692,6 +2035,22 @@ impl LpDrawCanvas {
     /// Current selection in image coordinates as `(x0, y0, x1, y1)`.
     pub fn selection(&self) -> Option<(f64, f64, f64, f64)> {
         *self.imp().selection.borrow()
+    }
+
+    /// Rounded pixel dimensions `(width, height)` of the current selection,
+    /// clamped to canvas bounds when an image is loaded.
+    pub fn selection_dimensions(&self) -> Option<(i32, i32)> {
+        let sel = self.selection()?;
+        let (mut x0, mut y0, mut x1, mut y1) = normalized_selection(sel);
+        if let Some((cw, ch)) = self.imp().image_size() {
+            x0 = x0.clamp(0., cw);
+            y0 = y0.clamp(0., ch);
+            x1 = x1.clamp(0., cw);
+            y1 = y1.clamp(0., ch);
+        }
+        let w = (x1 - x0).round().max(1.) as i32;
+        let h = (y1 - y0).round().max(1.) as i32;
+        Some((w, h))
     }
 
     pub fn has_selection(&self) -> bool {
@@ -1786,6 +2145,130 @@ impl LpDrawCanvas {
         self.cropped_png(selection)
     }
 
+    /// Copy the selection (or whole image) directly as a `gdk::MemoryTexture`
+    /// without encoding to PNG.
+    pub fn cropped_texture(&self) -> Option<gdk::MemoryTexture> {
+        self.commit_active_text();
+        self.commit_floating_selection();
+        let selection = self.selection().or_else(|| {
+            let (width, height) = self.imp().image_size()?;
+            Some((0., 0., width, height))
+        })?;
+        let mut surface_slot = self.imp().surface.borrow_mut();
+        let mut float_slot = self.imp().floating_selection.borrow_mut();
+        let float = float_slot
+            .as_mut()
+            .map(|f| (&mut f.surface, f.current_pos));
+        let mut cropped = render_cropped_surface(surface_slot.as_mut(), float, selection)?;
+        build_memory_texture_from_surface(&mut cropped)
+    }
+
+    /// Paste a `gdk::Texture` directly into the canvas without PNG round-trip.
+    pub fn paste_texture(&self, texture: &gdk::Texture) -> bool {
+        let tex_w = texture.width();
+        let tex_h = texture.height();
+        if tex_w < 1 || tex_h < 1 || canvas_size_error(tex_w, tex_h).is_some() {
+            return false;
+        }
+
+        self.commit_active_text();
+        self.commit_floating_selection();
+        self.imp().abort_active_drawing();
+
+        let Some((canvas_width, canvas_height)) = self.imp().image_size() else {
+            return false;
+        };
+        let Some((target_x, target_y, width, height)) =
+            compute_paste_placement(tex_w, tex_h, canvas_width, canvas_height, self.selection())
+        else {
+            return false;
+        };
+
+        let mut downloader = gdk::TextureDownloader::new(texture);
+        downloader.set_format(gdk::MemoryFormat::B8g8r8a8Premultiplied);
+        let (src_bytes, dl_stride) = downloader.download_bytes();
+        let Some(row_bytes) = (tex_w as usize).checked_mul(4) else {
+            return false;
+        };
+        let Some(dl_required) = dl_stride.checked_mul(tex_h as usize) else {
+            return false;
+        };
+        if dl_stride < row_bytes || src_bytes.len() < dl_required {
+            return false;
+        }
+
+        let Ok(mut src_surface) = cairo::ImageSurface::create(cairo::Format::ARgb32, tex_w, tex_h)
+        else {
+            return false;
+        };
+        let src_stride = src_surface.stride().max(0) as usize;
+        if src_stride < row_bytes {
+            return false;
+        }
+        {
+            let Ok(mut src_data) = src_surface.data() else {
+                return false;
+            };
+            if src_data.len() < src_stride.saturating_mul(tex_h as usize) {
+                return false;
+            }
+            for row in 0..tex_h as usize {
+                let from = row * dl_stride;
+                let to = row * src_stride;
+                src_data[to..to + row_bytes].copy_from_slice(&src_bytes[from..from + row_bytes]);
+            }
+        }
+        src_surface.mark_dirty();
+
+        // Capture undo BEFORE mutating the surface.
+        self.imp().push_undo(Dirty::Rect(
+            target_x as f64,
+            target_y as f64,
+            (target_x + width) as f64,
+            (target_y + height) as f64,
+        ));
+
+        let painted = {
+            let mut slot = self.imp().surface.borrow_mut();
+            if let Some(surface) = slot.as_mut()
+                && let Ok(cr) = cairo::Context::new(&*surface)
+            {
+                cr.rectangle(
+                    target_x as f64,
+                    target_y as f64,
+                    width as f64,
+                    height as f64,
+                );
+                cr.clip();
+                cr.set_operator(cairo::Operator::Over);
+                cr.translate(target_x as f64, target_y as f64);
+                if width != tex_w || height != tex_h {
+                    cr.scale(width as f64 / tex_w as f64, height as f64 / tex_h as f64);
+                }
+                let pattern = cairo::SurfacePattern::create(&src_surface);
+                pattern.set_filter(cairo::Filter::Bilinear);
+                let _ = cr.set_source(&pattern);
+                let _ = cr.paint();
+                drop(cr);
+                surface.flush();
+                true
+            } else {
+                false
+            }
+        };
+
+        if !painted {
+            self.imp().history.borrow_mut().discard_last();
+            return false;
+        }
+
+        self.imp().invalidate_texture();
+        self.imp().bump_generation();
+        self.clear_selection();
+        self.imp().mark_changed();
+        true
+    }
+
     /// Paste PNG data into the selection, or at the top left corner.
     ///
     /// The pasted image is scaled down when it does not fit into the
@@ -1800,7 +2283,7 @@ impl LpDrawCanvas {
             return Ok(());
         }
 
-        self.imp().close_active_popover();
+        self.commit_active_text();
         self.commit_floating_selection();
         self.imp().abort_active_drawing();
 
@@ -1870,7 +2353,7 @@ impl LpDrawCanvas {
     /// Apply a filter to the selection, or to the whole image when nothing is
     /// selected.
     pub fn apply_filter(&self, filter: DrawFilter) -> bool {
-        self.imp().close_active_popover();
+        self.commit_active_text();
         self.commit_floating_selection();
         let Some(selection) = self.selection().or_else(|| {
             let (width, height) = self.imp().image_size()?;
@@ -1883,6 +2366,11 @@ impl LpDrawCanvas {
         self.imp().filter_region(filter, selection)
     }
 
+    /// Invalidate any in-flight asynchronous filter so its result is discarded.
+    pub fn cancel_pending_filter(&self) {
+        self.imp().bump_generation();
+    }
+
     /// Apply a filter without blocking the main thread.
     ///
     /// `on_done` is called on the main thread with `true` when the canvas was
@@ -1891,7 +2379,7 @@ impl LpDrawCanvas {
     where
         F: Fn(bool) + 'static,
     {
-        self.imp().close_active_popover();
+        self.commit_active_text();
         self.commit_floating_selection();
         let Some(selection) = self.selection().or_else(|| {
             let (width, height) = self.imp().image_size()?;
@@ -1901,7 +2389,7 @@ impl LpDrawCanvas {
             return;
         };
 
-        let Some(region) = self.imp().read_region(selection) else {
+        let Some(region) = self.imp().read_region(selection, filter_margin(filter)) else {
             on_done(false);
             return;
         };
@@ -1986,20 +2474,25 @@ impl imp::LpDrawCanvas {
         self.texture_dirty.set(true);
     }
 
+    fn rebuild_cached_texture(&self) {
+        let mut slot = self.surface.borrow_mut();
+        let Some(surface) = slot.as_mut() else {
+            return;
+        };
+        let w = surface.width();
+        let h = surface.height();
+        if w > 0 && h > 0 && w <= MAX_GPU_TEXTURE_SIDE && h <= MAX_GPU_TEXTURE_SIDE {
+            let tex = build_memory_texture_from_surface(surface);
+            *self.cached_texture.borrow_mut() = tex;
+            if self.cached_texture.borrow().is_some() {
+                self.texture_dirty.set(false);
+            }
+        }
+    }
+
     fn bump_generation(&self) {
         self.surface_generation
             .set(self.surface_generation.get().wrapping_add(1));
-    }
-
-    fn close_active_popover(&self) {
-        let popover = self
-            .active_popover
-            .borrow_mut()
-            .take()
-            .and_then(|weak| weak.upgrade());
-        if let Some(popover) = popover {
-            popover.popdown();
-        }
     }
 
     fn selection_intersects_canvas(&self, selection: (f64, f64, f64, f64)) -> bool {
@@ -2014,14 +2507,138 @@ impl imp::LpDrawCanvas {
         cx1 > cx0 && cy1 > cy0
     }
 
-    fn expand_overlay_bounds(&self, dirty: Dirty) {
-        if let Dirty::Rect(x0, y0, x1, y1) = dirty {
-            let updated = match self.stroke_overlay_bounds.get() {
-                Some((bx0, by0, bx1, by1)) => (bx0.min(x0), by0.min(y0), bx1.max(x1), by1.max(y1)),
-                None => (x0, y0, x1, y1),
-            };
-            self.stroke_overlay_bounds.set(Some(updated));
+    fn get_or_build_text_layout(
+        &self,
+        at: &ActiveText,
+        image_width: f64,
+    ) -> (pango::Layout, (f64, f64, f64, f64)) {
+        let is_placeholder = at.text.is_empty();
+        let wrap_width = if at.wrap {
+            (image_width - at.x)
+                .max(at.font_size.max(64.).min(image_width))
+                .max(1.)
+        } else {
+            0.
+        };
+        let key = TextLayoutKey {
+            text_version: self.text_version.get(),
+            is_placeholder,
+            family: at.family.clone(),
+            font_size_bits: at.font_size.to_bits(),
+            bold: at.bold,
+            italic: at.italic,
+            wrap: at.wrap,
+            wrap_width_bits: wrap_width.to_bits(),
+        };
+
+        if let Some(cached) = self.cached_text_layout.borrow().as_ref()
+            && cached.key == key
+        {
+            let (rel_min_x, rel_min_y, rel_max_x, rel_max_y) = cached.rel_bounds;
+            let min_x = at.x + rel_min_x;
+            let min_y = at.y + rel_min_y;
+            let max_x = (at.x + rel_max_x).max(min_x + 1.);
+            let max_y = (at.y + rel_max_y).max(min_y + 1.);
+            return (cached.layout.clone(), (min_x, min_y, max_x, max_y));
         }
+
+        let placeholder = gettext("Type text…");
+        let display_text = if is_placeholder {
+            placeholder.as_str()
+        } else {
+            at.text.as_str()
+        };
+        let layout = self.obj().create_pango_layout(None);
+        let rel_bounds = configure_text_layout(&layout, at, display_text, image_width);
+        let min_x = at.x + rel_bounds.0;
+        let min_y = at.y + rel_bounds.1;
+        let max_x = (at.x + rel_bounds.2).max(min_x + 1.);
+        let max_y = (at.y + rel_bounds.3).max(min_y + 1.);
+        *self.cached_text_layout.borrow_mut() = Some(CachedTextLayout {
+            key,
+            layout: layout.clone(),
+            rel_bounds,
+        });
+        (layout, (min_x, min_y, max_x, max_y))
+    }
+
+    fn compute_overlay_widget_bounds(
+        &self,
+        bounds: &graphene::Rect,
+        scale: f64,
+        offset_x: f64,
+        offset_y: f64,
+        image_width: f64,
+    ) -> Option<graphene::Rect> {
+        let mut overlay_img_rect: Option<(f64, f64, f64, f64)> = None;
+        let mut union_rect = |r: (f64, f64, f64, f64)| {
+            overlay_img_rect = Some(match overlay_img_rect {
+                Some((ax0, ay0, ax1, ay1)) => {
+                    (ax0.min(r.0), ay0.min(r.1), ax1.max(r.2), ay1.max(r.3))
+                }
+                None => r,
+            });
+        };
+
+        if let Some(ref float) = *self.floating_selection.borrow() {
+            union_rect((
+                float.current_pos.0 - 1.0,
+                float.current_pos.1 - 1.0,
+                float.current_pos.0 + float.width + 1.0,
+                float.current_pos.1 + float.height + 1.0,
+            ));
+        }
+        if let Some(ref tiles) = *self.stroke_tiles.borrow()
+            && let Some((dx, dy, dw, dh)) = tiles.dirty_rect
+        {
+            union_rect((
+                dx as f64 - 2.0,
+                dy as f64 - 2.0,
+                (dx + dw) as f64 + 2.0,
+                (dy + dh) as f64 + 2.0,
+            ));
+        }
+        let inv_scale = 2.0 / scale.max(1e-3);
+        if let Some(preview) = *self.preview.borrow() {
+            if preview.tool == DrawTool::Select {
+                let (x0, y0, x1, y1) = normalized_selection((
+                    preview.start_image.0,
+                    preview.start_image.1,
+                    preview.current_image.0,
+                    preview.current_image.1,
+                ));
+                union_rect((x0 - inv_scale, y0 - inv_scale, x1 + inv_scale, y1 + inv_scale));
+            } else if let Dirty::Rect(x0, y0, x1, y1) = shape_dirty(
+                preview.tool,
+                self.line_width.get(),
+                preview.start_image,
+                preview.current_image,
+            ) {
+                union_rect((x0 - inv_scale, y0 - inv_scale, x1 + inv_scale, y1 + inv_scale));
+            }
+        }
+        if let Some(sel) = *self.selection.borrow() {
+            let (x0, y0, x1, y1) = normalized_selection(sel);
+            union_rect((x0 - inv_scale, y0 - inv_scale, x1 + inv_scale, y1 + inv_scale));
+        }
+        if let Some(at) = self.active_text.borrow().as_ref() {
+            let (_, (min_x, min_y, max_x, max_y)) = self.get_or_build_text_layout(at, image_width);
+            let text_pad = 10.0 / scale.max(1e-3);
+            union_rect((
+                min_x - text_pad,
+                min_y - text_pad,
+                max_x + text_pad,
+                max_y + text_pad,
+            ));
+        }
+
+        let (ix0, iy0, ix1, iy1) = overlay_img_rect?;
+        let wx0 = (ix0 * scale + offset_x).floor() as f32;
+        let wy0 = (iy0 * scale + offset_y).floor() as f32;
+        let wx1 = (ix1 * scale + offset_x).ceil() as f32;
+        let wy1 = (iy1 * scale + offset_y).ceil() as f32;
+        let raw_overlay = graphene::Rect::new(wx0, wy0, (wx1 - wx0).max(0.), (wy1 - wy0).max(0.));
+        raw_overlay.intersection(bounds)
     }
 
     fn finalize_floating_selection(&self, from_drag_end: bool) -> bool {
@@ -2032,16 +2649,23 @@ impl imp::LpDrawCanvas {
 
         let drop_x = float.current_pos.0.round();
         let drop_y = float.current_pos.1.round();
-        {
+        let dst_undo = {
             let mut slot = self.surface.borrow_mut();
             if let Some(surface) = slot.as_mut() {
+                let dst = UndoSnapshot::capture(
+                    surface,
+                    Dirty::Rect(drop_x, drop_y, drop_x + float.width, drop_y + float.height),
+                );
                 if let Ok(cr) = cairo::Context::new(&*surface) {
                     let _ = cr.set_source_surface(&float.surface, drop_x, drop_y);
                     let _ = cr.paint();
                 }
                 surface.flush();
+                Some(dst)
+            } else {
+                None
             }
-        }
+        };
 
         let final_sel = if let Some((img_w, img_h)) = self.image_size() {
             let sx0 = drop_x.clamp(0., img_w);
@@ -2059,11 +2683,14 @@ impl imp::LpDrawCanvas {
 
         let prev_sel = *self.selection.borrow();
         *self.selection.borrow_mut() = final_sel;
-        if self.move_undo_pushed.replace(false)
-            && let Some(last) = self.history.borrow_mut().undo_stack.last_mut()
-            && last.sync_selection
-        {
-            last.selection_after = final_sel;
+        if let Some(dst) = dst_undo {
+            self.history.borrow_mut().push(
+                UndoPixels::MovePair {
+                    src: float.src_undo,
+                    dst,
+                },
+                Some((float.orig_selection, final_sel)),
+            );
         }
 
         self.invalidate_texture();
@@ -2075,7 +2702,7 @@ impl imp::LpDrawCanvas {
         true
     }
 
-    fn draw_overlays(&self, cr: &cairo::Context, scale: f64) {
+    fn draw_overlays(&self, cr: &cairo::Context, scale: f64, visible_image_rect: (f64, f64, f64, f64)) {
         if let Some(ref float) = *self.floating_selection.borrow() {
             let _ = cr.save();
             let _ = cr.set_source_surface(
@@ -2087,15 +2714,20 @@ impl imp::LpDrawCanvas {
             let _ = cr.restore();
         }
 
-        if let Some(ref overlay) = *self.stroke_overlay.borrow() {
+        if let Some(ref tiles) = *self.stroke_tiles.borrow() {
             let _ = cr.save();
             if let Some(sel) = *self.selection.borrow() {
                 let (sx0, sy0, sx1, sy1) = normalized_selection(sel);
                 cr.rectangle(sx0, sy0, sx1 - sx0, sy1 - sy0);
                 cr.clip();
             }
-            let _ = cr.set_source_surface(overlay, 0., 0.);
-            let _ = cr.paint_with_alpha(self.stroke_overlay_alpha.get());
+            paint_stroke_tiles(
+                cr,
+                tiles,
+                self.stroke_overlay_grouped.get(),
+                self.stroke_overlay_alpha.get(),
+                Some(visible_image_rect),
+            );
             let _ = cr.restore();
         }
 
@@ -2117,6 +2749,64 @@ impl imp::LpDrawCanvas {
         if let Some((x0, y0, x1, y1)) = *self.selection.borrow() {
             draw_selection(cr, &(x0, y0), &(x1, y1), scale);
         }
+
+        if let Some(at) = self.active_text.borrow().as_ref() {
+            let is_placeholder = at.text.is_empty();
+            let image_width = self.image_size().map(|(w, _)| w).unwrap_or(1000.);
+            let (layout, (min_x, min_y, max_x, max_y)) =
+                self.get_or_build_text_layout(at, image_width);
+
+            let _ = cr.save();
+            if let Some(sel) = *self.selection.borrow() {
+                let (sx0, sy0, sx1, sy1) = normalized_selection(sel);
+                cr.rectangle(sx0, sy0, sx1 - sx0, sy1 - sy0);
+                cr.clip();
+            }
+            let [red, green, blue, mut alpha] = self.surface_color();
+            if is_placeholder {
+                alpha *= 0.45;
+            }
+            cr.set_source_rgba(red, green, blue, alpha);
+            cr.move_to(at.x, at.y);
+            pangocairo::functions::show_layout(cr, &layout);
+            let _ = cr.restore();
+
+            let pad = 4.0 / scale.max(1e-3);
+            let fx = min_x - pad;
+            let fy = min_y - pad;
+            let fw = (max_x - min_x) + 2.0 * pad;
+            let fh = (max_y - min_y) + 2.0 * pad;
+
+            let _ = cr.save();
+            cr.rectangle(fx, fy, fw, fh);
+            cr.set_line_width(2.0 / scale);
+            cr.set_source_rgba(1., 1., 1., 0.7);
+            let _ = cr.stroke();
+
+            cr.rectangle(fx, fy, fw, fh);
+            cr.set_line_width(1.5 / scale);
+            cr.set_dash(&[6.0 / scale, 4.0 / scale], 0.);
+            cr.set_source_rgba(0.21, 0.52, 0.89, 0.95);
+            let _ = cr.stroke();
+            cr.set_dash(&[], 0.);
+
+            let handle_r = 3.5 / scale;
+            for (hx, hy) in [
+                (fx, fy),
+                (fx + fw, fy),
+                (fx, fy + fh),
+                (fx + fw, fy + fh),
+            ] {
+                cr.new_sub_path();
+                cr.arc(hx, hy, handle_r, 0., std::f64::consts::TAU);
+                cr.set_source_rgba(1., 1., 1., 1.);
+                let _ = cr.fill_preserve();
+                cr.set_line_width(1.25 / scale);
+                cr.set_source_rgba(0.21, 0.52, 0.89, 0.95);
+                let _ = cr.stroke();
+            }
+            let _ = cr.restore();
+        }
     }
 
     /// Abort any in-progress drag or preview without leaving partial state.
@@ -2124,8 +2814,7 @@ impl imp::LpDrawCanvas {
         let had_preview = self.preview.borrow_mut().take().is_some();
         self.pending_move.set(None);
         self.is_panning.set(false);
-        let had_overlay = self.stroke_overlay.borrow_mut().take().is_some();
-        self.stroke_overlay_bounds.set(None);
+        let had_overlay = self.stroke_tiles.borrow_mut().take().is_some();
 
         let had_stroke = self.stroke.borrow_mut().take().is_some();
         let segments = std::mem::take(&mut *self.stroke_undo.borrow_mut());
@@ -2153,6 +2842,12 @@ impl imp::LpDrawCanvas {
     }
 
     fn cancel_primary_drag(&self) {
+        if self.text_drag_start.take().is_some() {
+            self.obj().set_cursor_from_name(Some(tool_cursor(self.tool.get())));
+            self.suppress_click.set(false);
+            self.obj().queue_draw();
+            return;
+        }
         self.pending_move.set(None);
         self.is_panning.set(false);
         self.suppress_click.set(false);
@@ -2161,24 +2856,12 @@ impl imp::LpDrawCanvas {
         if let Some(float) = float {
             let mut slot = self.surface.borrow_mut();
             if let Some(surface) = slot.as_mut() {
-                if let Ok(cr) = cairo::Context::new(&*surface) {
-                    let _ = cr.set_source_surface(&float.surface, float.start_pos.0, float.start_pos.1);
-                    let _ = cr.paint();
-                }
+                let _ = restore_snapshot(surface, &float.src_undo);
                 surface.flush();
             }
             drop(slot);
-            // Pop the move undo entry that was pushed when lifting in drag_update.
-            if self.move_undo_pushed.replace(false) {
-                self.history.borrow_mut().discard_last();
-            }
             self.changed.set(self.history.borrow().is_changed());
-            self.selection.replace(Some((
-                float.start_pos.0,
-                float.start_pos.1,
-                float.start_pos.0 + float.width,
-                float.start_pos.1 + float.height,
-            )));
+            self.selection.replace(float.orig_selection);
             self.invalidate_texture();
             self.bump_generation();
             self.obj().emit_by_name::<()>("selection-changed", &[]);
@@ -2194,7 +2877,7 @@ impl imp::LpDrawCanvas {
     /// Only used as the fallback when no worker thread can be spawned; the UI
     /// normally goes through `apply_filter_async`.
     fn filter_region(&self, filter: DrawFilter, selection: (f64, f64, f64, f64)) -> bool {
-        let Some(mut region) = self.read_region(selection) else {
+        let Some(mut region) = self.read_region(selection, filter_margin(filter)) else {
             return false;
         };
         filter_pixels(filter, &mut region);
@@ -2206,14 +2889,13 @@ impl imp::LpDrawCanvas {
     /// The rectangle covers the selection plus `margin` pixels on every side,
     /// so blur and sharpen can still sample the real neighbours just outside
     /// the selection.
-    fn read_region(&self, selection: (f64, f64, f64, f64)) -> Option<ImageRegion> {
+    fn read_region(&self, selection: (f64, f64, f64, f64), margin: i64) -> Option<ImageRegion> {
         let mut slot = self.surface.borrow_mut();
         let surface = slot.as_mut()?;
         surface.flush();
-        let stride = surface.stride() as usize;
+        let stride = surface.stride().max(0) as usize;
         let (surface_width, surface_height) = (surface.width(), surface.height());
         let (x0, y0, x1, y1) = normalized_selection(selection);
-        let margin = FILTER_MARGIN;
         let left = (x0.floor() as i64 - margin).clamp(0, surface_width as i64) as usize;
         let top = (y0.floor() as i64 - margin).clamp(0, surface_height as i64) as usize;
         let right = (x1.ceil() as i64 + margin).clamp(0, surface_width as i64) as usize;
@@ -2552,7 +3234,19 @@ impl imp::LpDrawCanvas {
                 if !self.point_in_selection(image_x, image_y) {
                     return;
                 }
-                self.show_text_popover(x, y, image_x, image_y);
+                let nx = image_x.round();
+                let ny = image_y.round();
+                let mut moved = false;
+                if let Some(ref mut at) = *self.active_text.borrow_mut() {
+                    at.x = nx;
+                    at.y = ny;
+                    moved = true;
+                }
+                if moved {
+                    self.obj().queue_draw();
+                } else {
+                    self.obj().begin_text_at(nx, ny);
+                }
             }
             DrawTool::Select => {
                 // A click that did not drag clears the selection
@@ -2582,9 +3276,36 @@ impl imp::LpDrawCanvas {
         target_alpha < 1.0 - f64::EPSILON
     }
 
+    fn active_text_hit(&self, image_x: f64, image_y: f64, scale: f64) -> bool {
+        let active = self.active_text.borrow();
+        let Some(at) = active.as_ref() else {
+            return false;
+        };
+        let image_width = self.image_size().map(|(w, _)| w).unwrap_or(1000.);
+        let (_, (min_x, min_y, max_x, max_y)) = self.get_or_build_text_layout(at, image_width);
+        let pad = 18.0 / scale.max(1e-3);
+        image_x >= min_x - pad
+            && image_x <= max_x + pad
+            && image_y >= min_y - pad
+            && image_y <= max_y + pad
+    }
+
     fn handle_drag_begin(&self, x: f64, y: f64) {
         self.obj().grab_focus();
         let tool = self.tool.get();
+        if let Some(at_pos) = self.active_text.borrow().as_ref().map(|at| (at.x, at.y))
+            && let Some((scale, ox, oy)) = self.fit()
+        {
+            let raw_ix = (x - ox) / scale;
+            let raw_iy = (y - oy) / scale;
+            if (tool == DrawTool::Text && self.widget_to_image(x, y).is_some())
+                || self.active_text_hit(raw_ix, raw_iy, scale)
+            {
+                self.text_drag_start.set(Some(at_pos));
+                self.obj().set_cursor_from_name(Some("grabbing"));
+                return;
+            }
+        }
         let image_pt = self.widget_to_image(x, y).or_else(|| {
             if tool.is_shape() && self.fit().is_some() {
                 self.clamped_image_point(x, y)
@@ -2628,10 +3349,37 @@ impl imp::LpDrawCanvas {
         }
 
         match tool {
-            DrawTool::Pencil | DrawTool::Brush | DrawTool::Eraser | DrawTool::Highlight => {
+            DrawTool::Pencil | DrawTool::Brush | DrawTool::Highlight => {
                 self.stroke_undo.borrow_mut().clear();
-                self.stroke_overlay.borrow_mut().take();
-                self.stroke_overlay_bounds.set(None);
+                self.stroke_tiles.borrow_mut().take();
+
+                let grouped = self.uses_stroke_overlay(tool);
+                let target_alpha = if tool == DrawTool::Highlight {
+                    0.35
+                } else {
+                    self.color.borrow().alpha() as f64
+                };
+                self.stroke_overlay_grouped.set(grouped);
+                self.stroke_overlay_alpha.set(target_alpha);
+                self.stroke_tiles.replace(Some(StrokeTileOverlay {
+                    tiles: HashMap::new(),
+                    dirty_rect: None,
+                }));
+
+                self.draw_tile_segment(tool, (image_x, image_y), (image_x, image_y));
+                self.obj().queue_draw();
+
+                self.stroke.replace(Some(Stroke {
+                    tool,
+                    start_widget: (x, y),
+                    last_image: (image_x, image_y),
+                    moved: false,
+                }));
+            }
+            DrawTool::Eraser => {
+                self.stroke_undo.borrow_mut().clear();
+                self.stroke_tiles.borrow_mut().take();
+                *self.cached_texture.borrow_mut() = None;
 
                 let dirty = Dirty::for_stroke(
                     tool,
@@ -2639,42 +3387,12 @@ impl imp::LpDrawCanvas {
                     (image_x, image_y),
                     (image_x, image_y),
                 );
-
-                let use_overlay = self.uses_stroke_overlay(tool);
-                let mut created_overlay = false;
-                if use_overlay {
-                    let dims = self
-                        .surface
-                        .borrow()
-                        .as_ref()
-                        .map(|s| (s.width(), s.height()));
-                    if let Some((w, h)) = dims
-                        && let Ok(overlay) =
-                            cairo::ImageSurface::create(cairo::Format::ARgb32, w, h)
-                    {
-                        let target_alpha = if tool == DrawTool::Highlight {
-                            0.35
-                        } else {
-                            self.color.borrow().alpha() as f64
-                        };
-                        self.stroke_overlay_alpha.set(target_alpha);
-                        self.stroke_overlay.replace(Some(overlay));
-                        created_overlay = true;
-                    }
+                if let Some(surface) = self.surface.borrow_mut().as_mut() {
+                    let snapshot = UndoSnapshot::capture(surface, dirty);
+                    self.stroke_undo.borrow_mut().push(snapshot);
                 }
-
-                if created_overlay {
-                    self.expand_overlay_bounds(dirty);
-                    self.draw_overlay_segment(tool, (image_x, image_y), (image_x, image_y));
-                    self.obj().queue_draw();
-                } else {
-                    if let Some(surface) = self.surface.borrow_mut().as_mut() {
-                        let snapshot = UndoSnapshot::capture(surface, dirty);
-                        self.stroke_undo.borrow_mut().push(snapshot);
-                    }
-                    self.draw_segment(tool, (image_x, image_y), (image_x, image_y));
-                    self.mark_changed();
-                }
+                self.draw_segment(tool, (image_x, image_y), (image_x, image_y));
+                self.mark_changed();
 
                 self.stroke.replace(Some(Stroke {
                     tool,
@@ -2702,6 +3420,20 @@ impl imp::LpDrawCanvas {
     }
 
     fn handle_drag_update(&self, offset_x: f64, offset_y: f64, shift: bool) {
+        if let Some((start_x, start_y)) = self.text_drag_start.get() {
+            let scale = self.fit().map(|(s, _, _)| s).unwrap_or(1.0);
+            let (img_w, img_h) = self.image_size().unwrap_or((1000., 1000.));
+            if let Some(ref mut at) = *self.active_text.borrow_mut() {
+                at.x = (start_x + offset_x / scale)
+                    .round()
+                    .clamp(-img_w * 0.5, (img_w - 8.).max(0.));
+                at.y = (start_y + offset_y / scale)
+                    .round()
+                    .clamp(-img_h * 0.5, (img_h - 8.).max(0.));
+            }
+            self.obj().queue_draw();
+            return;
+        }
         if self.tool.get() == DrawTool::Move {
             if let Some((x0, y0, w, h)) = self.pending_move.get()
                 && offset_x.hypot(offset_y) > 0.0
@@ -2710,11 +3442,13 @@ impl imp::LpDrawCanvas {
                 let old_sel = *self.selection.borrow();
                 let mut slot = self.surface.borrow_mut();
                 if let Some(surface) = slot.as_mut()
-                    && let Some(full_undo) = UndoPixels::capture_full(surface)
                     && let Ok(float_surf) =
                         cairo::ImageSurface::create(cairo::Format::ARgb32, w, h)
                 {
-                    surface.flush();
+                    let src_undo = UndoSnapshot::capture(
+                        surface,
+                        Dirty::Rect(x0, y0, x0 + w as f64, y0 + h as f64),
+                    );
                     if let Ok(cr_float) = cairo::Context::new(&float_surf) {
                         let _ = cr_float.set_source_surface(&*surface, -x0, -y0);
                         let _ = cr_float.paint();
@@ -2726,10 +3460,6 @@ impl imp::LpDrawCanvas {
                     }
                     surface.flush();
                     drop(slot);
-                    self.history
-                        .borrow_mut()
-                        .push(full_undo, Some((old_sel, old_sel)));
-                    self.move_undo_pushed.set(true);
                     self.invalidate_texture();
                     self.bump_generation();
                     self.floating_selection.replace(Some(FloatingSelection {
@@ -2738,6 +3468,8 @@ impl imp::LpDrawCanvas {
                         current_pos: (x0, y0),
                         width: w as f64,
                         height: h as f64,
+                        src_undo,
+                        orig_selection: old_sel,
                     }));
                 }
             }
@@ -2786,16 +3518,15 @@ impl imp::LpDrawCanvas {
         let widget_y = stroke.start_widget.1 + offset_y;
 
         if let Some(point) = self.clamped_image_point(widget_x, widget_y) {
-            let dirty = Dirty::for_stroke(
-                stroke.tool,
-                self.line_width.get(),
-                stroke.last_image,
-                point,
-            );
-            if self.stroke_overlay.borrow().is_some() {
-                self.expand_overlay_bounds(dirty);
-                self.draw_overlay_segment(stroke.tool, stroke.last_image, point);
+            if self.stroke_tiles.borrow().is_some() {
+                self.draw_tile_segment(stroke.tool, stroke.last_image, point);
             } else {
+                let dirty = Dirty::for_stroke(
+                    stroke.tool,
+                    self.line_width.get(),
+                    stroke.last_image,
+                    point,
+                );
                 if let Some(surface) = self.surface.borrow_mut().as_mut() {
                     let snapshot = UndoSnapshot::capture(surface, dirty);
                     self.stroke_undo.borrow_mut().push(snapshot);
@@ -2812,6 +3543,13 @@ impl imp::LpDrawCanvas {
     }
 
     fn handle_drag_end(&self, offset_x: f64, offset_y: f64, shift: bool) {
+        if self.text_drag_start.take().is_some() {
+            self.obj().set_cursor_from_name(Some(tool_cursor(self.tool.get())));
+            if offset_x.hypot(offset_y) > 1.0 {
+                self.suppress_click.set(true);
+            }
+            return;
+        }
         if self.tool.get() == DrawTool::Move {
             self.pending_move.set(None);
             if self.finalize_floating_selection(true) {
@@ -2825,36 +3563,44 @@ impl imp::LpDrawCanvas {
         }
 
         let stroke = self.stroke.borrow_mut().take();
-        let overlay = self.stroke_overlay.borrow_mut().take();
-        let overlay_bounds = self.stroke_overlay_bounds.take();
+        let tiles_overlay = self.stroke_tiles.borrow_mut().take();
 
-        if let Some(overlay) = overlay {
-            if let Some((x0, y0, x1, y1)) = overlay_bounds {
-                self.push_undo(Dirty::Rect(x0, y0, x1, y1));
-            } else {
-                self.push_undo_all();
-            }
-            let mut slot = self.surface.borrow_mut();
-            if let Some(surface) = slot.as_mut() {
-                if let Ok(cr) = cairo::Context::new(&*surface) {
-                    if let Some(sel) = *self.selection.borrow() {
-                        let (sx0, sy0, sx1, sy1) = normalized_selection(sel);
-                        cr.rectangle(sx0, sy0, sx1 - sx0, sy1 - sy0);
-                        cr.clip();
+        if let Some(overlay) = tiles_overlay {
+            if let Some((dx, dy, dw, dh)) = overlay.dirty_rect {
+                self.push_undo(Dirty::Rect(
+                    dx as f64,
+                    dy as f64,
+                    (dx + dw) as f64,
+                    (dy + dh) as f64,
+                ));
+                let grouped = self.stroke_overlay_grouped.get();
+                let alpha = self.stroke_overlay_alpha.get();
+                let mut slot = self.surface.borrow_mut();
+                if let Some(surface) = slot.as_mut() {
+                    if let Ok(cr) = cairo::Context::new(&*surface) {
+                        if let Some(sel) = *self.selection.borrow() {
+                            let (sx0, sy0, sx1, sy1) = normalized_selection(sel);
+                            cr.rectangle(sx0, sy0, sx1 - sx0, sy1 - sy0);
+                            cr.clip();
+                        }
+                        paint_stroke_tiles(&cr, &overlay, grouped, alpha, None);
                     }
-                    let _ = cr.set_source_surface(&overlay, 0., 0.);
-                    let _ = cr.paint_with_alpha(self.stroke_overlay_alpha.get());
+                    surface.flush();
+                } else {
+                    self.history.borrow_mut().discard_last();
                 }
-                surface.flush();
+                drop(slot);
+                self.invalidate_texture();
+                self.suppress_click.set(true);
+                self.mark_changed();
             }
-            drop(slot);
-            self.invalidate_texture();
-            self.suppress_click.set(true);
-            self.mark_changed();
         } else {
             // Every segment captured during the drag becomes one undo step, so a
             // single Ctrl+Z removes the whole stroke.
             let segments = std::mem::take(&mut *self.stroke_undo.borrow_mut());
+            if stroke.is_some_and(|s| s.tool == DrawTool::Eraser) {
+                self.rebuild_cached_texture();
+            }
             if !segments.is_empty() {
                 self.push_undo_pixels(UndoPixels::Segments(segments));
                 self.suppress_click.set(true);
@@ -2932,38 +3678,107 @@ impl imp::LpDrawCanvas {
         self.draw_segment(tool, (x, y), (x, y));
     }
 
-    fn draw_overlay_segment(&self, tool: DrawTool, from: (f64, f64), to: (f64, f64)) {
-        let mut slot = self.stroke_overlay.borrow_mut();
-        let Some(overlay) = slot.as_mut() else {
+    fn draw_tile_segment(&self, tool: DrawTool, from: (f64, f64), to: (f64, f64)) {
+        let Some((cw, ch)) = self
+            .surface
+            .borrow()
+            .as_ref()
+            .map(|s| (s.width(), s.height()))
+        else {
             return;
         };
-        let Ok(cr) = cairo::Context::new(&*overlay) else {
+        if cw < 1 || ch < 1 {
             return;
-        };
-
-        if let Some(sel) = *self.selection.borrow() {
-            let (sx0, sy0, sx1, sy1) = normalized_selection(sel);
-            cr.rectangle(sx0, sy0, sx1 - sx0, sy1 - sy0);
-            cr.clip();
         }
 
-        let [red, green, blue, _] = self.surface_color();
-        let width = self.line_width.get();
+        let width = stroke_line_width(tool, self.line_width.get());
+        let pad = (width / 2.0).ceil() + 2.0;
+        let mut bx0 = ((from.0.min(to.0) - pad).floor() as i32).max(0);
+        let mut by0 = ((from.1.min(to.1) - pad).floor() as i32).max(0);
+        let mut bx1 = ((from.0.max(to.0) + pad).ceil() as i32).min(cw);
+        let mut by1 = ((from.1.max(to.1) + pad).ceil() as i32).min(ch);
 
-        cr.set_line_cap(cairo::LineCap::Round);
-        cr.set_line_join(cairo::LineJoin::Round);
-        cr.set_line_width(stroke_line_width(tool, width));
-        // Paint full-alpha onto the scratch overlay with Over so overlapping
-        // joints neither double-darken nor carve antialiased edge notches;
-        // alpha is applied once on composite.
-        cr.set_operator(cairo::Operator::Over);
-        cr.set_source_rgba(red, green, blue, 1.0);
+        let selection = *self.selection.borrow();
+        if let Some(sel) = selection {
+            let (sx0, sy0, sx1, sy1) = normalized_selection(sel);
+            bx0 = bx0.max(sx0.floor() as i32);
+            by0 = by0.max(sy0.floor() as i32);
+            bx1 = bx1.min(sx1.ceil() as i32);
+            by1 = by1.min(sy1.ceil() as i32);
+        }
 
-        cr.move_to(from.0, from.1);
-        cr.line_to(to.0, to.1);
-        let _ = cr.stroke();
-        drop(cr);
-        overlay.flush();
+        if bx1 <= bx0 || by1 <= by0 {
+            return;
+        }
+
+        let [red, green, blue, alpha] = self.surface_color();
+        let draw_alpha = if self.stroke_overlay_grouped.get() {
+            1.0
+        } else {
+            alpha
+        };
+
+        let mut overlay_slot = self.stroke_tiles.borrow_mut();
+        let Some(overlay) = overlay_slot.as_mut() else {
+            return;
+        };
+
+        let seg_rect = (bx0, by0, bx1 - bx0, by1 - by0);
+        overlay.dirty_rect = Some(match overlay.dirty_rect {
+            Some((dx, dy, dw, dh)) => {
+                let rx = dx.min(seg_rect.0);
+                let ry = dy.min(seg_rect.1);
+                let rx1 = (dx + dw).max(seg_rect.0 + seg_rect.2);
+                let ry1 = (dy + dh).max(seg_rect.1 + seg_rect.3);
+                (rx, ry, rx1 - rx, ry1 - ry)
+            }
+            None => seg_rect,
+        });
+
+        let tx0 = bx0.div_euclid(STROKE_TILE_SIZE);
+        let ty0 = by0.div_euclid(STROKE_TILE_SIZE);
+        let tx1 = (bx1 - 1).div_euclid(STROKE_TILE_SIZE);
+        let ty1 = (by1 - 1).div_euclid(STROKE_TILE_SIZE);
+
+        for ty in ty0..=ty1 {
+            for tx in tx0..=tx1 {
+                let tile = match overlay.tiles.entry((tx, ty)) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        let Ok(surf) = cairo::ImageSurface::create(
+                            cairo::Format::ARgb32,
+                            STROKE_TILE_SIZE,
+                            STROKE_TILE_SIZE,
+                        ) else {
+                            continue;
+                        };
+                        entry.insert(surf)
+                    }
+                };
+                let Ok(cr) = cairo::Context::new(&*tile) else {
+                    continue;
+                };
+                cr.translate(
+                    -(tx * STROKE_TILE_SIZE) as f64,
+                    -(ty * STROKE_TILE_SIZE) as f64,
+                );
+                if let Some(sel) = selection {
+                    let (sx0, sy0, sx1, sy1) = normalized_selection(sel);
+                    cr.rectangle(sx0, sy0, sx1 - sx0, sy1 - sy0);
+                    cr.clip();
+                }
+                cr.set_line_cap(cairo::LineCap::Round);
+                cr.set_line_join(cairo::LineJoin::Round);
+                cr.set_line_width(width);
+                cr.set_operator(cairo::Operator::Over);
+                cr.set_source_rgba(red, green, blue, draw_alpha);
+                cr.move_to(from.0, from.1);
+                cr.line_to(to.0, to.1);
+                let _ = cr.stroke();
+                drop(cr);
+                tile.flush();
+            }
+        }
     }
 
     fn draw_segment(&self, tool: DrawTool, from: (f64, f64), to: (f64, f64)) {
@@ -3039,7 +3854,7 @@ impl imp::LpDrawCanvas {
         let selection = *self.selection.borrow();
         let new_pixel = rgba_to_premultiplied_bgra(color);
 
-        let (px, py, bounds, dirty, target) = {
+        let snapshot = {
             let mut slot = self.surface.borrow_mut();
             let Some(surface) = slot.as_mut() else {
                 return false;
@@ -3070,56 +3885,35 @@ impl imp::LpDrawCanvas {
                 return false;
             }
 
-            let Ok(data) = surface.data() else {
+            let Some((spans, (min_bx, min_by, max_bx, max_by))) = ({
+                let Ok(data) = surface.data() else {
+                    return false;
+                };
+                collect_flood_fill(&data, width, height, stride, px, py, new_pixel, bounds)
+            }) else {
                 return false;
             };
-            let idx = py * stride + px * 4;
-            if idx + 4 > data.len() {
-                return false;
-            }
-            let target = [data[idx], data[idx + 1], data[idx + 2], data[idx + 3]];
-            if target == new_pixel {
-                return false;
-            }
 
-            let dirty = match bounds {
-                Some((min_x, min_y, max_x, max_y)) => {
-                    Dirty::Rect(min_x as f64, min_y as f64, max_x as f64, max_y as f64)
-                }
-                None => Dirty::All,
-            };
+            let dirty = Dirty::Rect(
+                min_bx as f64,
+                min_by as f64,
+                (max_bx + 1) as f64,
+                (max_by + 1) as f64,
+            );
+            let snapshot = UndoSnapshot::capture(surface, dirty);
 
-            (px, py, bounds, dirty, target)
-        };
-
-        let _ = target;
-        self.push_undo(dirty);
-
-        let changed = {
-            let mut slot = self.surface.borrow_mut();
-            let Some(surface) = slot.as_mut() else {
-                self.history.borrow_mut().discard_last();
-                return false;
-            };
-            let width = surface.width().max(0) as usize;
-            let height = surface.height().max(0) as usize;
-            let stride = surface.stride().max(0) as usize;
             let Ok(mut data) = surface.data() else {
-                self.history.borrow_mut().discard_last();
                 return false;
             };
-            let changed = flood_fill(&mut data, width, height, stride, px, py, new_pixel, bounds);
+            apply_flood_fill_spans(&mut data, stride, &spans, new_pixel);
             drop(data);
             surface.mark_dirty();
-            changed
+            snapshot
         };
 
-        if changed {
-            self.invalidate_texture();
-        } else {
-            self.history.borrow_mut().discard_last();
-        }
-        changed
+        self.push_undo_pixels(UndoPixels::Snapshot(snapshot));
+        self.invalidate_texture();
+        true
     }
 
     fn pick_color(&self, x: f64, y: f64) -> Option<gdk::RGBA> {
@@ -3163,334 +3957,122 @@ impl imp::LpDrawCanvas {
             alpha as f32,
         ))
     }
+}
 
-    fn show_text_popover(&self, widget_x: f64, widget_y: f64, image_x: f64, image_y: f64) {
-        self.close_active_popover();
+fn tool_cursor(tool: DrawTool) -> &'static str {
+    match tool {
+        DrawTool::Text => "text",
+        DrawTool::Picker => "cell",
+        DrawTool::Move => "move",
+        _ => "crosshair",
+    }
+}
 
-        let obj = self.obj();
-        let popover = gtk::Popover::new();
-        popover.set_parent(&*obj);
+fn configure_text_layout(
+    layout: &pango::Layout,
+    at: &ActiveText,
+    display_text: &str,
+    image_width: f64,
+) -> (f64, f64, f64, f64) {
+    layout.set_text(display_text);
 
-        let root_box = gtk::Box::new(gtk::Orientation::Vertical, 8);
-        root_box.set_margin_top(8);
-        root_box.set_margin_bottom(8);
-        root_box.set_margin_start(8);
-        root_box.set_margin_end(8);
+    let mut font = pango::FontDescription::new();
+    font.set_family(&at.family);
+    font.set_absolute_size(at.font_size * pango::SCALE as f64);
+    if at.bold {
+        font.set_weight(pango::Weight::Bold);
+    }
+    if at.italic {
+        font.set_style(pango::Style::Italic);
+    }
+    layout.set_font_description(Some(&font));
 
-        // 1. Controls bar
-        let controls_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-
-        let families = [
-            "Sans",
-            "Serif",
-            "Monospace",
-            "Cantarell",
-            "DejaVu Sans",
-            "Ubuntu",
-            "Roboto",
-        ];
-        let font_model = gtk::StringList::new(&families);
-        let font_dropdown = gtk::DropDown::new(Some(font_model), gtk::Expression::NONE);
-        font_dropdown.set_selected(0);
-        font_dropdown.set_tooltip_text(Some(&gettext("Font Family")));
-        controls_box.append(&font_dropdown);
-
-        let size_spin = gtk::SpinButton::with_range(8., 200., 2.);
-        let init_size = (self.line_width.get() * 5.).clamp(14., 96.);
-        size_spin.set_value(init_size);
-        size_spin.set_tooltip_text(Some(&gettext("Font Size (px)")));
-        controls_box.append(&size_spin);
-
-        let bold_btn = gtk::ToggleButton::new();
-        bold_btn.set_icon_name("format-text-bold-symbolic");
-        bold_btn.set_tooltip_text(Some(&gettext("Bold")));
-        controls_box.append(&bold_btn);
-
-        let italic_btn = gtk::ToggleButton::new();
-        italic_btn.set_icon_name("format-text-italic-symbolic");
-        italic_btn.set_tooltip_text(Some(&gettext("Italic")));
-        controls_box.append(&italic_btn);
-
-        let wrap_btn = gtk::ToggleButton::new();
-        wrap_btn.set_icon_name("format-justify-left-symbolic");
-        wrap_btn.set_active(true);
-        wrap_btn.set_tooltip_text(Some(&gettext("Wrap Text")));
-        controls_box.append(&wrap_btn);
-
-        root_box.append(&controls_box);
-
-        // 2. Multiline Text View
-        let scroll = gtk::ScrolledWindow::new();
-        scroll.set_min_content_width(320);
-        scroll.set_min_content_height(100);
-        scroll.set_max_content_height(220);
-        scroll.set_propagate_natural_height(true);
-
-        let text_view = gtk::TextView::new();
-        text_view.set_wrap_mode(gtk::WrapMode::WordChar);
-        text_view.set_accepts_tab(false);
-        text_view.set_margin_top(4);
-        text_view.set_margin_bottom(4);
-        text_view.set_margin_start(4);
-        text_view.set_margin_end(4);
-
-        wrap_btn.connect_toggled(glib::clone!(
-            #[weak]
-            text_view,
-            move |btn| {
-                text_view.set_wrap_mode(if btn.is_active() {
-                    gtk::WrapMode::WordChar
-                } else {
-                    gtk::WrapMode::None
-                });
-            }
-        ));
-
-        scroll.set_child(Some(&text_view));
-        root_box.append(&scroll);
-
-        // 3. Actions Row
-        let actions_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        let hint = gtk::Label::new(Some(&gettext("Ctrl+Enter to apply • Esc to cancel")));
-        hint.add_css_class("caption");
-        hint.add_css_class("dimmed");
-        hint.set_hexpand(true);
-        hint.set_xalign(0.);
-        actions_box.append(&hint);
-
-        let cancel_btn = gtk::Button::with_label(&gettext("Cancel"));
-        cancel_btn.connect_clicked(glib::clone!(
-            #[weak]
-            popover,
-            move |_| popover.popdown()
-        ));
-        actions_box.append(&cancel_btn);
-
-        let apply_btn = gtk::Button::with_label(&gettext("Apply"));
-        apply_btn.add_css_class("suggested-action");
-        actions_box.append(&apply_btn);
-
-        root_box.append(&actions_box);
-        popover.set_child(Some(&root_box));
-
-        let rect = gdk::Rectangle::new(widget_x as i32 - 8, widget_y as i32 - 8, 16, 16);
-        popover.set_pointing_to(Some(&rect));
-
-        *self.active_popover.borrow_mut() = Some(popover.downgrade());
-        popover.connect_closed(glib::clone!(
-            #[weak(rename_to = canvas)]
-            obj,
-            move |p| {
-                let mut slot = canvas.imp().active_popover.borrow_mut();
-                if slot.as_ref().and_then(|w| w.upgrade()).as_ref() == Some(p) {
-                    *slot = None;
-                }
-                drop(slot);
-                let weak_p = p.downgrade();
-                glib::idle_add_local_once(move || {
-                    if let Some(p) = weak_p.upgrade()
-                        && p.parent().is_some()
-                        && !p.is_visible()
-                    {
-                        p.unparent();
-                    }
-                });
-            }
-        ));
-
-        let committed = Rc::new(Cell::new(false));
-        let commit_text = glib::clone!(
-            #[weak(rename_to = canvas)]
-            obj,
-            #[weak]
-            popover,
-            #[weak]
-            text_view,
-            #[weak]
-            font_dropdown,
-            #[weak]
-            size_spin,
-            #[weak]
-            bold_btn,
-            #[weak]
-            italic_btn,
-            #[weak]
-            wrap_btn,
-            #[strong]
-            committed,
-            move || {
-                if committed.replace(true) {
-                    return;
-                }
-                // Flush IME preedit buffer before reading text (fixes CJK/Vietnamese).
-                text_view.reset_im_context();
-                let buffer = text_view.buffer();
-                let text = buffer
-                    .text(&buffer.start_iter(), &buffer.end_iter(), false)
-                    .to_string();
-                if !text.trim().is_empty() {
-                    let idx = font_dropdown.selected() as usize;
-                    let family = families.get(idx).unwrap_or(&"Sans");
-                    size_spin.update();
-                    let font_size = size_spin.value();
-                    let bold = bold_btn.is_active();
-                    let italic = italic_btn.is_active();
-                    let wrap = wrap_btn.is_active();
-
-                    canvas.imp().draw_text_styled(
-                        &text,
-                        image_x,
-                        image_y,
-                        family,
-                        font_size,
-                        bold,
-                        italic,
-                        wrap,
-                    );
-                }
-                popover.popdown();
-            }
-        );
-
-        apply_btn.connect_clicked(glib::clone!(
-            #[strong]
-            commit_text,
-            move |_| commit_text()
-        ));
-
-        let key_controller = gtk::EventControllerKey::new();
-        key_controller.set_propagation_phase(gtk::PropagationPhase::Capture);
-        key_controller.connect_key_pressed(glib::clone!(
-            #[strong]
-            commit_text,
-            move |_, keyval, _, state| {
-                if state.contains(gdk::ModifierType::CONTROL_MASK)
-                    && (keyval == gdk::Key::Return || keyval == gdk::Key::KP_Enter)
-                {
-                    commit_text();
-                    glib::Propagation::Stop
-                } else {
-                    glib::Propagation::Proceed
-                }
-            }
-        ));
-        popover.add_controller(key_controller);
-
-        let esc_controller = gtk::EventControllerKey::new();
-        esc_controller.set_propagation_phase(gtk::PropagationPhase::Bubble);
-        esc_controller.connect_key_pressed(glib::clone!(
-            #[weak]
-            popover,
-            #[weak]
-            font_dropdown,
-            #[upgrade_or]
-            glib::Propagation::Proceed,
-            move |_, keyval, _, _| {
-                if keyval == gdk::Key::Escape {
-                    let mut child = font_dropdown.first_child();
-                    while let Some(widget) = child {
-                        if widget
-                            .downcast_ref::<gtk::Popover>()
-                            .is_some_and(|p| p.is_visible())
-                        {
-                            return glib::Propagation::Proceed;
-                        }
-                        child = widget.next_sibling();
-                    }
-                    popover.popdown();
-                    glib::Propagation::Stop
-                } else {
-                    glib::Propagation::Proceed
-                }
-            }
-        ));
-        popover.add_controller(esc_controller);
-
-        popover.popup();
-        text_view.grab_focus();
+    if at.wrap {
+        let wrap_width = (image_width - at.x)
+            .max(at.font_size.max(64.).min(image_width))
+            .max(1.);
+        layout.set_width((wrap_width * pango::SCALE as f64) as i32);
+        layout.set_wrap(pango::WrapMode::WordChar);
+    } else {
+        layout.set_width(-1);
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn draw_text_styled(
-        &self,
-        text: &str,
-        x: f64,
-        y: f64,
-        family: &str,
-        font_size: f64,
-        bold: bool,
-        italic: bool,
-        wrap: bool,
-    ) {
-        let (layout, dirty) = {
-            let mut slot = self.surface.borrow_mut();
-            let Some(surface) = slot.as_mut() else {
-                return;
-            };
-            let Ok(cr) = cairo::Context::new(&*surface) else {
-                return;
-            };
+    let (ink, logical) = layout.pixel_extents();
+    let rel_min_x = (ink.x().min(logical.x()) as f64) - 2.;
+    let rel_min_y = (ink.y().min(logical.y()) as f64) - 2.;
+    let rel_max_x = ((ink.x() + ink.width()).max(logical.x() + logical.width()) as f64) + 2.;
+    let rel_max_y = ((ink.y() + ink.height()).max(logical.y() + logical.height()) as f64) + 2.;
+    (rel_min_x, rel_min_y, rel_max_x, rel_max_y)
+}
 
-            let layout = pangocairo::functions::create_layout(&cr);
-            layout.set_text(text);
+fn build_memory_texture_from_surface(surface: &mut cairo::ImageSurface) -> Option<gdk::MemoryTexture> {
+    surface.flush();
+    let w = surface.width();
+    let h = surface.height();
+    if w < 1 || h < 1 {
+        return None;
+    }
+    let stride = surface.stride().max(0) as usize;
+    let row_bytes = (w as usize).checked_mul(4)?;
+    let required = stride.checked_mul(h as usize)?;
+    if stride < row_bytes {
+        return None;
+    }
+    let data = surface.data().ok()?;
+    if data.len() < required {
+        return None;
+    }
+    let bytes = glib::Bytes::from(&*data);
+    Some(gdk::MemoryTexture::new(
+        w,
+        h,
+        gdk::MemoryFormat::B8g8r8a8Premultiplied,
+        &bytes,
+        stride,
+    ))
+}
 
-            let mut font = pango::FontDescription::new();
-            font.set_family(family);
-            font.set_absolute_size(font_size * pango::SCALE as f64);
-            if bold {
-                font.set_weight(pango::Weight::Bold);
+fn paint_stroke_tiles(
+    cr: &cairo::Context,
+    overlay: &StrokeTileOverlay,
+    grouped: bool,
+    alpha: f64,
+    visible_image_rect: Option<(f64, f64, f64, f64)>,
+) {
+    let tile_range = visible_image_rect.map(|(vx0, vy0, vx1, vy1)| {
+        let tx0 = (vx0.floor() as i32).div_euclid(STROKE_TILE_SIZE);
+        let ty0 = (vy0.floor() as i32).div_euclid(STROKE_TILE_SIZE);
+        let tx1 = (vx1.ceil() as i32).div_euclid(STROKE_TILE_SIZE);
+        let ty1 = (vy1.ceil() as i32).div_euclid(STROKE_TILE_SIZE);
+        (tx0, ty0, tx1, ty1)
+    });
+
+    let paint_tiles = |cr: &cairo::Context| {
+        for (&(tx, ty), tile) in &overlay.tiles {
+            if let Some((tx0, ty0, tx1, ty1)) = tile_range
+                && (tx < tx0 || tx > tx1 || ty < ty0 || ty > ty1)
+            {
+                continue;
             }
-            if italic {
-                font.set_style(pango::Style::Italic);
-            }
-            layout.set_font_description(Some(&font));
-
-            if wrap {
-                let image_width = surface.width() as f64;
-                let wrap_width = (image_width - x)
-                    .max(font_size.max(64.).min(image_width))
-                    .max(1.);
-                layout.set_width((wrap_width * pango::SCALE as f64) as i32);
-                layout.set_wrap(pango::WrapMode::WordChar);
-            }
-
-            let (ink, logical) = layout.pixel_extents();
-            let min_x = x + (ink.x().min(logical.x()) as f64) - 2.;
-            let min_y = y + (ink.y().min(logical.y()) as f64) - 2.;
-            let max_x =
-                x + ((ink.x() + ink.width()).max(logical.x() + logical.width()) as f64) + 2.;
-            let max_y =
-                y + ((ink.y() + ink.height()).max(logical.y() + logical.height()) as f64) + 2.;
-            (layout, Dirty::Rect(min_x, min_y, max_x, max_y))
-        };
-
-        self.push_undo(dirty);
-
-        {
-            let mut slot = self.surface.borrow_mut();
-            let Some(surface) = slot.as_mut() else {
-                return;
-            };
-            let Ok(cr) = cairo::Context::new(&*surface) else {
-                return;
-            };
-
-            if let Some(sel) = *self.selection.borrow() {
-                let (sx0, sy0, sx1, sy1) = normalized_selection(sel);
-                cr.rectangle(sx0, sy0, sx1 - sx0, sy1 - sy0);
-                cr.clip();
-            }
-
-            let [red, green, blue, alpha] = self.surface_color();
-            cr.set_source_rgba(red, green, blue, alpha);
-            cr.move_to(x, y);
-            pangocairo::functions::show_layout(&cr, &layout);
-            drop(cr);
-            surface.flush();
+            let _ = cr.set_source_surface(
+                tile,
+                (tx * STROKE_TILE_SIZE) as f64,
+                (ty * STROKE_TILE_SIZE) as f64,
+            );
+            let _ = cr.paint();
         }
+    };
 
-        self.invalidate_texture();
-        self.mark_changed();
+    if grouped {
+        cr.push_group();
+        paint_tiles(cr);
+        if cr.pop_group_to_source().is_ok() {
+            cr.set_operator(cairo::Operator::Over);
+            let _ = cr.paint_with_alpha(alpha);
+        }
+    } else {
+        cr.set_operator(cairo::Operator::Over);
+        paint_tiles(cr);
     }
 }
 
@@ -3561,16 +4143,24 @@ fn rotate_surface_90(
         let mut dst_data = dst.data().ok()?;
         let w_u = w as usize;
         let h_u = h as usize;
-        for y in 0..h_u {
-            for x in 0..w_u {
-                let (dst_x, dst_y) = if clockwise {
-                    (h_u - 1 - y, x)
-                } else {
-                    (y, w_u - 1 - x)
-                };
-                let src_off = y * src_stride + x * 4;
-                let dst_off = dst_y * dst_stride + dst_x * 4;
-                dst_data[dst_off..dst_off + 4].copy_from_slice(&src[src_off..src_off + 4]);
+        const TILE: usize = 32;
+        for by in (0..h_u).step_by(TILE) {
+            let y_end = (by + TILE).min(h_u);
+            for bx in (0..w_u).step_by(TILE) {
+                let x_end = (bx + TILE).min(w_u);
+                for y in by..y_end {
+                    let src_row = y * src_stride;
+                    for x in bx..x_end {
+                        let (dst_x, dst_y) = if clockwise {
+                            (h_u - 1 - y, x)
+                        } else {
+                            (y, w_u - 1 - x)
+                        };
+                        let src_off = src_row + x * 4;
+                        let dst_off = dst_y * dst_stride + dst_x * 4;
+                        dst_data[dst_off..dst_off + 4].copy_from_slice(&src[src_off..src_off + 4]);
+                    }
+                }
             }
         }
     }
@@ -3586,18 +4176,21 @@ fn flip_surface_horizontal(surface: &mut cairo::ImageSurface) -> bool {
         return false;
     }
     let stride = surface.stride().max(0) as usize;
+    let Some(row_bytes) = (w as usize).checked_mul(4) else {
+        return false;
+    };
+    if stride < row_bytes {
+        return false;
+    }
     let Ok(mut data) = surface.data() else {
         return false;
     };
     let w_u = w as usize;
     for y in 0..h as usize {
         let row_start = y * stride;
+        let (pixels, _) = data[row_start..row_start + row_bytes].as_chunks_mut::<4>();
         for x in 0..(w_u / 2) {
-            let left = row_start + x * 4;
-            let right = row_start + (w_u - 1 - x) * 4;
-            for c in 0..4 {
-                data.swap(left + c, right + c);
-            }
+            pixels.swap(x, w_u - 1 - x);
         }
     }
     drop(data);
@@ -3633,11 +4226,11 @@ fn flip_surface_vertical(surface: &mut cairo::ImageSurface) -> bool {
     true
 }
 
-fn encode_cropped_png(
+fn render_cropped_surface(
     surface: Option<&mut cairo::ImageSurface>,
     float: Option<(&mut cairo::ImageSurface, (f64, f64))>,
     selection: (f64, f64, f64, f64),
-) -> Option<Vec<u8>> {
+) -> Option<cairo::ImageSurface> {
     let (x0, y0, x1, y1) = normalized_selection(selection);
     let width_f = (x1 - x0).round().max(1.);
     let height_f = (y1 - y0).round().max(1.);
@@ -3654,11 +4247,7 @@ fn encode_cropped_png(
         return None;
     }
 
-    let row_bytes = (width as usize).checked_mul(4)?;
-    let total_bytes = row_bytes.checked_mul(height as usize)?;
-    let row_stride = i32::try_from(row_bytes).ok()?;
-
-    let mut cropped = cairo::ImageSurface::create(cairo::Format::ARgb32, width, height).ok()?;
+    let cropped = cairo::ImageSurface::create(cairo::Format::ARgb32, width, height).ok()?;
     let cr = cairo::Context::new(&cropped).ok()?;
 
     if let Some(surface) = surface {
@@ -3674,6 +4263,20 @@ fn encode_cropped_png(
     }
 
     drop(cr);
+    Some(cropped)
+}
+
+fn encode_cropped_png(
+    surface: Option<&mut cairo::ImageSurface>,
+    float: Option<(&mut cairo::ImageSurface, (f64, f64))>,
+    selection: (f64, f64, f64, f64),
+) -> Option<Vec<u8>> {
+    let mut cropped = render_cropped_surface(surface, float, selection)?;
+    let width = cropped.width();
+    let height = cropped.height();
+    let row_bytes = (width as usize).checked_mul(4)?;
+    let total_bytes = row_bytes.checked_mul(height as usize)?;
+    let row_stride = i32::try_from(row_bytes).ok()?;
     cropped.flush();
 
     let stride = cropped.stride().max(0) as usize;
@@ -3719,14 +4322,15 @@ fn encode_cropped_png(
     pixbuf.save_to_bufferv("png", &[]).ok()
 }
 
-fn prepare_paste_pixbuf(
-    pixbuf: &gdk_pixbuf::Pixbuf,
+fn compute_paste_placement(
+    src_width: i32,
+    src_height: i32,
     canvas_width: f64,
     canvas_height: f64,
     selection: Option<(f64, f64, f64, f64)>,
-) -> Result<Option<(i32, i32, gdk_pixbuf::Pixbuf)>, glib::Error> {
-    if canvas_width < 1. || canvas_height < 1. {
-        return Ok(None);
+) -> Option<(i32, i32, i32, i32)> {
+    if canvas_width < 1. || canvas_height < 1. || src_width < 1 || src_height < 1 {
+        return None;
     }
 
     let (origin_x, origin_y, slot_width, slot_height) = match selection {
@@ -3746,15 +4350,33 @@ fn prepare_paste_pixbuf(
     let avail_w = (canvas_width as i32 - target_x).min(slot_width.round() as i32);
     let avail_h = (canvas_height as i32 - target_y).min(slot_height.round() as i32);
     if avail_w < 1 || avail_h < 1 {
-        return Ok(None);
+        return None;
     }
 
-    let scale = (avail_w as f64 / pixbuf.width() as f64)
-        .min(avail_h as f64 / pixbuf.height() as f64)
+    let scale = (avail_w as f64 / src_width as f64)
+        .min(avail_h as f64 / src_height as f64)
         .min(1.);
 
-    let width = ((pixbuf.width() as f64 * scale).round() as i32).clamp(1, avail_w);
-    let height = ((pixbuf.height() as f64 * scale).round() as i32).clamp(1, avail_h);
+    let width = ((src_width as f64 * scale).round() as i32).clamp(1, avail_w);
+    let height = ((src_height as f64 * scale).round() as i32).clamp(1, avail_h);
+    Some((target_x, target_y, width, height))
+}
+
+fn prepare_paste_pixbuf(
+    pixbuf: &gdk_pixbuf::Pixbuf,
+    canvas_width: f64,
+    canvas_height: f64,
+    selection: Option<(f64, f64, f64, f64)>,
+) -> Result<Option<(i32, i32, gdk_pixbuf::Pixbuf)>, glib::Error> {
+    let Some((target_x, target_y, width, height)) = compute_paste_placement(
+        pixbuf.width(),
+        pixbuf.height(),
+        canvas_width,
+        canvas_height,
+        selection,
+    ) else {
+        return Ok(None);
+    };
 
     let Some(scaled) = pixbuf.scale_simple(width, height, gdk_pixbuf::InterpType::Bilinear) else {
         return Ok(None);
@@ -3794,47 +4416,39 @@ fn paste_pixbuf_onto_surface(
     true
 }
 
-fn draw_checkerboard(cr: &cairo::Context, width: f64, height: f64) {
-    const CELL: f64 = 12.;
+fn checkerboard_tile_texture(is_dark: bool) -> Option<gdk::MemoryTexture> {
+    const CELL: usize = 12;
+    const SIZE: usize = CELL * 2;
 
     thread_local! {
-        /// 2×2 cell tile, built once and reused as a repeating pattern.
-        static TILE: std::cell::RefCell<Option<cairo::ImageSurface>> =
-            const { std::cell::RefCell::new(None) };
+        /// 2×2 cell tiles (light, dark), built once and reused for GPU `push_repeat`.
+        static TILES: std::cell::RefCell<(Option<gdk::MemoryTexture>, Option<gdk::MemoryTexture>)> =
+            const { std::cell::RefCell::new((None, None)) };
     }
 
-    let tile = TILE.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        if slot.is_none() {
-            let size = (CELL * 2.) as i32;
-            let Ok(surface) = cairo::ImageSurface::create(cairo::Format::ARgb32, size, size)
-            else {
-                return None;
-            };
-            let Ok(tile_cr) = cairo::Context::new(&surface) else {
-                return None;
-            };
-            tile_cr.set_source_rgb(0.16, 0.16, 0.18);
-            let _ = tile_cr.paint();
-            tile_cr.set_source_rgb(0.22, 0.22, 0.25);
-            tile_cr.rectangle(0., 0., CELL, CELL);
-            tile_cr.rectangle(CELL, CELL, CELL, CELL);
-            let _ = tile_cr.fill();
-            *slot = Some(surface);
+    TILES.with(|slot| {
+        let mut tiles = slot.borrow_mut();
+        let target = if is_dark { &mut tiles.1 } else { &mut tiles.0 };
+        if target.is_none() {
+            let (c1, c2): (u8, u8) = if is_dark { (51, 66) } else { (199, 219) };
+            let mut buf = Vec::with_capacity(SIZE * SIZE * 4);
+            for y in 0..SIZE {
+                for x in 0..SIZE {
+                    let v = if (x < CELL) == (y < CELL) { c2 } else { c1 };
+                    buf.extend_from_slice(&[v, v, v, 255]);
+                }
+            }
+            let bytes = glib::Bytes::from_owned(buf);
+            *target = Some(gdk::MemoryTexture::new(
+                SIZE as i32,
+                SIZE as i32,
+                gdk::MemoryFormat::B8g8r8a8Premultiplied,
+                &bytes,
+                SIZE * 4,
+            ));
         }
-        slot.as_ref().cloned()
-    });
-
-    let Some(tile) = tile else {
-        return;
-    };
-
-    let pattern = cairo::SurfacePattern::create(&tile);
-    pattern.set_extend(cairo::Extend::Repeat);
-    pattern.set_filter(cairo::Filter::Nearest);
-    let _ = cr.set_source(&pattern);
-    cr.rectangle(0., 0., width, height);
-    let _ = cr.fill();
+        target.clone()
+    })
 }
 
 fn draw_selection(cr: &cairo::Context, start: &(f64, f64), end: &(f64, f64), scale: f64) {
@@ -3953,15 +4567,20 @@ fn stroke_line_width(tool: DrawTool, line_width: f64) -> f64 {
     }
 }
 
-/// Largest blur radius the UI offers, so filters always copy enough context
-/// around the selection to sample their neighbourhood correctly.
-const FILTER_MARGIN: i64 = 32;
+/// Return the pixel margin required outside a selection for `filter`.
+fn filter_margin(filter: DrawFilter) -> i64 {
+    match filter {
+        DrawFilter::Blur(r) => r.clamp(1, 32) as i64,
+        DrawFilter::Sharpen(_) => 1,
+        _ => 0,
+    }
+}
 
 /// A rectangle of RGBA pixels copied out of the canvas surface.
 ///
 /// `inner` is the part the filter may modify, relative to the rectangle: a
-/// blur reads `FILTER_MARGIN` pixels outside it but must not smear the
-/// surrounding pixels beyond the selection.
+/// blur reads `filter_margin(filter)` pixels outside it but must not smear
+/// the surrounding pixels beyond the selection.
 struct ImageRegion {
     left: usize,
     top: usize,
@@ -4006,10 +4625,20 @@ fn filter_pixels(filter: DrawFilter, region: &mut ImageRegion) {
                         continue;
                     }
 
-                    let a_f = alpha as f64 / 255.;
-                    let blue = (data[offset] as f64 / a_f).clamp(0., 255.);
-                    let green = (data[offset + 1] as f64 / a_f).clamp(0., 255.);
-                    let red = (data[offset + 2] as f64 / a_f).clamp(0., 255.);
+                    let (red, green, blue) = if alpha == 255 {
+                        (
+                            data[offset + 2] as f64,
+                            data[offset + 1] as f64,
+                            data[offset] as f64,
+                        )
+                    } else {
+                        let a_f = alpha as f64 / 255.;
+                        (
+                            (data[offset + 2] as f64 / a_f).clamp(0., 255.),
+                            (data[offset + 1] as f64 / a_f).clamp(0., 255.),
+                            (data[offset] as f64 / a_f).clamp(0., 255.),
+                        )
+                    };
 
                     let (out_r, out_g, out_b) = match filter {
                         DrawFilter::Grayscale => {
@@ -4040,10 +4669,17 @@ fn filter_pixels(filter: DrawFilter, region: &mut ImageRegion) {
                         _ => unreachable!(),
                     };
 
-                    let premul = |c: f64| -> u8 { ((c.clamp(0., 255.) * a_f) as u8).min(alpha) };
-                    data[offset] = premul(out_b);
-                    data[offset + 1] = premul(out_g);
-                    data[offset + 2] = premul(out_r);
+                    if alpha == 255 {
+                        data[offset] = out_b.clamp(0., 255.) as u8;
+                        data[offset + 1] = out_g.clamp(0., 255.) as u8;
+                        data[offset + 2] = out_r.clamp(0., 255.) as u8;
+                    } else {
+                        let a_f = alpha as f64 / 255.;
+                        let premul = |c: f64| -> u8 { ((c.clamp(0., 255.) * a_f) as u8).min(alpha) };
+                        data[offset] = premul(out_b);
+                        data[offset + 1] = premul(out_g);
+                        data[offset + 2] = premul(out_r);
+                    }
                 }
             }
         }
@@ -4084,119 +4720,170 @@ fn filter_pixels(filter: DrawFilter, region: &mut ImageRegion) {
             }
         }
         DrawFilter::Blur(radius) => {
-            // 2-pass separable sliding-window box blur: O(W * H) independent of radius.
+            // Strip-wise 2-pass separable sliding-window integer box blur:
+            // holds only (STRIP_ROWS + 2 * r) * inner_w pixels in `horiz`.
+            const STRIP_ROWS: usize = 256;
             let radius = radius.clamp(1, 32) as usize;
             let inner_w = right - left;
-            let h_top = top.saturating_sub(radius);
-            let h_bottom = (bottom + radius).min(height);
-            let h_rows = h_bottom - h_top;
-            let mut horiz = vec![[0.0f32; 4]; h_rows * inner_w];
+            let max_h_rows = (bottom - top).min(STRIP_ROWS) + 2 * radius;
+            let mut horiz: Vec<[u8; 4]> = Vec::with_capacity(max_h_rows * inner_w);
+            let mut prev_h_top = 0usize;
+            let mut prev_h_bottom = 0usize;
+            let mut has_prev = false;
 
-            for y in h_top..h_bottom {
-                let wx0 = left.saturating_sub(radius);
-                let wx1 = (left + radius + 1).min(width);
-                let mut sum = [0u32; 4];
-                for sx in wx0..wx1 {
-                    let off = y * stride + sx * 4;
-                    for c in 0..4 {
-                        sum[c] += data[off + c] as u32;
-                    }
-                }
-                let mut count = (wx1 - wx0) as u32;
-                let row_out = (y - h_top) * inner_w;
-                for c in 0..4 {
-                    horiz[row_out][c] = sum[c] as f32 / count.max(1) as f32;
-                }
+            let mut strip_top = top;
+            while strip_top < bottom {
+                let strip_bottom = (strip_top + STRIP_ROWS).min(bottom);
+                let h_top = strip_top.saturating_sub(radius);
+                let h_bottom = (strip_bottom + radius).min(height);
+                let h_rows = h_bottom - h_top;
 
-                for x in (left + 1)..right {
-                    if x > radius {
-                        let rem_x = x - radius - 1;
-                        let off = y * stride + rem_x * 4;
-                        for c in 0..4 {
-                            sum[c] -= data[off + c] as u32;
-                        }
-                        count -= 1;
-                    }
-                    if x + radius < width {
-                        let add_x = x + radius;
-                        let off = y * stride + add_x * 4;
+                let new_h_start = if has_prev && h_top < prev_h_bottom {
+                    let reuse_start = (h_top - prev_h_top) * inner_w;
+                    let reuse_end = (prev_h_bottom - prev_h_top) * inner_w;
+                    horiz.copy_within(reuse_start..reuse_end, 0);
+                    horiz.resize(h_rows * inner_w, [0; 4]);
+                    prev_h_bottom
+                } else {
+                    horiz.clear();
+                    horiz.resize(h_rows * inner_w, [0; 4]);
+                    h_top
+                };
+
+                for y in new_h_start..h_bottom {
+                    let wx0 = left.saturating_sub(radius);
+                    let wx1 = (left + radius + 1).min(width);
+                    let mut sum = [0u32; 4];
+                    for sx in wx0..wx1 {
+                        let off = y * stride + sx * 4;
                         for c in 0..4 {
                             sum[c] += data[off + c] as u32;
                         }
-                        count += 1;
                     }
-                    let out_idx = row_out + (x - left);
+                    let mut count = (wx1 - wx0) as u32;
+                    let row_out = (y - h_top) * inner_w;
                     for c in 0..4 {
-                        horiz[out_idx][c] = sum[c] as f32 / count.max(1) as f32;
+                        horiz[row_out][c] = ((sum[c] + count / 2) / count.max(1)).min(255) as u8;
                     }
-                }
-            }
 
-            for x in left..right {
-                let col = x - left;
-                let wy0 = top.saturating_sub(radius);
-                let wy1 = (top + radius + 1).min(height);
-                let mut sum = [0.0f32; 4];
-                for sy in wy0..wy1 {
-                    let idx = (sy - h_top) * inner_w + col;
-                    for c in 0..4 {
-                        sum[c] += horiz[idx][c];
+                    for x in (left + 1)..right {
+                        if x > radius {
+                            let rem_x = x - radius - 1;
+                            let off = y * stride + rem_x * 4;
+                            for c in 0..4 {
+                                sum[c] -= data[off + c] as u32;
+                            }
+                            count -= 1;
+                        }
+                        if x + radius < width {
+                            let add_x = x + radius;
+                            let off = y * stride + add_x * 4;
+                            for c in 0..4 {
+                                sum[c] += data[off + c] as u32;
+                            }
+                            count += 1;
+                        }
+                        let out_idx = row_out + (x - left);
+                        for c in 0..4 {
+                            horiz[out_idx][c] = ((sum[c] + count / 2) / count.max(1)).min(255) as u8;
+                        }
                     }
-                }
-                let mut count = (wy1 - wy0) as f32;
-                let out_off = top * stride + x * 4;
-                for c in 0..4 {
-                    data[out_off + c] = (sum[c] / count.max(1.0)).round().clamp(0., 255.) as u8;
                 }
 
-                for y in (top + 1)..bottom {
-                    if y > radius {
-                        let rem_y = y - radius - 1;
-                        let idx = (rem_y - h_top) * inner_w + col;
+                for x in left..right {
+                    let col = x - left;
+                    let wy0 = strip_top.saturating_sub(radius);
+                    let wy1 = (strip_top + radius + 1).min(height);
+                    let mut sum = [0u32; 4];
+                    for sy in wy0..wy1 {
+                        let idx = (sy - h_top) * inner_w + col;
                         for c in 0..4 {
-                            sum[c] -= horiz[idx][c];
+                            sum[c] += horiz[idx][c] as u32;
                         }
-                        count -= 1.0;
                     }
-                    if y + radius < height {
-                        let add_y = y + radius;
-                        let idx = (add_y - h_top) * inner_w + col;
-                        for c in 0..4 {
-                            sum[c] += horiz[idx][c];
-                        }
-                        count += 1.0;
-                    }
-                    let out_off = y * stride + x * 4;
+                    let mut count = (wy1 - wy0) as u32;
+                    let out_off = strip_top * stride + x * 4;
                     for c in 0..4 {
-                        data[out_off + c] =
-                            (sum[c] / count.max(1.0)).round().clamp(0., 255.) as u8;
+                        data[out_off + c] = ((sum[c] + count / 2) / count.max(1)).min(255) as u8;
+                    }
+
+                    for y in (strip_top + 1)..strip_bottom {
+                        if y > radius {
+                            let rem_y = y - radius - 1;
+                            let idx = (rem_y - h_top) * inner_w + col;
+                            for c in 0..4 {
+                                sum[c] -= horiz[idx][c] as u32;
+                            }
+                            count -= 1;
+                        }
+                        if y + radius < height {
+                            let add_y = y + radius;
+                            let idx = (add_y - h_top) * inner_w + col;
+                            for c in 0..4 {
+                                sum[c] += horiz[idx][c] as u32;
+                            }
+                            count += 1;
+                        }
+                        let out_off = y * stride + x * 4;
+                        for c in 0..4 {
+                            data[out_off + c] = ((sum[c] + count / 2) / count.max(1)).min(255) as u8;
+                        }
                     }
                 }
+
+                prev_h_top = h_top;
+                prev_h_bottom = h_bottom;
+                has_prev = true;
+                strip_top = strip_bottom;
             }
         }
         DrawFilter::Sharpen(amount) => {
-            let source = data.to_vec();
+            let mut ring = vec![0u8; 3 * stride];
+            let load_row = |ring: &mut [u8], data: &[u8], row: usize| {
+                let slot = (row % 3) * stride;
+                let src = row * stride;
+                ring[slot..slot + stride].copy_from_slice(&data[src..src + stride]);
+            };
+            if top > 0 {
+                load_row(&mut ring, data, top - 1);
+            }
+            load_row(&mut ring, data, top);
+            if top + 1 < height {
+                load_row(&mut ring, data, top + 1);
+            }
+
             for y in top..bottom {
+                if y > top && y + 1 < height {
+                    load_row(&mut ring, data, y + 1);
+                }
+                let center_row = (y % 3) * stride;
+                let y_start = y.saturating_sub(1);
+                let y_end = (y + 2).min(height);
+
                 for x in left..right {
                     let mut sums = [0u32; 3];
                     let mut samples = 0u32;
-                    for sample_y in y.saturating_sub(1)..(y + 2).min(height) {
-                        for sample_x in x.saturating_sub(1)..(x + 2).min(width) {
-                            let offset = sample_y * stride + sample_x * 4;
+                    let x_start = x.saturating_sub(1);
+                    let x_end = (x + 2).min(width);
+                    for sample_y in y_start..y_end {
+                        let row_off = (sample_y % 3) * stride;
+                        for sample_x in x_start..x_end {
+                            let offset = row_off + sample_x * 4;
                             for index in 0..3 {
-                                sums[index] += source[offset + index] as u32;
+                                sums[index] += ring[offset + index] as u32;
                             }
                             samples += 1;
                         }
                     }
 
-                    let offset = y * stride + x * 4;
-                    let alpha = source[offset + 3] as f64;
+                    let ring_off = center_row + x * 4;
+                    let out_off = y * stride + x * 4;
+                    let alpha = ring[ring_off + 3] as f64;
                     let samples = samples.max(1) as f64;
                     for index in 0..3 {
                         let blurred = sums[index] as f64 / samples;
-                        let value = source[offset + index] as f64;
-                        data[offset + index] =
+                        let value = ring[ring_off + index] as f64;
+                        data[out_off + index] =
                             (value + (value - blurred) * amount).clamp(0., alpha) as u8;
                     }
                 }
@@ -4493,6 +5180,14 @@ fn pixel_matches(
     target_straight: [u8; 4],
     tolerance: u8,
 ) -> bool {
+    if pixel == target {
+        return true;
+    }
+    if pixel[3] == 255 && target[3] == 255 {
+        return pixel[0].abs_diff(target[0]) <= tolerance
+            && pixel[1].abs_diff(target[1]) <= tolerance
+            && pixel[2].abs_diff(target[2]) <= tolerance;
+    }
     if pixel[3].abs_diff(target[3]) > tolerance {
         return false;
     }
@@ -4527,9 +5222,11 @@ impl BitSet {
     }
 }
 
+type FloodFillResult = (Vec<(usize, usize, usize)>, (usize, usize, usize, usize));
+
 #[allow(clippy::too_many_arguments)]
-fn flood_fill(
-    data: &mut [u8],
+fn collect_flood_fill(
+    data: &[u8],
     width: usize,
     height: usize,
     stride: usize,
@@ -4537,7 +5234,7 @@ fn flood_fill(
     start_y: usize,
     new_pixel: [u8; 4],
     bounds: Option<(usize, usize, usize, usize)>,
-) -> bool {
+) -> Option<FloodFillResult> {
     let (min_x, min_y, max_x, max_y) = bounds.unwrap_or((0, 0, width, height));
     let min_x = min_x.min(width);
     let max_x = max_x.min(width);
@@ -4545,32 +5242,31 @@ fn flood_fill(
     let max_y = max_y.min(height);
 
     if start_x < min_x || start_x >= max_x || start_y < min_y || start_y >= max_y {
-        return false;
+        return None;
     }
 
     let index = start_y * stride + start_x * 4;
     if index + 4 > data.len() {
-        return false;
+        return None;
     }
     let target = [data[index], data[index + 1], data[index + 2], data[index + 3]];
     if target == new_pixel {
-        return false;
+        return None;
     }
 
     let target_straight = unpremultiply_pixel(target);
     let tolerance = 24u8;
     let region_w = max_x - min_x;
     let region_h = max_y - min_y;
-    let Some(total_pixels) = region_w.checked_mul(region_h) else {
-        return false;
-    };
+    let total_pixels = region_w.checked_mul(region_h)?;
 
     let mut visited = BitSet::new(total_pixels);
     let mut stack = Vec::with_capacity(256);
+    let mut spans = Vec::with_capacity(64);
+    let mut bbox = (usize::MAX, usize::MAX, 0usize, 0usize);
     stack.push((start_x, start_y));
-    let mut changed = false;
 
-    let is_match = |data: &[u8], x: usize, y: usize| -> bool {
+    let is_match = |x: usize, y: usize| -> bool {
         let idx = y * stride + x * 4;
         let pixel = [data[idx], data[idx + 1], data[idx + 2], data[idx + 3]];
         pixel_matches(pixel, target, target_straight, tolerance)
@@ -4578,14 +5274,14 @@ fn flood_fill(
 
     while let Some((x, y)) = stack.pop() {
         let vy = y - min_y;
-        if visited.get(vy * region_w + (x - min_x)) || !is_match(data, x, y) {
+        if visited.get(vy * region_w + (x - min_x)) || !is_match(x, y) {
             continue;
         }
 
         let mut span_left = x;
         while span_left > min_x
             && !visited.get(vy * region_w + (span_left - 1 - min_x))
-            && is_match(data, span_left - 1, y)
+            && is_match(span_left - 1, y)
         {
             span_left -= 1;
         }
@@ -4593,24 +5289,27 @@ fn flood_fill(
         let mut span_right = x;
         while span_right + 1 < max_x
             && !visited.get(vy * region_w + (span_right + 1 - min_x))
-            && is_match(data, span_right + 1, y)
+            && is_match(span_right + 1, y)
         {
             span_right += 1;
         }
+
+        spans.push((y, span_left, span_right));
+        bbox.0 = bbox.0.min(span_left);
+        bbox.1 = bbox.1.min(y);
+        bbox.2 = bbox.2.max(span_right);
+        bbox.3 = bbox.3.max(y);
 
         let mut above_added = false;
         let mut below_added = false;
 
         for cx in span_left..=span_right {
             visited.set(vy * region_w + (cx - min_x));
-            let idx = y * stride + cx * 4;
-            data[idx..idx + 4].copy_from_slice(&new_pixel);
-            changed = true;
 
             if y > min_y {
                 let ay = y - 1;
                 let avis = (ay - min_y) * region_w + (cx - min_x);
-                if !visited.get(avis) && is_match(data, cx, ay) {
+                if !visited.get(avis) && is_match(cx, ay) {
                     if !above_added {
                         stack.push((cx, ay));
                         above_added = true;
@@ -4623,7 +5322,7 @@ fn flood_fill(
             if y + 1 < max_y {
                 let by = y + 1;
                 let bvis = (by - min_y) * region_w + (cx - min_x);
-                if !visited.get(bvis) && is_match(data, cx, by) {
+                if !visited.get(bvis) && is_match(cx, by) {
                     if !below_added {
                         stack.push((cx, by));
                         below_added = true;
@@ -4635,7 +5334,43 @@ fn flood_fill(
         }
     }
 
-    changed
+    (!spans.is_empty()).then_some((spans, bbox))
+}
+
+fn apply_flood_fill_spans(
+    data: &mut [u8],
+    stride: usize,
+    spans: &[(usize, usize, usize)],
+    new_pixel: [u8; 4],
+) {
+    for &(y, span_left, span_right) in spans {
+        let row_start = y * stride + span_left * 4;
+        let row_end = y * stride + (span_right + 1) * 4;
+        for px in data[row_start..row_end].as_chunks_mut::<4>().0 {
+            px.copy_from_slice(&new_pixel);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cfg(test)]
+fn flood_fill(
+    data: &mut [u8],
+    width: usize,
+    height: usize,
+    stride: usize,
+    start_x: usize,
+    start_y: usize,
+    new_pixel: [u8; 4],
+    bounds: Option<(usize, usize, usize, usize)>,
+) -> bool {
+    let Some((spans, _)) =
+        collect_flood_fill(data, width, height, stride, start_x, start_y, new_pixel, bounds)
+    else {
+        return false;
+    };
+    apply_flood_fill_spans(data, stride, &spans, new_pixel);
+    true
 }
 
 #[cfg(test)]
@@ -4673,7 +5408,7 @@ mod tests {
 
     fn make_surface(width: i32, height: i32, fill: impl Fn(i32, i32) -> [u8; 4]) -> cairo::ImageSurface {
         let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, width, height).unwrap();
-        let stride = surface.stride() as usize;
+        let stride = surface.stride().max(0) as usize;
         {
             let mut data = surface.data().unwrap();
             for y in 0..height {
@@ -4689,7 +5424,7 @@ mod tests {
 
     fn read_surface_pixel(surface: &mut cairo::ImageSurface, x: i32, y: i32) -> [u8; 4] {
         surface.flush();
-        let stride = surface.stride() as usize;
+        let stride = surface.stride().max(0) as usize;
         let data = surface.data().unwrap();
         let off = y as usize * stride + x as usize * 4;
         data[off..off + 4].try_into().unwrap()
@@ -5087,42 +5822,18 @@ mod tests {
         }
     }
 
-    fn find_widget_of_type<T: IsA<gtk::Widget>>(root: &impl IsA<gtk::Widget>) -> Option<T> {
-        let mut child = root.first_child();
-        while let Some(widget) = child {
-            if let Ok(found) = widget.clone().downcast::<T>() {
-                return Some(found);
-            }
-            if let Some(found) = find_widget_of_type::<T>(&widget) {
-                return Some(found);
-            }
-            child = widget.next_sibling();
-        }
-        None
-    }
-
-    fn find_button_by_label(root: &impl IsA<gtk::Widget>, label: &str) -> Option<gtk::Button> {
-        let mut child = root.first_child();
-        while let Some(widget) = child {
-            if let Ok(btn) = widget.clone().downcast::<gtk::Button>()
-                && btn.label().as_deref() == Some(label)
-            {
-                return Some(btn);
-            }
-            if let Some(found) = find_button_by_label(&widget, label) {
-                return Some(found);
-            }
-            child = widget.next_sibling();
-        }
-        None
-    }
-
     #[test]
     fn live_draw_canvas_text_apply_and_all_tools_no_crash() {
-        if gtk::init().is_err() {
+        if gtk::init().is_err() || adw::init().is_err() {
             // Skip gracefully only if no display server is available at all.
             return;
         }
+
+        // Verify modernized UI templates instantiate cleanly with 0 GTK criticals.
+        let props_view = glib::Object::new::<crate::widgets::LpPropertiesView>();
+        props_view.set_image(None::<&crate::widgets::LpImage>);
+        let img_view = glib::Object::new::<crate::widgets::LpImageView>();
+        assert!(img_view.current_index_and_total().is_none());
 
         let window = gtk::Window::new();
         window.set_default_size(400, 300);
@@ -5144,44 +5855,78 @@ mod tests {
         canvas.queue_draw();
         flush_gtk_events();
 
-        // 1. Test Text Tool Apply (the exact crash scenario) + resize + tool-switch + dispose.
-        canvas.set_tool(DrawTool::Text);
-        canvas.imp().show_text_popover(150., 120., 50., 40.);
-        flush_gtk_events();
-        assert!(canvas.has_active_text_popover());
+        // 1. Test live on-canvas WYSIWYG Text Tool: begin, type, style, drag, snapshot, commit, auto-commit, cancel.
+        let text_events: std::rc::Rc<RefCell<Vec<bool>>> =
+            std::rc::Rc::new(RefCell::new(Vec::new()));
+        let events_clone = text_events.clone();
+        canvas.connect_local("text-editing-changed", false, move |values| {
+            let active = values[1].get::<bool>().expect("bool param");
+            events_clone.borrow_mut().push(active);
+            None
+        });
 
-        // Simulate allocation resize while popover is open (must not BorrowMutError).
+        canvas.set_tool(DrawTool::Text);
+        canvas.begin_text_at(50., 40.);
+        flush_gtk_events();
+        assert!(canvas.is_text_editing());
+        assert!(canvas.has_active_text_popover());
+        assert_eq!(canvas.active_text_position(), Some((50., 40.)));
+        assert_eq!(*text_events.borrow(), vec![true]);
+
+        // Simulate allocation resize while text editing is active (must not BorrowMutError).
         canvas.allocate(420, 320, -1, None);
         flush_gtk_events();
 
-        let popover = canvas
-            .imp()
-            .active_popover
-            .borrow()
-            .as_ref()
-            .and_then(|w| w.upgrade())
-            .expect("active popover should exist");
-        let text_view =
-            find_widget_of_type::<gtk::TextView>(&popover).expect("TextView inside popover");
-        text_view.buffer().set_text("Xin chào Tiếng Việt!");
-        let apply_btn =
-            find_button_by_label(&popover, &gettext("Apply")).expect("Apply button inside popover");
-        apply_btn.emit_clicked();
-        flush_gtk_events();
+        canvas.set_active_text_content("Xin chào Tiếng Việt!");
+        canvas.set_active_text_style("Sans", 20.0, true, false, true);
+        assert_eq!(
+            canvas.active_text_style(),
+            ("Sans".to_string(), 20.0, true, false, true)
+        );
+        canvas.set_color(gdk::RGBA::new(0.1, 0.2, 0.8, 1.0));
 
+        // Drag on canvas to reposition active text.
+        let before_pos = canvas.active_text_position().unwrap();
+        canvas.imp().handle_drag_begin(150., 120.);
+        canvas.imp().handle_drag_update(20., 15., false);
+        canvas.imp().handle_drag_end(20., 15., false);
+        assert_ne!(canvas.active_text_position(), Some(before_pos));
+
+        // Snapshot while active text overlay is visible.
+        let active_snap = gtk::Snapshot::new();
+        canvas.imp().snapshot(&active_snap);
+        let _ = active_snap.to_node();
+        assert!(canvas.is_text_editing());
+
+        // Commit active text onto surface.
+        assert!(canvas.commit_active_text());
+        flush_gtk_events();
+        assert!(!canvas.is_text_editing());
         assert!(!canvas.has_active_text_popover());
         assert!(canvas.has_changes());
         assert!(canvas.can_undo());
-        assert!(canvas.first_child().is_none(), "popover must unparent cleanly after Apply");
+        assert!(canvas.first_child().is_none());
+        assert_eq!(*text_events.borrow(), vec![true, false]);
 
-        // Re-open Text popover and immediately replace it + switch tool (no BorrowMutError).
-        canvas.imp().show_text_popover(100., 100., 20., 20.);
-        flush_gtk_events();
-        canvas.imp().show_text_popover(120., 120., 30., 30.);
-        flush_gtk_events();
+        // Re-open active text, type, then switch tool -> auto-commits cleanly.
+        canvas.begin_text_at(20., 20.);
+        canvas.set_active_text_content("Auto-commit on switch");
         canvas.set_tool(DrawTool::Brush);
         flush_gtk_events();
-        assert!(!canvas.has_active_text_popover());
+        assert!(!canvas.is_text_editing());
+
+        // Re-open active text and cancel -> discards without error.
+        canvas.set_tool(DrawTool::Text);
+        canvas.begin_text_at(30., 30.);
+        canvas.set_active_text_content("Cancelled text");
+        canvas.cancel_active_text();
+        flush_gtk_events();
+        assert!(!canvas.is_text_editing());
+
+        // Undo the two text commits to verify undo stack integrity before tool sweep.
+        canvas.undo();
+        canvas.undo();
+        assert!(!canvas.has_changes());
 
         // 2. Exercise Select + preservation across tool switch + Paint/Highlight/Shapes/Move/Bucket/Picker.
         canvas.set_tool(DrawTool::Select);
@@ -5244,6 +5989,8 @@ mod tests {
         assert!(canvas.flip_horizontal());
         assert!(canvas.flip_vertical());
         assert!(canvas.crop_to_selection());
+        let tex = canvas.cropped_texture().expect("cropped_texture");
+        assert!(canvas.paste_texture(tex.upcast_ref()));
 
         // Snapshot render test.
         let snapshot = gtk::Snapshot::new();
@@ -5271,10 +6018,323 @@ mod tests {
         }
         assert!(!canvas.has_changes());
 
-        // 3. Open Text popover and destroy window immediately (must dispose cleanly with 0 criticals).
+        // 3. Open active text and destroy window immediately (must dispose cleanly with 0 criticals).
         canvas.set_tool(DrawTool::Text);
-        canvas.imp().show_text_popover(100., 100., 50., 50.);
+        canvas.begin_text_at(50., 50.);
+        canvas.set_active_text_content("Cleanup on destroy");
         flush_gtk_events();
+        window.close();
+        window.destroy();
+        flush_gtk_events();
+        run_sparse_tile_stroke_overlay_and_eraser_drag_check();
+    }
+
+    #[test]
+    fn overlapping_move_pair_undo_redo() {
+        // 8x4 canvas with distinct pixel markers in every column:
+        // col 0..2: [10, x, 0, 255]
+        // col 2..4 (overlap): [50, x, 0, 255]
+        // col 4..6 (dst only): [90, x, 0, 255]
+        let mut surface = make_surface(8, 4, |x, y| {
+            [((x + 1) * 20) as u8, ((y + 1) * 30) as u8, 42, 255]
+        });
+        let initial: Vec<[u8; 4]> = (0..4)
+            .flat_map(|y| (0..8).map(move |x| (x, y)))
+            .map(|(x, y)| read_surface_pixel(&mut surface, x, y))
+            .collect();
+
+        let mut history = UndoHistory::default();
+        history.reset();
+
+        // Lift src = (1, 0, 4, 3) -> width 3, height 3, drop at dst = (2, 1, 5, 4) (overlapping 2..4 x 1..3).
+        let src_undo = UndoSnapshot::capture(&mut surface, Dirty::Rect(1., 0., 4., 3.));
+        let float_surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 3, 3).unwrap();
+        {
+            let cr_f = cairo::Context::new(&float_surf).unwrap();
+            let _ = cr_f.set_source_surface(&surface, -1., 0.);
+            let _ = cr_f.paint();
+            let cr_m = cairo::Context::new(&surface).unwrap();
+            cr_m.rectangle(1., 0., 3., 3.);
+            cr_m.set_operator(cairo::Operator::Clear);
+            let _ = cr_m.fill();
+        }
+        let dst_undo = UndoSnapshot::capture(&mut surface, Dirty::Rect(2., 1., 5., 4.));
+        {
+            let cr_m = cairo::Context::new(&surface).unwrap();
+            let _ = cr_m.set_source_surface(&float_surf, 2., 1.);
+            let _ = cr_m.paint();
+        }
+        let moved: Vec<[u8; 4]> = (0..4)
+            .flat_map(|y| (0..8).map(move |x| (x, y)))
+            .map(|(x, y)| read_surface_pixel(&mut surface, x, y))
+            .collect();
+
+        history.push(
+            UndoPixels::MovePair {
+                src: src_undo,
+                dst: dst_undo,
+            },
+            Some((Some((1., 0., 4., 3.)), Some((2., 1., 5., 4.)))),
+        );
+
+        let mut slot = Some(surface);
+        // Undo -> must match initial pixel-for-pixel.
+        assert!(matches!(
+            history.undo(&mut slot),
+            UndoOutcome::Applied {
+                dimensions_changed: false,
+                new_selection: Some(Some((1.0, 0.0, 4.0, 3.0))),
+            }
+        ));
+        assert!(!history.is_changed());
+        for y in 0..4 {
+            for x in 0..8 {
+                assert_eq!(
+                    read_surface_pixel(slot.as_mut().unwrap(), x, y),
+                    initial[(y * 8 + x) as usize],
+                    "undo mismatch at ({x}, {y})"
+                );
+            }
+        }
+
+        // Redo -> must match moved pixel-for-pixel.
+        assert!(matches!(
+            history.redo(&mut slot),
+            UndoOutcome::Applied {
+                dimensions_changed: false,
+                new_selection: Some(Some((2.0, 1.0, 5.0, 4.0))),
+            }
+        ));
+        assert!(history.is_changed());
+        for y in 0..4 {
+            for x in 0..8 {
+                assert_eq!(
+                    read_surface_pixel(slot.as_mut().unwrap(), x, y),
+                    moved[(y * 8 + x) as usize],
+                    "redo mismatch at ({x}, {y})"
+                );
+            }
+        }
+
+        // Second undo -> still exact.
+        assert!(matches!(history.undo(&mut slot), UndoOutcome::Applied { .. }));
+        for y in 0..4 {
+            for x in 0..8 {
+                assert_eq!(
+                    read_surface_pixel(slot.as_mut().unwrap(), x, y),
+                    initial[(y * 8 + x) as usize],
+                    "second undo mismatch at ({x}, {y})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn zero_byte_transform_undo_redo() {
+        let mut surface = make_surface(5, 3, |x, y| [(x * 40) as u8, (y * 70) as u8, 123, 255]);
+        let initial: Vec<[u8; 4]> = (0..3)
+            .flat_map(|y| (0..5).map(move |x| (x, y)))
+            .map(|(x, y)| read_surface_pixel(&mut surface, x, y))
+            .collect();
+
+        let flip_h = UndoPixels::FlipH;
+        let flip_v = UndoPixels::FlipV;
+        let rot = UndoPixels::Rotate90 { clockwise: false };
+        assert_eq!(flip_h.byte_len(), 0);
+        assert_eq!(flip_v.byte_len(), 0);
+        assert_eq!(rot.byte_len(), 0);
+
+        let mut history = UndoHistory::default();
+        history.reset();
+
+        // 1. Rotate 90 CW (5x3 -> 3x5).
+        let rotated = rotate_surface_90(&mut surface, true).unwrap();
+        assert_eq!((rotated.width(), rotated.height()), (3, 5));
+        history.push(UndoPixels::Rotate90 { clockwise: false }, None);
+        let mut slot = Some(rotated);
+
+        // 2. Flip H.
+        assert!(flip_surface_horizontal(slot.as_mut().unwrap()));
+        history.push(UndoPixels::FlipH, None);
+
+        // 3. Flip V.
+        assert!(flip_surface_vertical(slot.as_mut().unwrap()));
+        history.push(UndoPixels::FlipV, None);
+
+        let final_pixels: Vec<[u8; 4]> = (0..5)
+            .flat_map(|y| (0..3).map(move |x| (x, y)))
+            .map(|(x, y)| read_surface_pixel(slot.as_mut().unwrap(), x, y))
+            .collect();
+
+        // Undo all 3 steps -> back to 5x3 initial.
+        assert!(matches!(
+            history.undo(&mut slot),
+            UndoOutcome::Applied {
+                dimensions_changed: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            history.undo(&mut slot),
+            UndoOutcome::Applied {
+                dimensions_changed: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            history.undo(&mut slot),
+            UndoOutcome::Applied {
+                dimensions_changed: true,
+                ..
+            }
+        ));
+        assert!(!history.is_changed());
+        let surf = slot.as_mut().unwrap();
+        assert_eq!((surf.width(), surf.height()), (5, 3));
+        for y in 0..3 {
+            for x in 0..5 {
+                assert_eq!(read_surface_pixel(surf, x, y), initial[(y * 5 + x) as usize]);
+            }
+        }
+
+        // Redo all 3 steps -> back to 3x5 final_pixels.
+        assert!(matches!(
+            history.redo(&mut slot),
+            UndoOutcome::Applied {
+                dimensions_changed: true,
+                ..
+            }
+        ));
+        assert!(matches!(history.redo(&mut slot), UndoOutcome::Applied { .. }));
+        assert!(matches!(history.redo(&mut slot), UndoOutcome::Applied { .. }));
+        let surf = slot.as_mut().unwrap();
+        assert_eq!((surf.width(), surf.height()), (3, 5));
+        for y in 0..5 {
+            for x in 0..3 {
+                assert_eq!(
+                    read_surface_pixel(surf, x, y),
+                    final_pixels[(y * 3 + x) as usize]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn strip_blur_and_rolling_sharpen_correctness() {
+        // Height > STRIP_ROWS (256) to exercise multi-strip reuse and boundary rows.
+        let w = 16usize;
+        let h = 540usize;
+        let mut area = region(w, h, (2, 10, 14, 530), |x, y| {
+            let a = if (x + y) % 5 == 0 { 128 } else { 255 };
+            let r = (((x * 37 + y * 13) % 256) as u16 * a as u16 / 255) as u8;
+            let g = (((x * 19 + y * 41) % 256) as u16 * a as u16 / 255) as u8;
+            let b = (((x * 53 + y * 7) % 256) as u16 * a as u16 / 255) as u8;
+            [b, g, r, a]
+        });
+
+        let mut blur_area = ImageRegion {
+            left: 0,
+            top: 0,
+            width: w,
+            height: h,
+            inner: area.inner,
+            data: area.data.clone(),
+        };
+        filter_pixels(DrawFilter::Blur(8), &mut blur_area);
+
+        // Verify premultiplied invariant across entire blurred image including strip boundaries 256..270.
+        for y in 0..h {
+            for x in 0..w {
+                let p = pixel_at(&blur_area, x, y);
+                assert!(p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3], "at ({x},{y}): {p:?}");
+            }
+        }
+
+        // Verify rolling sharpen produces bit-identical output to reference full-copy sharpen.
+        let orig = area.data.clone();
+        filter_pixels(DrawFilter::Sharpen(0.75), &mut area);
+        let stride = w * 4;
+        for y in 10usize..530 {
+            for x in 2usize..14 {
+                let mut sums = [0u32; 3];
+                let mut samples = 0u32;
+                for sy in y.saturating_sub(1)..(y + 2).min(h) {
+                    for sx in x.saturating_sub(1)..(x + 2).min(w) {
+                        let off = sy * stride + sx * 4;
+                        for c in 0..3 {
+                            sums[c] += orig[off + c] as u32;
+                        }
+                        samples += 1;
+                    }
+                }
+                let off = y * stride + x * 4;
+                let alpha = orig[off + 3] as f64;
+                let samples = samples as f64;
+                for c in 0..3 {
+                    let blurred = sums[c] as f64 / samples;
+                    let val = orig[off + c] as f64;
+                    let expected = (val + (val - blurred) * 0.75).clamp(0., alpha) as u8;
+                    assert_eq!(area.data[off + c], expected, "sharpen mismatch at ({x},{y})[{c}]");
+                }
+            }
+        }
+    }
+
+    fn run_sparse_tile_stroke_overlay_and_eraser_drag_check() {
+        let window = gtk::Window::new();
+        window.set_default_size(600, 400);
+        let canvas = glib::Object::new::<LpDrawCanvas>();
+        window.set_child(Some(&canvas));
+        window.present();
+        flush_gtk_events();
+
+        // 600x400 canvas (> 256x256) so strokes touch sparse tiles only.
+        {
+            let imp = canvas.imp();
+            imp.surface
+                .replace(Some(make_surface(600, 400, |_, _| [255, 255, 255, 255])));
+            imp.history.borrow_mut().reset();
+            imp.changed.set(false);
+            imp.invalidate_texture();
+            imp.bump_generation();
+        }
+        canvas.allocate(600, 400, -1, None);
+        let snap = gtk::Snapshot::new();
+        canvas.imp().snapshot(&snap);
+        let _ = snap.to_node();
+        assert!(canvas.imp().cached_texture.borrow().is_some());
+
+        // Highlight drag: uses StrokeTileOverlay without mutating surface or cached_texture during drag.
+        canvas.set_tool(DrawTool::Highlight);
+        canvas.set_color(gdk::RGBA::new(1.0, 0.0, 0.0, 1.0));
+        canvas.imp().handle_drag_begin(50., 50.);
+        assert!(canvas.imp().stroke_tiles.borrow().is_some());
+        assert!(!canvas.imp().texture_dirty.get());
+        canvas.imp().handle_drag_update(250., 250., false);
+        let active_snap = gtk::Snapshot::new();
+        canvas.imp().snapshot(&active_snap);
+        let _ = active_snap.to_node();
+        assert!(canvas.imp().stroke_tiles.borrow().as_ref().unwrap().tiles.len() <= 4);
+        canvas.imp().handle_drag_end(250., 250., false);
+        assert!(canvas.imp().stroke_tiles.borrow().is_none());
+        assert!(canvas.has_changes());
+        assert!(canvas.can_undo());
+
+        // Undo highlight cleanly.
+        canvas.undo();
+        assert!(!canvas.has_changes());
+
+        // Eraser drag: clears cached_texture during drag, uses viewport fallback in snapshot(), rebuilds on drag_end.
+        canvas.set_tool(DrawTool::Eraser);
+        canvas.imp().handle_drag_begin(100., 100.);
+        assert!(canvas.imp().cached_texture.borrow().is_none());
+        let eraser_snap = gtk::Snapshot::new();
+        canvas.imp().snapshot(&eraser_snap);
+        let _ = eraser_snap.to_node();
+        assert!(canvas.imp().cached_texture.borrow().is_none());
+        canvas.imp().handle_drag_end(40., 40., false);
+        assert!(canvas.imp().cached_texture.borrow().is_some());
+
         window.close();
         window.destroy();
         flush_gtk_events();

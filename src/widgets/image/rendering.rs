@@ -24,18 +24,22 @@ impl WidgetImpl for imp::LpImage {
     fn size_allocate(&self, width: i32, height: i32, _baseline: i32) {
         let obj = self.obj();
 
-        let (scale_changed, scale_change) = if self.scaling() != self.scaling.get() {
-            let scale_change = self.scaling() / self.scaling.get();
-            self.scaling.set(self.scaling());
+        let current_scaling = self.scaling();
+        let prev_scaling = self.scaling.get();
+        let (scale_changed, scale_change) = if current_scaling != prev_scaling {
+            let scale_change = current_scaling / prev_scaling;
+            self.scaling.set(current_scaling);
             (true, scale_change)
         } else {
             (false, 1.)
         };
 
+        let mut adjustments_configured = false;
         if obj.is_best_fit() {
             // ensure there is an actual size change
             if self.widget_dimensions.get() != (width, height) || scale_changed {
                 self.configure_best_fit();
+                adjustments_configured = true;
             }
         } else if scale_changed {
             // Show same area of the image when scale changes
@@ -52,7 +56,9 @@ impl WidgetImpl for imp::LpImage {
         }
 
         self.widget_dimensions.set((width, height));
-        self.configure_adjustments();
+        if !adjustments_configured {
+            self.configure_adjustments();
+        }
 
         // Avoid updates for first size_allocate with zoom not set yet
         if obj.is_loaded() {
@@ -89,10 +95,28 @@ impl WidgetImpl for imp::LpImage {
             gsk::ScalingFilter::Nearest
         };
 
+        // Don't use current frame buffer if it empty during an image reload
+        let frame_buffer = self.active_frame_buffer();
+
+        let (multiple_layers, multiple_tiles) = frame_buffer
+            .images
+            .front()
+            .map(|img| {
+                let multi_layer = img.tile_layers.len() > 1;
+                let multi_tile = multi_layer
+                    || img
+                        .iter_tiles_rendering_priority(applicable_zoom)
+                        .next()
+                        .is_some_and(|(_, tiles)| tiles.len() > 1);
+                (multi_layer, multi_tile)
+            })
+            .unwrap_or((false, false));
+
+        let scaling = self.scaling.get();
         let render_options = tiling::RenderOptions {
             scaling_filter,
-            scaling: self.scaling(),
-            background_color: Some(self.background_color()),
+            scaling,
+            background_color: multiple_layers.then(|| self.background_color()),
         };
 
         // Operations on snapshots are coordinate transformations
@@ -105,29 +129,38 @@ impl WidgetImpl for imp::LpImage {
             &graphene::Rect::new(0., 0., widget_width as f32, widget_height as f32),
         );
 
-        // Apply the scrolling position to the image
-        let hadj: gtk::Adjustment = obj.hadj();
-        let x = -(hadj.value() - (hadj.upper() - display_width) / 2.);
-        snapshot.translate(&graphene::Point::new(self.round_f64(x) as f32, 0.));
-
+        // Apply the scrolling position and centering in widget (black bars around image)
+        let hadj = obj.hadj();
+        let scroll_x = self.round_f64(-(hadj.value() - (hadj.upper() - display_width) / 2.));
         let vadj = obj.vadj();
-        let y = -(vadj.value() - (vadj.upper() - display_height) / 2.);
-        snapshot.translate(&graphene::Point::new(0., self.round_f64(y) as f32));
-
-        // Centering in widget when no scrolling (black bars around image)
-        let x = obj.image_rendering_x();
-        let y = obj.image_rendering_y();
-        snapshot.translate(&graphene::Point::new(x as f32, y as f32));
-
-        // Add texture(s)
-
-        // Don't use current frame buffer if it empty during an image reload
-        let frame_buffer = self.active_frame_buffer();
+        let scroll_y = self.round_f64(-(vadj.value() - (vadj.upper() - display_height) / 2.));
+        let tx = (scroll_x + obj.image_rendering_x()) as f32;
+        let ty = (scroll_y + obj.image_rendering_y()) as f32;
+        if tx != 0. || ty != 0. {
+            snapshot.translate(&graphene::Point::new(tx, ty));
+        }
 
         // Apply rotation and mirroring
         self.snapshot_rotate_mirror(snapshot, obj.rotation(), obj.mirrored(), applicable_zoom);
 
-        frame_buffer.add_to_snapshot(snapshot, applicable_zoom, &render_options);
+        let visible_100 = if multiple_tiles {
+            let zoom_phys = applicable_zoom * scaling;
+            if zoom_phys.is_finite() && zoom_phys > 0. {
+                let inv_zoom = (1. / zoom_phys) as f32;
+                Some(self.viewport().scale(inv_zoom, inv_zoom))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        frame_buffer.add_to_snapshot(
+            snapshot,
+            applicable_zoom,
+            &render_options,
+            visible_100.as_ref(),
+        );
 
         snapshot.restore();
 
@@ -311,7 +344,7 @@ impl imp::LpImage {
     pub(super) fn viewport(&self) -> graphene::Rect {
         let obj = self.obj();
 
-        let scaling = self.scaling();
+        let scaling = self.scaling.get();
         let hadj_phys = obj.hadj().value() * scaling;
         let vadj_phys = obj.vadj().value() * scaling;
         let widget_w_phys = self.widget_width() * scaling;
@@ -428,7 +461,7 @@ impl imp::LpImage {
             return number;
         }
 
-        let scale = self.scaling();
+        let scale = self.scaling.get();
         (number * scale).round() / scale
     }
 
@@ -437,7 +470,7 @@ impl imp::LpImage {
             return number;
         }
 
-        let scale = self.scaling() as f32;
+        let scale = self.scaling.get() as f32;
         (number * scale).round() / scale
     }
 

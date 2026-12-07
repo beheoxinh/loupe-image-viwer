@@ -71,6 +71,7 @@ mod imp {
         pub(super) press_gesture: TemplateChild<gtk::GestureLongPress>,
 
         pub(super) error_details: RefCell<String>,
+        pub(super) spinner_timeout: RefCell<Option<glib::SourceId>>,
     }
 
     #[glib::object_subclass]
@@ -164,12 +165,46 @@ mod imp {
                 }
             ));
 
-            self.spinner_revealer.connect_map(|revealer| {
-                let revealer = revealer.clone();
-                glib::timeout_add_local_once(Duration::from_millis(200), move || {
-                    revealer.set_reveal_child(true);
-                });
-            });
+            self.spinner_revealer.connect_map(clone!(
+                #[weak]
+                obj,
+                move |revealer| {
+                    let imp = obj.imp();
+                    if let Some(source) = imp.spinner_timeout.take() {
+                        source.remove();
+                    }
+                    let source = glib::timeout_add_local_once(
+                        Duration::from_millis(200),
+                        clone!(
+                            #[weak]
+                            obj,
+                            #[weak]
+                            revealer,
+                            move || {
+                                obj.imp().spinner_timeout.take();
+                                revealer.set_reveal_child(true);
+                            }
+                        ),
+                    );
+                    imp.spinner_timeout.replace(Some(source));
+                }
+            ));
+
+            self.spinner_revealer.connect_unmap(clone!(
+                #[weak]
+                obj,
+                move |_| {
+                    if let Some(source) = obj.imp().spinner_timeout.take() {
+                        source.remove();
+                    }
+                }
+            ));
+        }
+
+        fn dispose(&self) {
+            if let Some(source) = self.spinner_timeout.take() {
+                source.remove();
+            }
         }
     }
 

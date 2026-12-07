@@ -47,6 +47,26 @@ mod imp {
         image: RefCell<Option<LpImage>>,
         image_signals: OnceCell<glib::SignalGroup>,
         folder_query_id: Cell<u64>,
+        needs_update: Cell<bool>,
+        update_source: RefCell<Option<glib::SourceId>>,
+        parent_folder_cache: RefCell<Option<(glib::GString, String)>>,
+
+        #[template_child]
+        hero_card: TemplateChild<gtk::Box>,
+        #[template_child]
+        hero_filename: TemplateChild<gtk::Label>,
+        #[template_child]
+        stat_dimensions: TemplateChild<gtk::Label>,
+        #[template_child]
+        stat_format: TemplateChild<gtk::Label>,
+        #[template_child]
+        stat_file_size: TemplateChild<gtk::Label>,
+        #[template_child]
+        stat_color: TemplateChild<gtk::Label>,
+        #[template_child]
+        camera_summary_box: TemplateChild<gtk::Box>,
+        #[template_child]
+        camera_summary_label: TemplateChild<gtk::Label>,
 
         #[template_child]
         folder: TemplateChild<adw::ActionRow>,
@@ -145,7 +165,7 @@ mod imp {
                 glib::clone!(
                     #[weak]
                     obj,
-                    move |_, _| obj.imp().update()
+                    move |_, _| obj.imp().schedule_update()
                 ),
             );
 
@@ -157,18 +177,30 @@ mod imp {
                     obj,
                     #[upgrade_or_default]
                     move |_| {
-                        obj.imp().update();
+                        obj.imp().schedule_update();
                         None
                     }
                 ),
             );
+
+            obj.connect_map(|obj| obj.imp().flush_pending_update());
 
             self.folder_button
                 .reset_relation(gtk::AccessibleRelation::LabelledBy);
             self.folder_button
                 .reset_relation(gtk::AccessibleRelation::DescribedBy);
 
-            self.update();
+            self.schedule_update();
+        }
+
+        fn dispose(&self) {
+            if let Some(source) = self.update_source.take() {
+                source.remove();
+            }
+            if let Some(signals) = self.image_signals.get() {
+                signals.set_target(None::<&LpImage>);
+            }
+            self.image.take();
         }
 
         fn properties() -> &'static [glib::ParamSpec] {
@@ -191,7 +223,38 @@ mod imp {
         fn set_image(&self, image: Option<LpImage>) {
             self.image.replace(image.clone());
             self.image_signals().set_target(image.as_ref());
-            self.update();
+            self.schedule_update();
+        }
+
+        fn schedule_update(&self) {
+            let obj = self.obj();
+            self.needs_update.set(true);
+
+            if !obj.is_mapped() || self.update_source.borrow().is_some() {
+                return;
+            }
+
+            let source = glib::idle_add_local_once(glib::clone!(
+                #[weak]
+                obj,
+                move || {
+                    let imp = obj.imp();
+                    imp.update_source.take();
+                    if obj.is_mapped() && imp.needs_update.replace(false) {
+                        imp.update();
+                    }
+                }
+            ));
+            self.update_source.replace(Some(source));
+        }
+
+        fn flush_pending_update(&self) {
+            if self.needs_update.replace(false) {
+                if let Some(source) = self.update_source.take() {
+                    source.remove();
+                }
+                self.update();
+            }
         }
 
         fn image_signals(&self) -> &glib::SignalGroup {
@@ -251,6 +314,22 @@ mod imp {
 
             self.dates.set_visible(false);
             self.details.set_visible(false);
+
+            for label in [
+                &self.hero_filename,
+                &self.stat_dimensions,
+                &self.stat_format,
+                &self.stat_file_size,
+                &self.stat_color,
+            ] {
+                Self::update_label(label, None::<&str>);
+            }
+            if let Some(stats_box) = self.stat_dimensions.parent() {
+                stats_box.set_visible(false);
+            }
+            self.camera_summary_label.set_label("");
+            self.camera_summary_box.set_visible(false);
+            self.hero_card.set_visible(false);
         }
 
         fn update(&self) {
@@ -278,47 +357,67 @@ mod imp {
                 let uri = (!has_folder).then(|| file.uri());
                 Self::update_row(&self.uri, uri);
             } else if let Some(parent_file) = file.parent() {
-                let immediate_folder = file.path().as_deref().and_then(Self::path_parent_name);
-                Self::update_row(&self.folder, immediate_folder);
-                Self::update_row(&self.uri, None::<&str>);
+                let parent_uri = parent_file.uri();
+                let cached_folder = self
+                    .parent_folder_cache
+                    .borrow()
+                    .as_ref()
+                    .filter(|(uri, _)| *uri == parent_uri)
+                    .map(|(_, name)| name.clone());
 
-                let image_weak = image.downgrade();
-                let file_clone = file.clone();
-                glib::spawn_future_local(glib::clone!(
-                    #[weak]
-                    obj,
-                    async move {
-                        let display_name = parent_file
-                            .query_info_future(
-                                gio::FILE_ATTRIBUTE_STANDARD_DISPLAY_NAME,
-                                gio::FileQueryInfoFlags::NONE,
-                                glib::Priority::DEFAULT,
-                            )
-                            .await
-                            .ok()
-                            .map(|info| info.display_name());
+                if let Some(display_name) = cached_folder {
+                    let has_folder = Self::update_row(&self.folder, Some(display_name));
+                    let uri = (!has_folder).then(|| file.uri());
+                    Self::update_row(&self.uri, uri);
+                } else {
+                    let immediate_folder = file.path().as_deref().and_then(Self::path_parent_name);
+                    Self::update_row(&self.folder, immediate_folder);
+                    Self::update_row(&self.uri, None::<&str>);
 
-                        let imp = obj.imp();
-                        if imp.folder_query_id.get() != query_id {
-                            return;
+                    let image_weak = image.downgrade();
+                    let file_clone = file.clone();
+                    let parent_uri_clone = parent_uri.clone();
+                    glib::spawn_future_local(glib::clone!(
+                        #[weak]
+                        obj,
+                        async move {
+                            let display_name = parent_file
+                                .query_info_future(
+                                    gio::FILE_ATTRIBUTE_STANDARD_DISPLAY_NAME,
+                                    gio::FileQueryInfoFlags::NONE,
+                                    glib::Priority::DEFAULT,
+                                )
+                                .await
+                                .ok()
+                                .map(|info| info.display_name());
+
+                            let imp = obj.imp();
+                            if let Some(ref name) = display_name {
+                                *imp.parent_folder_cache.borrow_mut() =
+                                    Some((parent_uri_clone, name.to_string()));
+                            }
+
+                            if imp.folder_query_id.get() != query_id {
+                                return;
+                            }
+                            let Some(expected_image) = image_weak.upgrade() else {
+                                return;
+                            };
+                            let Some(current_image) = obj.image() else {
+                                return;
+                            };
+                            if current_image != expected_image
+                                || current_image.file().as_ref() != Some(&file_clone)
+                            {
+                                return;
+                            }
+
+                            let has_folder = Self::update_row(&imp.folder, display_name);
+                            let uri = (!has_folder).then(|| file_clone.uri());
+                            Self::update_row(&imp.uri, uri);
                         }
-                        let Some(expected_image) = image_weak.upgrade() else {
-                            return;
-                        };
-                        let Some(current_image) = obj.image() else {
-                            return;
-                        };
-                        if current_image != expected_image
-                            || current_image.file().as_ref() != Some(&file_clone)
-                        {
-                            return;
-                        }
-
-                        let has_folder = Self::update_row(&imp.folder, display_name);
-                        let uri = (!has_folder).then(|| file_clone.uri());
-                        Self::update_row(&imp.uri, uri);
-                    }
-                ));
+                    ));
+                }
             } else {
                 Self::update_row(&self.folder, None::<&str>);
                 Self::update_row(&self.uri, Some(file.uri()));
@@ -329,11 +428,14 @@ mod imp {
             obj.action_set_enabled("properties.open-location", has_gps);
 
             // Image info
-            Self::update_row(&self.image_size, self.image_size());
-            Self::update_row(&self.physical_size, self.physical_size());
+            let image_size = self.image_size();
+            let physical_size = self.physical_size();
+            let file_size = metadata.file_size();
+            Self::update_row(&self.image_size, image_size.as_deref());
+            Self::update_row(&self.physical_size, physical_size.as_deref());
             Self::update_row(&self.pixel_density, self.pixel_density());
             Self::update_row(&self.image_format, self.format_name());
-            Self::update_row(&self.file_size, metadata.file_size());
+            Self::update_row(&self.file_size, file_size.as_deref());
 
             // Dates
             let has_dates = [
@@ -345,25 +447,84 @@ mod imp {
             self.dates.set_visible(has_dates);
 
             // Details (EXIF)
+            let aperture = metadata.f_number();
+            let exposure = metadata.exposure_time();
+            let iso = metadata.iso();
+            let focal_length = metadata.focal_length();
+            let icc_profile = metadata.icc_profile_description();
+            let cicp = metadata.cicp_description();
+
             let has_details = [
                 Self::update_row(&self.location, metadata.gps_location_place()),
                 Self::update_row(&self.originally_created, metadata.originally_created()),
                 Self::update_row(&self.creator, metadata.creator()),
                 Self::update_row(&self.rights, metadata.rights()),
                 Self::update_row(&self.user_comment, metadata.user_comment()),
-                Self::update_row(&self.aperture, metadata.f_number()),
-                Self::update_row(&self.exposure, metadata.exposure_time()),
-                Self::update_row(&self.iso, metadata.iso()),
-                Self::update_row(&self.focal_length, metadata.focal_length()),
+                Self::update_row(&self.aperture, aperture.as_deref()),
+                Self::update_row(&self.exposure, exposure.as_deref()),
+                Self::update_row(&self.iso, iso.as_deref()),
+                Self::update_row(&self.focal_length, focal_length.as_deref()),
                 Self::update_row(&self.maker_model, metadata.maker_model()),
                 Self::update_row(&self.lens, metadata.lens()),
                 Self::update_row(&self.software, metadata.software()),
-                Self::update_row(&self.icc_profile, metadata.icc_profile_description()),
-                Self::update_row(&self.cicp, metadata.cicp_description()),
+                Self::update_row(&self.icc_profile, icc_profile.as_deref()),
+                Self::update_row(&self.cicp, cicp.as_deref()),
             ]
             .iter()
             .any(|x| *x);
             self.details.set_visible(has_details);
+
+            // Hero card
+            let filename = metadata
+                .file_name()
+                .or_else(|| file.basename().map(|p| p.to_string_lossy().into_owned()));
+            let has_filename = Self::update_label(&self.hero_filename, filename.as_deref());
+
+            let dimensions = image_size.or(physical_size);
+            let format = metadata.format_name();
+            let color = icc_profile.as_deref().or(cicp.as_deref());
+
+            let has_stats = [
+                Self::update_label(&self.stat_dimensions, dimensions.as_deref()),
+                Self::update_label(&self.stat_format, format.as_deref()),
+                Self::update_label(&self.stat_file_size, file_size.as_deref()),
+                Self::update_label(&self.stat_color, color),
+            ]
+            .into_iter()
+            .any(|x| x);
+            if let Some(stats_box) = self.stat_dimensions.parent() {
+                stats_box.set_visible(has_stats);
+            }
+
+            let iso_str = iso.map(|iso| gettext_f("ISO {}", [iso]));
+            let camera_parts: Vec<String> = [aperture, exposure, iso_str, focal_length]
+                .into_iter()
+                .flatten()
+                .filter(|s| !s.is_empty())
+                .collect();
+            let camera_summary = (!camera_parts.is_empty()).then(|| camera_parts.join(" • "));
+            let has_camera =
+                Self::update_label(&self.camera_summary_label, camera_summary.as_deref());
+            self.camera_summary_box.set_visible(has_camera);
+
+            self.hero_card
+                .set_visible(has_filename || has_stats || has_camera);
+        }
+
+        fn update_label(label: &gtk::Label, value: Option<impl AsRef<str>>) -> bool {
+            if let Some(value) = value
+                .as_ref()
+                .map(AsRef::as_ref)
+                .filter(|v| !v.is_empty())
+            {
+                label.set_label(value);
+                label.set_visible(true);
+                true
+            } else {
+                label.set_label("");
+                label.set_visible(false);
+                false
+            }
         }
 
         fn update_row(row: &adw::ActionRow, value: Option<impl AsRef<str>>) -> bool {

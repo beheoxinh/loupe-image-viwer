@@ -41,13 +41,14 @@ fn has_visible_dialog(window: &super::LpEditWindow) -> bool {
 }
 
 /// Whether the keyboard focus currently sits inside a text input (editable
-/// widget or text view), inside any popover (such as the text tool or filter
-/// popover), or whether a modal dialog / canvas text popover is currently open.
+/// widget or text view), inside any popover (such as the palette, filter, or
+/// save popover), or whether a modal dialog / inline text editor is active.
 fn focus_is_text_input(window: &super::LpEditWindow) -> bool {
     let imp = window.imp();
-    if imp.draw_canvas.has_active_text_popover()
-        || imp.draw_filters.is_active()
+    if imp.draw_canvas.is_text_editing()
         || imp.save.is_active()
+        || imp.draw_filters.is_active()
+        || imp.palette_menu_btn.is_active()
         || has_visible_dialog(window)
     {
         return true;
@@ -82,6 +83,31 @@ fn tool_uses_line_width(tool: DrawTool) -> bool {
     )
 }
 
+const TEXT_FONT_FAMILIES: &[&str] = &[
+    "Sans",
+    "Serif",
+    "Monospace",
+    "Cantarell",
+    "DejaVu Sans",
+    "Ubuntu",
+    "Roboto",
+];
+
+const STUDIO_PALETTE: &[(&str, f32, f32, f32)] = &[
+    ("#000000", 0.0, 0.0, 0.0),
+    ("#FFFFFF", 1.0, 1.0, 1.0),
+    ("#E01B24", 224.0 / 255.0, 27.0 / 255.0, 36.0 / 255.0),
+    ("#FF7800", 1.0, 120.0 / 255.0, 0.0),
+    ("#F6D32D", 246.0 / 255.0, 211.0 / 255.0, 45.0 / 255.0),
+    ("#33D17A", 51.0 / 255.0, 209.0 / 255.0, 122.0 / 255.0),
+    ("#00B4D8", 0.0, 180.0 / 255.0, 216.0 / 255.0),
+    ("#3584E4", 53.0 / 255.0, 132.0 / 255.0, 228.0 / 255.0),
+    ("#9141AC", 145.0 / 255.0, 65.0 / 255.0, 172.0 / 255.0),
+    ("#ED33B9", 237.0 / 255.0, 51.0 / 255.0, 185.0 / 255.0),
+    ("#986A44", 152.0 / 255.0, 106.0 / 255.0, 68.0 / 255.0),
+    ("#77767B", 119.0 / 255.0, 118.0 / 255.0, 123.0 / 255.0),
+];
+
 fn guess_image_mime_type(file: &gio::File) -> Option<String> {
     let basename = file.basename()?;
     let ext = basename.extension()?.to_str()?.to_ascii_lowercase();
@@ -111,81 +137,111 @@ enum ConvertedPixels {
     Rgba(Vec<u8>),
 }
 
+const UNPREMUL_LUT: [u32; 256] = {
+    let mut lut = [0u32; 256];
+    let mut a = 1usize;
+    while a < 255 {
+        lut[a] = (255u32 << 16).div_ceil(a as u32);
+        a += 1;
+    }
+    lut
+};
+
+#[inline]
+fn bgra_to_rgb_white(b: u8, g: u8, r: u8, a: u8) -> [u8; 3] {
+    if a == 255 {
+        [r, g, b]
+    } else if a == 0 {
+        [255, 255, 255]
+    } else {
+        let inv_a = 255 - a as u16;
+        [
+            (r as u16 + inv_a).min(255) as u8,
+            (g as u16 + inv_a).min(255) as u8,
+            (b as u16 + inv_a).min(255) as u8,
+        ]
+    }
+}
+
+#[inline]
+fn bgra_to_straight_rgba(b: u8, g: u8, r: u8, a: u8) -> [u8; 4] {
+    if a == 0 {
+        [0, 0, 0, 0]
+    } else if a == 255 {
+        [r, g, b, 255]
+    } else {
+        let rec = UNPREMUL_LUT[a as usize];
+        [
+            (((r as u32 * rec + (1 << 15)) >> 16).min(255)) as u8,
+            (((g as u32 * rec + (1 << 15)) >> 16).min(255)) as u8,
+            (((b as u32 * rec + (1 << 15)) >> 16).min(255)) as u8,
+            a,
+        ]
+    }
+}
+
 /// Convert Cairo `ARgb32` (little-endian premultiplied `B8g8r8a8Premultiplied`)
 /// pixels into either opaque `R8g8b8` composited over white or straight
-/// `R8g8b8a8`.
+/// `R8g8b8a8`. Converts in-place when `stride == width * 4`.
 fn convert_cairo_bgra_pixels(
-    data: &[u8],
+    mut data: Vec<u8>,
     width: usize,
     height: usize,
     stride: usize,
     opaque_white: bool,
 ) -> ConvertedPixels {
+    let row_bytes = width * 4;
+    let total_pixels = width * height;
     if opaque_white {
-        let mut out = vec![0u8; width * height * 3];
-        for y in 0..height {
-            let src_row = &data[y * stride..y * stride + width * 4];
-            let dst_row = &mut out[y * width * 3..(y + 1) * width * 3];
-            for (src, dst) in src_row
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .zip(dst_row.as_chunks_mut::<3>().0.iter_mut())
-            {
-                let b = src[0];
-                let g = src[1];
-                let r = src[2];
-                let a = src[3];
-                if a == 255 {
-                    dst[0] = r;
-                    dst[1] = g;
-                    dst[2] = b;
-                } else if a == 0 {
-                    dst[0] = 255;
-                    dst[1] = 255;
-                    dst[2] = 255;
-                } else {
-                    let inv_a = 255 - a as u16;
-                    dst[0] = (r as u16 + inv_a).min(255) as u8;
-                    dst[1] = (g as u16 + inv_a).min(255) as u8;
-                    dst[2] = (b as u16 + inv_a).min(255) as u8;
+        if stride == row_bytes && data.len() >= total_pixels * 4 {
+            for i in 0..total_pixels {
+                let src_i = i * 4;
+                let dst_i = i * 3;
+                let rgb = bgra_to_rgb_white(
+                    data[src_i],
+                    data[src_i + 1],
+                    data[src_i + 2],
+                    data[src_i + 3],
+                );
+                data[dst_i..dst_i + 3].copy_from_slice(&rgb);
+            }
+            data.truncate(total_pixels * 3);
+            ConvertedPixels::Rgb(data)
+        } else {
+            let mut out = vec![0u8; total_pixels * 3];
+            for y in 0..height {
+                let src_row = &data[y * stride..y * stride + row_bytes];
+                let dst_row = &mut out[y * width * 3..(y + 1) * width * 3];
+                for (src, dst) in src_row
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(dst_row.as_chunks_mut::<3>().0.iter_mut())
+                {
+                    *dst = bgra_to_rgb_white(src[0], src[1], src[2], src[3]);
                 }
             }
+            ConvertedPixels::Rgb(out)
         }
-        ConvertedPixels::Rgb(out)
+    } else if stride == row_bytes && data.len() >= total_pixels * 4 {
+        let (chunks, _) = data[..total_pixels * 4].as_chunks_mut::<4>();
+        for px in chunks {
+            *px = bgra_to_straight_rgba(px[0], px[1], px[2], px[3]);
+        }
+        data.truncate(total_pixels * 4);
+        ConvertedPixels::Rgba(data)
     } else {
-        let mut out = vec![0u8; width * height * 4];
+        let mut out = vec![0u8; total_pixels * 4];
         for y in 0..height {
-            let src_row = &data[y * stride..y * stride + width * 4];
-            let dst_row = &mut out[y * width * 4..(y + 1) * width * 4];
+            let src_row = &data[y * stride..y * stride + row_bytes];
+            let dst_row = &mut out[y * row_bytes..(y + 1) * row_bytes];
             for (src, dst) in src_row
                 .as_chunks::<4>()
                 .0
                 .iter()
                 .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
             {
-                let b = src[0];
-                let g = src[1];
-                let r = src[2];
-                let a = src[3];
-                if a == 0 {
-                    dst[0] = 0;
-                    dst[1] = 0;
-                    dst[2] = 0;
-                    dst[3] = 0;
-                } else if a == 255 {
-                    dst[0] = r;
-                    dst[1] = g;
-                    dst[2] = b;
-                    dst[3] = 255;
-                } else {
-                    let a32 = a as u32;
-                    let half = a32 / 2;
-                    dst[0] = ((r as u32 * 255 + half) / a32).min(255) as u8;
-                    dst[1] = ((g as u32 * 255 + half) / a32).min(255) as u8;
-                    dst[2] = ((b as u32 * 255 + half) / a32).min(255) as u8;
-                    dst[3] = a;
-                }
+                *dst = bgra_to_straight_rgba(src[0], src[1], src[2], src[3]);
             }
         }
         ConvertedPixels::Rgba(out)
@@ -216,6 +272,8 @@ mod imp {
         #[template_child]
         toolbar_view: TemplateChild<adw::ToolbarView>,
         #[template_child]
+        edit_title: TemplateChild<adw::WindowTitle>,
+        #[template_child]
         cancel: TemplateChild<gtk::Button>,
         #[template_child]
         pub(crate) save: TemplateChild<gtk::MenuButton>,
@@ -229,17 +287,49 @@ mod imp {
         shortcut_controller: TemplateChild<gtk::ShortcutController>,
 
         #[template_child]
-        mode_stack: TemplateChild<gtk::Stack>,
+        inspector_toggle: TemplateChild<gtk::ToggleButton>,
+        #[template_child]
+        bottom_bar_revealer: TemplateChild<gtk::Revealer>,
         #[template_child]
         draw_toolbar: TemplateChild<gtk::ScrolledWindow>,
         #[template_child]
-        draw_statusbar: TemplateChild<gtk::Box>,
-        #[template_child]
         pub(super) draw_canvas: TemplateChild<LpDrawCanvas>,
+        #[template_child]
+        text_editor_revealer: TemplateChild<gtk::Revealer>,
+        #[template_child]
+        text_font_dropdown: TemplateChild<gtk::DropDown>,
+        #[template_child]
+        text_size_spin: TemplateChild<gtk::SpinButton>,
+        #[template_child]
+        text_bold_btn: TemplateChild<gtk::ToggleButton>,
+        #[template_child]
+        text_italic_btn: TemplateChild<gtk::ToggleButton>,
+        #[template_child]
+        text_wrap_btn: TemplateChild<gtk::ToggleButton>,
+        #[template_child]
+        text_cancel_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        text_apply_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        text_editor_view: TemplateChild<gtk::TextView>,
+        #[template_child]
+        canvas_info_label: TemplateChild<gtk::Label>,
         #[template_child]
         draw_color: TemplateChild<gtk::ColorDialogButton>,
         #[template_child]
+        pub(super) palette_menu_btn: TemplateChild<gtk::MenuButton>,
+        #[template_child]
+        color_hex_label: TemplateChild<gtk::Label>,
+        #[template_child]
+        palette_box: TemplateChild<gtk::Box>,
+        #[template_child]
+        draw_opacity: TemplateChild<gtk::Scale>,
+        #[template_child]
+        opacity_value_label: TemplateChild<gtk::Label>,
+        #[template_child]
         draw_width: TemplateChild<gtk::SpinButton>,
+        #[template_child]
+        draw_width_scale: TemplateChild<gtk::Scale>,
         #[template_child]
         draw_fill: TemplateChild<gtk::ToggleButton>,
         #[template_child]
@@ -257,7 +347,7 @@ mod imp {
         #[template_child]
         filter_scope_label: TemplateChild<gtk::Label>,
         #[template_child]
-        filter_list: TemplateChild<gtk::ListBox>,
+        filter_grid: TemplateChild<gtk::FlowBox>,
         #[template_child]
         tool_select: TemplateChild<gtk::ToggleButton>,
         #[template_child]
@@ -331,7 +421,12 @@ mod imp {
 
         pub(super) recent_colors: RefCell<Vec<gdk::RGBA>>,
         pub(super) updating_color: Cell<bool>,
+        last_alpha_pct: Cell<i32>,
+        updating_width: Cell<bool>,
+        last_width_val: Cell<i32>,
+        filter_seq: Cell<u64>,
         syncing_tool: Cell<bool>,
+        syncing_text_controls: Cell<bool>,
         pub(super) saved_file: RefCell<Option<gio::File>>,
         pub(super) save_cancellable: RefCell<Option<gio::Cancellable>>,
         load_cancellable: RefCell<Option<gio::Cancellable>>,
@@ -421,8 +516,9 @@ mod imp {
         }
 
         fn dispose(&self) {
-            self.draw_filters.popdown();
             self.save.popdown();
+            self.draw_filters.popdown();
+            self.palette_menu_btn.popdown();
             if let Some(cancellable) = self.load_cancellable.take() {
                 cancellable.cancel();
             }
@@ -442,6 +538,10 @@ mod imp {
             self.update_save_state(false);
             self.start_drawing();
         }
+
+        fn unroot(&self) {
+            self.parent_unroot();
+        }
     }
     impl BinImpl for LpEditWindow {}
 
@@ -460,14 +560,10 @@ mod imp {
                         return glib::Propagation::Proceed;
                     };
                     let imp = window.imp();
-                    if has_visible_dialog(window) || imp.draw_canvas.has_active_text_popover() {
+                    if has_visible_dialog(window) || imp.draw_canvas.is_text_editing() {
                         return glib::Propagation::Proceed;
                     }
-                    if imp.draw_filters.is_active()
-                        || imp.save.is_active()
-                        || imp.is_saving.get()
-                        || imp.filter_busy.get()
-                    {
+                    if imp.save.is_active() || imp.is_saving.get() || imp.filter_busy.get() {
                         return glib::Propagation::Stop;
                     }
                     if imp.is_save_sensitive() {
@@ -492,14 +588,10 @@ mod imp {
                         return glib::Propagation::Proceed;
                     };
                     let imp = window.imp();
-                    if has_visible_dialog(window) || imp.draw_canvas.has_active_text_popover() {
+                    if has_visible_dialog(window) || imp.draw_canvas.is_text_editing() {
                         return glib::Propagation::Proceed;
                     }
-                    if imp.draw_filters.is_active()
-                        || imp.save.is_active()
-                        || imp.is_saving.get()
-                        || imp.filter_busy.get()
-                    {
+                    if imp.save.is_active() || imp.is_saving.get() || imp.filter_busy.get() {
                         return glib::Propagation::Stop;
                     }
                     if imp.is_save_sensitive() {
@@ -510,10 +602,12 @@ mod imp {
             ));
 
             // Unified Escape handling:
-            // 1. Close open MenuButton popovers (`draw_filters`, `save`) first.
-            // 2. Let text input / canvas text popover / modal dialogs handle Escape.
-            // 3. Otherwise clear active canvas selection if one exists.
-            // 4. Otherwise trigger `cancel()` (with re-entrancy guard).
+            // 1. Close open `save`, `draw_filters`, or `palette_menu_btn` popovers first.
+            // 2. Let modal dialogs or dropdown popovers handle Escape.
+            // 3. Cancel active inline text editing if open.
+            // 4. Let any other text input handle Escape.
+            // 5. Otherwise clear active canvas selection if one exists.
+            // 6. Otherwise trigger `cancel()` (with re-entrancy guard).
             self.shortcut_controller.add_shortcut(gtk::Shortcut::new(
                 Some(gtk::KeyvalTrigger::new(
                     gdk::Key::Escape,
@@ -524,15 +618,38 @@ mod imp {
                         return glib::Propagation::Proceed;
                     };
                     let imp = window.imp();
-                    if imp.draw_filters.is_active() {
-                        imp.draw_filters.popdown();
-                        return glib::Propagation::Stop;
-                    }
                     if imp.save.is_active() {
                         imp.save.popdown();
                         return glib::Propagation::Stop;
                     }
-                    if focus_is_text_input(window) || has_visible_dialog(window) {
+                    if imp.draw_filters.is_active() {
+                        imp.draw_filters.popdown();
+                        return glib::Propagation::Stop;
+                    }
+                    if imp.palette_menu_btn.is_active() {
+                        imp.palette_menu_btn.popdown();
+                        return glib::Propagation::Stop;
+                    }
+                    if has_visible_dialog(window) {
+                        return glib::Propagation::Proceed;
+                    }
+                    if window
+                        .root()
+                        .and_downcast::<gtk::Window>()
+                        .and_then(|root| gtk::prelude::GtkWindowExt::focus(&root))
+                        .is_some_and(|focus| {
+                            focus.is::<gtk::Popover>()
+                                || focus.ancestor(gtk::Popover::static_type()).is_some()
+                        })
+                    {
+                        return glib::Propagation::Proceed;
+                    }
+                    if imp.draw_canvas.is_text_editing() {
+                        imp.draw_canvas.cancel_active_text();
+                        imp.update_draw_buttons();
+                        return glib::Propagation::Stop;
+                    }
+                    if focus_is_text_input(window) {
                         return glib::Propagation::Proceed;
                     }
                     if !imp.filter_busy.get()
@@ -751,55 +868,99 @@ mod imp {
                 (gdk::Key::s, DrawTool::Select),
                 (gdk::Key::m, DrawTool::Move),
             ] {
-                let canvas = canvas.clone();
                 bind(
                     key,
                     gdk::ModifierType::NO_MODIFIER_MASK,
-                    Box::new(move |window, _| {
-                        canvas.set_tool(tool);
-                        window.imp().sync_tool_buttons(tool);
-                        glib::Propagation::Stop
-                    }),
+                    Box::new(glib::clone!(
+                        #[weak]
+                        canvas,
+                        #[upgrade_or]
+                        glib::Propagation::Proceed,
+                        move |window, _| {
+                            canvas.set_tool(tool);
+                            window.imp().sync_tool_buttons(tool);
+                            glib::Propagation::Stop
+                        }
+                    )),
                 );
             }
 
             for key in [gdk::Key::plus, gdk::Key::equal, gdk::Key::KP_Add] {
-                let canvas = canvas.clone();
                 bind(
                     key,
                     gdk::ModifierType::CONTROL_MASK,
-                    Box::new(move |_, _| {
-                        canvas.zoom_in();
-                        glib::Propagation::Stop
-                    }),
+                    Box::new(glib::clone!(
+                        #[weak]
+                        canvas,
+                        #[upgrade_or]
+                        glib::Propagation::Proceed,
+                        move |_, _| {
+                            canvas.zoom_in();
+                            glib::Propagation::Stop
+                        }
+                    )),
                 );
             }
 
             for key in [gdk::Key::minus, gdk::Key::KP_Subtract] {
-                let canvas = canvas.clone();
                 bind(
                     key,
                     gdk::ModifierType::CONTROL_MASK,
-                    Box::new(move |_, _| {
-                        canvas.zoom_out();
-                        glib::Propagation::Stop
-                    }),
+                    Box::new(glib::clone!(
+                        #[weak]
+                        canvas,
+                        #[upgrade_or]
+                        glib::Propagation::Proceed,
+                        move |_, _| {
+                            canvas.zoom_out();
+                            glib::Propagation::Stop
+                        }
+                    )),
                 );
             }
 
             for key in [gdk::Key::_0, gdk::Key::KP_0] {
-                let canvas = canvas.clone();
                 bind(
                     key,
                     gdk::ModifierType::CONTROL_MASK,
-                    Box::new(move |_, _| {
-                        canvas.zoom_reset();
-                        glib::Propagation::Stop
-                    }),
+                    Box::new(glib::clone!(
+                        #[weak]
+                        canvas,
+                        #[upgrade_or]
+                        glib::Propagation::Proceed,
+                        move |_, _| {
+                            canvas.zoom_reset();
+                            glib::Propagation::Stop
+                        }
+                    )),
                 );
             }
 
             drop(canvas);
+        }
+
+        fn update_color_labels(&self, color: gdk::RGBA) {
+            let r = (color.red() * 255.0).round().clamp(0.0, 255.0) as u8;
+            let g = (color.green() * 255.0).round().clamp(0.0, 255.0) as u8;
+            let b = (color.blue() * 255.0).round().clamp(0.0, 255.0) as u8;
+            self.color_hex_label.set_label(&format!("#{r:02X}{g:02X}{b:02X}"));
+
+            let alpha_pct = (color.alpha() * 100.0).round().clamp(0.0, 100.0) as i32;
+            self.last_alpha_pct.set(alpha_pct);
+            self.opacity_value_label.set_label(&format!("{alpha_pct}%"));
+        }
+
+        fn apply_color_selection(&self, color: gdk::RGBA, record_recent: bool) {
+            self.updating_color.set(true);
+            self.draw_color.set_rgba(&color);
+            self.draw_opacity
+                .set_value((color.alpha() * 100.0).round().clamp(0.0, 100.0) as f64);
+            self.update_color_labels(color);
+            self.draw_canvas.set_color(color);
+            self.updating_color.set(false);
+            if record_recent {
+                self.add_recent_color(color);
+            }
         }
 
         fn select_recent_color(&self, index: usize) {
@@ -808,14 +969,11 @@ mod imp {
                 return;
             };
 
-            self.updating_color.set(true);
-            self.draw_color.set_rgba(&color);
-            self.draw_canvas.set_color(color);
-            self.updating_color.set(false);
+            self.apply_color_selection(color, false);
         }
 
         fn update_recent_swatches(&self) {
-            let colors = self.recent_colors.borrow().clone();
+            let colors = self.recent_colors.borrow();
             let buttons = [
                 &self.recent_color_1,
                 &self.recent_color_2,
@@ -906,9 +1064,255 @@ mod imp {
             }
         }
 
-        fn setup_draw(&self) {
-            self.mode_stack.set_visible_child_name("draw");
+        fn setup_palette(&self) {
+            for chunk in STUDIO_PALETTE.chunks(6) {
+                let row = gtk::Box::builder()
+                    .orientation(gtk::Orientation::Horizontal)
+                    .spacing(6)
+                    .homogeneous(true)
+                    .build();
 
+                for &(hex, r, g, b) in chunk {
+                    let da = gtk::DrawingArea::builder()
+                        .content_width(20)
+                        .content_height(20)
+                        .build();
+                    da.set_draw_func(move |_, cr, width, height| {
+                        let w = width as f64;
+                        let h = height as f64;
+                        let cx = w / 2.0;
+                        let cy = h / 2.0;
+                        let radius = (w.min(h) / 2.0) - 1.0;
+
+                        cr.arc(cx, cy, radius, 0.0, std::f64::consts::TAU);
+                        cr.set_source_rgb(r as f64, g as f64, b as f64);
+                        let _ = cr.fill_preserve();
+
+                        cr.set_source_rgba(0.5, 0.5, 0.5, 0.35);
+                        cr.set_line_width(1.0);
+                        let _ = cr.stroke();
+                    });
+
+                    let button = gtk::Button::builder()
+                        .child(&da)
+                        .tooltip_text(hex)
+                        .build();
+                    button.add_css_class("palette-swatch");
+                    button.add_css_class("circular");
+
+                    button.connect_clicked(glib::clone!(
+                        #[weak(rename_to = obj)]
+                        self.obj(),
+                        move |_| {
+                            let imp = obj.imp();
+                            let alpha = (imp.draw_opacity.value() / 100.0).clamp(0.0, 1.0) as f32;
+                            let color = gdk::RGBA::builder()
+                                .red(r)
+                                .green(g)
+                                .blue(b)
+                                .alpha(alpha)
+                                .build();
+                            imp.apply_color_selection(color, true);
+                        }
+                    ));
+
+                    row.append(&button);
+                }
+
+                self.palette_box.append(&row);
+            }
+        }
+
+        fn selected_text_font(&self) -> &'static str {
+            let idx = self.text_font_dropdown.selected() as usize;
+            TEXT_FONT_FAMILIES.get(idx).copied().unwrap_or("Sans")
+        }
+
+        fn sync_text_editor_controls(&self) {
+            let (family, font_size, bold, italic, wrap) = self.draw_canvas.active_text_style();
+            let font_idx = TEXT_FONT_FAMILIES
+                .iter()
+                .position(|candidate| candidate.eq_ignore_ascii_case(&family))
+                .unwrap_or(0) as u32;
+
+            self.syncing_text_controls.set(true);
+            self.text_font_dropdown.set_selected(font_idx);
+            self.text_size_spin.set_value(font_size);
+            self.text_bold_btn.set_active(bold);
+            self.text_italic_btn.set_active(italic);
+            self.text_wrap_btn.set_active(wrap);
+            self.text_editor_view.set_wrap_mode(if wrap {
+                gtk::WrapMode::WordChar
+            } else {
+                gtk::WrapMode::None
+            });
+            self.syncing_text_controls.set(false);
+        }
+
+        fn push_text_style(&self) {
+            if self.syncing_text_controls.get() {
+                return;
+            }
+            let family = self.selected_text_font();
+            let font_size = self.text_size_spin.value();
+            let bold = self.text_bold_btn.is_active();
+            let italic = self.text_italic_btn.is_active();
+            let wrap = self.text_wrap_btn.is_active();
+            self.draw_canvas
+                .set_active_text_style(family, font_size, bold, italic, wrap);
+        }
+
+        fn commit_text_editor(&self) {
+            self.text_editor_view.reset_im_context();
+            self.text_size_spin.update();
+            self.push_text_style();
+            let buffer = self.text_editor_view.buffer();
+            let (start, end) = buffer.bounds();
+            let text = buffer.text(&start, &end, false);
+            self.draw_canvas.set_active_text_content(&text);
+            let _ = self.draw_canvas.commit_active_text();
+            self.update_draw_buttons();
+        }
+
+        fn handle_text_editing_changed(&self, editing: bool) {
+            if editing {
+                self.syncing_text_controls.set(true);
+                self.text_editor_view.buffer().set_text("");
+                self.syncing_text_controls.set(false);
+                self.sync_text_editor_controls();
+                self.text_editor_revealer.set_reveal_child(true);
+                self.text_editor_view.grab_focus();
+            } else {
+                self.text_editor_revealer.set_reveal_child(false);
+                self.syncing_text_controls.set(true);
+                self.text_editor_view.buffer().set_text("");
+                self.syncing_text_controls.set(false);
+                self.draw_canvas.grab_focus();
+            }
+            self.update_draw_buttons();
+        }
+
+        fn setup_text_editor(&self) {
+            let font_model = gtk::StringList::new(TEXT_FONT_FAMILIES);
+            self.text_font_dropdown.set_model(Some(&font_model));
+            self.text_font_dropdown.set_selected(0);
+
+            self.text_editor_view.buffer().connect_changed(glib::clone!(
+                #[weak(rename_to = obj)]
+                self.obj(),
+                move |buffer| {
+                    let imp = obj.imp();
+                    if imp.syncing_text_controls.get() {
+                        return;
+                    }
+                    let (start, end) = buffer.bounds();
+                    let text = buffer.text(&start, &end, false);
+                    imp.draw_canvas.set_active_text_content(&text);
+                }
+            ));
+
+            self.text_font_dropdown.connect_selected_notify(glib::clone!(
+                #[weak(rename_to = obj)]
+                self.obj(),
+                move |_| obj.imp().push_text_style()
+            ));
+
+            self.text_size_spin.connect_value_changed(glib::clone!(
+                #[weak(rename_to = obj)]
+                self.obj(),
+                move |_| obj.imp().push_text_style()
+            ));
+
+            self.text_bold_btn.connect_toggled(glib::clone!(
+                #[weak(rename_to = obj)]
+                self.obj(),
+                move |_| obj.imp().push_text_style()
+            ));
+
+            self.text_italic_btn.connect_toggled(glib::clone!(
+                #[weak(rename_to = obj)]
+                self.obj(),
+                move |_| obj.imp().push_text_style()
+            ));
+
+            self.text_wrap_btn.connect_toggled(glib::clone!(
+                #[weak(rename_to = obj)]
+                self.obj(),
+                move |btn| {
+                    let imp = obj.imp();
+                    imp.text_editor_view.set_wrap_mode(if btn.is_active() {
+                        gtk::WrapMode::WordChar
+                    } else {
+                        gtk::WrapMode::None
+                    });
+                    imp.push_text_style();
+                }
+            ));
+
+            self.text_apply_btn.connect_clicked(glib::clone!(
+                #[weak(rename_to = obj)]
+                self.obj(),
+                move |_| obj.imp().commit_text_editor()
+            ));
+
+            self.text_cancel_btn.connect_clicked(glib::clone!(
+                #[weak(rename_to = obj)]
+                self.obj(),
+                move |_| {
+                    let imp = obj.imp();
+                    imp.draw_canvas.cancel_active_text();
+                    imp.update_draw_buttons();
+                }
+            ));
+
+            let key_ctrl = gtk::EventControllerKey::new();
+            key_ctrl.connect_key_pressed(glib::clone!(
+                #[weak(rename_to = obj)]
+                self.obj(),
+                #[upgrade_or]
+                glib::Propagation::Proceed,
+                move |_, key, _, state| {
+                    let mods = state & gtk::accelerator_get_default_mod_mask();
+                    if mods == gdk::ModifierType::CONTROL_MASK
+                        && matches!(key, gdk::Key::Return | gdk::Key::KP_Enter)
+                    {
+                        obj.imp().commit_text_editor();
+                        return glib::Propagation::Stop;
+                    }
+                    if mods.is_empty() && key == gdk::Key::Escape {
+                        let imp = obj.imp();
+                        imp.draw_canvas.cancel_active_text();
+                        imp.update_draw_buttons();
+                        return glib::Propagation::Stop;
+                    }
+                    glib::Propagation::Proceed
+                }
+            ));
+            self.text_editor_view.add_controller(key_ctrl);
+        }
+
+        fn update_header_title(&self) {
+            let image = self.obj().original_image();
+            let title = image
+                .metadata()
+                .file_name()
+                .or_else(|| image.basename())
+                .unwrap_or_else(|| gettext("Edit Image"));
+            self.edit_title.set_title(&title);
+
+            let subtitle = if let Some((w, h)) = self.draw_canvas.canvas_dimensions() {
+                if self.draw_canvas.has_changes() {
+                    format!("{w} × {h} px • {}", gettext("Modified"))
+                } else {
+                    format!("{w} × {h} px")
+                }
+            } else {
+                String::new()
+            };
+            self.edit_title.set_subtitle(&subtitle);
+        }
+
+        fn setup_draw(&self) {
             let tools = [
                 (self.tool_select.clone(), DrawTool::Select),
                 (self.tool_move.clone(), DrawTool::Move),
@@ -946,11 +1350,19 @@ mod imp {
                 ));
             }
 
+            self.last_alpha_pct.set(-1);
+            self.last_width_val.set(self.draw_width.value().round().clamp(1.0, 200.0) as i32);
+
             let canvas = &self.draw_canvas;
+            let initial_color = self.draw_color.rgba();
             canvas.set_tool(DrawTool::Pencil);
-            canvas.set_color(self.draw_color.rgba());
+            canvas.set_color(initial_color);
             canvas.set_line_width(self.draw_width.value());
             canvas.set_fill_shape(self.draw_fill.is_active());
+
+            self.setup_palette();
+            self.setup_text_editor();
+            self.apply_color_selection(initial_color, false);
 
             let color_dialog = gtk::ColorDialog::builder()
                 .with_alpha(true)
@@ -975,8 +1387,8 @@ mod imp {
             .enumerate()
             {
                 let da = gtk::DrawingArea::builder()
-                    .content_width(18)
-                    .content_height(18)
+                    .content_width(16)
+                    .content_height(16)
                     .build();
 
                 let weak_obj = self.obj().downgrade();
@@ -989,30 +1401,18 @@ mod imp {
                         return;
                     };
 
-                    let r = 3.0;
                     let w = width as f64;
                     let h = height as f64;
-                    let rounded_rect = |cr: &cairo::Context| {
-                        cr.new_sub_path();
-                        cr.arc(w - r, r, r, -std::f64::consts::FRAC_PI_2, 0.0);
-                        cr.arc(w - r, h - r, r, 0.0, std::f64::consts::FRAC_PI_2);
-                        cr.arc(r, h - r, r, std::f64::consts::FRAC_PI_2, std::f64::consts::PI);
-                        cr.arc(
-                            r,
-                            r,
-                            r,
-                            std::f64::consts::PI,
-                            3.0 * std::f64::consts::FRAC_PI_2,
-                        );
-                        cr.close_path();
-                    };
+                    let cx = w / 2.0;
+                    let cy = h / 2.0;
+                    let radius = (w.min(h) / 2.0) - 0.5;
 
                     let _ = cr.save();
-                    rounded_rect(cr);
+                    cr.arc(cx, cy, radius, 0.0, std::f64::consts::TAU);
                     cr.clip();
 
                     if color.alpha() < 0.999 {
-                        let cell = 4.5;
+                        let cell = 4.0;
                         let cols = (w / cell).ceil() as i32;
                         let rows = (h / cell).ceil() as i32;
                         for row in 0..rows {
@@ -1034,7 +1434,7 @@ mod imp {
                     let _ = cr.paint();
                     let _ = cr.restore();
 
-                    rounded_rect(cr);
+                    cr.arc(cx, cy, radius, 0.0, std::f64::consts::TAU);
                     cr.set_source_rgba(0.0, 0.0, 0.0, 0.25);
                     cr.set_line_width(1.0);
                     let _ = cr.stroke();
@@ -1058,14 +1458,70 @@ mod imp {
                         return;
                     }
                     let color = button.rgba();
+                    imp.updating_color.set(true);
+                    imp.draw_opacity
+                        .set_value((color.alpha() * 100.0).round().clamp(0.0, 100.0) as f64);
+                    imp.update_color_labels(color);
                     imp.draw_canvas.set_color(color);
+                    imp.updating_color.set(false);
                     imp.add_recent_color(color);
+                }
+            ));
+            self.draw_opacity.connect_value_changed(glib::clone!(
+                #[weak(rename_to = obj)]
+                self.obj(),
+                move |scale| {
+                    let imp = obj.imp();
+                    let alpha_pct = scale.value().round().clamp(0.0, 100.0) as i32;
+                    if imp.last_alpha_pct.get() == alpha_pct {
+                        return;
+                    }
+                    imp.last_alpha_pct.set(alpha_pct);
+                    imp.opacity_value_label.set_label(&format!("{alpha_pct}%"));
+                    if imp.updating_color.get() {
+                        return;
+                    }
+                    let mut color = imp.draw_color.rgba();
+                    color.set_alpha(alpha_pct as f32 / 100.0);
+                    imp.updating_color.set(true);
+                    imp.draw_color.set_rgba(&color);
+                    imp.draw_canvas.set_color(color);
+                    imp.updating_color.set(false);
                 }
             ));
             self.draw_width.connect_value_changed(glib::clone!(
                 #[weak(rename_to = obj)]
                 self.obj(),
-                move |spin| obj.imp().draw_canvas.set_line_width(spin.value())
+                move |spin| {
+                    let imp = obj.imp();
+                    let val = spin.value();
+                    imp.last_width_val
+                        .set(val.round().clamp(1.0, 200.0) as i32);
+                    imp.draw_canvas.set_line_width(val);
+                    if !imp.updating_width.get() {
+                        imp.updating_width.set(true);
+                        imp.draw_width_scale.set_value(val.clamp(1.0, 100.0));
+                        imp.updating_width.set(false);
+                    }
+                }
+            ));
+            self.draw_width_scale.connect_value_changed(glib::clone!(
+                #[weak(rename_to = obj)]
+                self.obj(),
+                move |scale| {
+                    let imp = obj.imp();
+                    if imp.updating_width.get() {
+                        return;
+                    }
+                    let val = scale.value().round().clamp(1.0, 100.0) as i32;
+                    if imp.last_width_val.get() == val {
+                        return;
+                    }
+                    imp.last_width_val.set(val);
+                    imp.updating_width.set(true);
+                    imp.draw_width.set_value(val as f64);
+                    imp.updating_width.set(false);
+                }
             ));
             self.draw_fill.connect_toggled(glib::clone!(
                 #[weak(rename_to = obj)]
@@ -1220,57 +1676,57 @@ mod imp {
                         .get(1)
                         .and_then(|value| value.get::<gdk::RGBA>().ok())
                 {
-                    let imp = obj.imp();
-                    imp.updating_color.set(true);
-                    imp.draw_color.set_rgba(&color);
-                    imp.updating_color.set(false);
-                    imp.add_recent_color(color);
+                    obj.imp().apply_color_selection(color, true);
                 }
                 None
             });
 
-            self.draw_toolbar.set_visible(false);
-            self.draw_statusbar.set_visible(false);
+            let weak_obj = self.obj().downgrade();
+            canvas.connect_local("text-editing-changed", false, move |values| {
+                if let Some(obj) = weak_obj.upgrade() {
+                    let editing = values
+                        .get(1)
+                        .and_then(|value| value.get::<bool>().ok())
+                        .unwrap_or_else(|| obj.imp().draw_canvas.is_text_editing());
+                    obj.imp().handle_text_editing_changed(editing);
+                }
+                None
+            });
+
             self.update_draw_buttons();
         }
 
         /// Put the current drawing (or the selection when one exists) on the
-        /// system clipboard as a PNG image.
+        /// system clipboard as a `gdk::Texture` without eager PNG encoding.
         pub fn copy_to_clipboard(&self) {
-            let Some(png) = self.draw_canvas.copy_selection() else {
+            let Some(texture) = self.draw_canvas.cropped_texture() else {
                 return;
             };
 
-            let bytes = glib::Bytes::from_owned(png);
-            if let Ok(texture) = gdk::Texture::from_bytes(&bytes) {
-                let provider_texture = gdk::ContentProvider::for_value(&texture.to_value());
-                let provider_bytes = gdk::ContentProvider::for_bytes("image/png", &bytes);
-                let provider = gdk::ContentProvider::new_union(&[provider_texture, provider_bytes]);
-                let _ = self.obj().clipboard().set_content(Some(&provider));
-                self.obj().window_show_toast(
-                    &gettext("Image copied to clipboard"),
-                    adw::ToastPriority::Normal,
-                );
-            }
+            let provider = gdk::ContentProvider::for_value(&texture.to_value());
+            let _ = self.obj().clipboard().set_content(Some(&provider));
+            self.obj().window_show_toast(
+                &gettext("Image copied to clipboard"),
+                adw::ToastPriority::Normal,
+            );
         }
 
         /// Cut the selection to the clipboard, clearing it from the canvas.
         fn cut_to_clipboard(&self) {
-            let Some(png) = self.draw_canvas.cut_selection() else {
+            if !self.draw_canvas.has_selection() {
+                return;
+            }
+            let Some(texture) = self.draw_canvas.cropped_texture() else {
                 return;
             };
 
-            let bytes = glib::Bytes::from_owned(png);
-            if let Ok(texture) = gdk::Texture::from_bytes(&bytes) {
-                let provider_texture = gdk::ContentProvider::for_value(&texture.to_value());
-                let provider_bytes = gdk::ContentProvider::for_bytes("image/png", &bytes);
-                let provider = gdk::ContentProvider::new_union(&[provider_texture, provider_bytes]);
-                let _ = self.obj().clipboard().set_content(Some(&provider));
-                self.obj().window_show_toast(
-                    &gettext("Image cut to clipboard"),
-                    adw::ToastPriority::Normal,
-                );
-            }
+            self.draw_canvas.delete_selection();
+            let provider = gdk::ContentProvider::for_value(&texture.to_value());
+            let _ = self.obj().clipboard().set_content(Some(&provider));
+            self.obj().window_show_toast(
+                &gettext("Image cut to clipboard"),
+                adw::ToastPriority::Normal,
+            );
             self.update_draw_buttons();
         }
 
@@ -1291,10 +1747,9 @@ mod imp {
                     return;
                 };
 
-                let bytes = texture.save_to_png_bytes();
                 if !obj.imp().filter_busy.get()
                     && !obj.imp().is_saving.get()
-                    && obj.imp().draw_canvas.paste_png(&bytes).is_ok()
+                    && obj.imp().draw_canvas.paste_texture(&texture)
                 {
                     obj.imp().update_draw_buttons();
                 }
@@ -1308,41 +1763,52 @@ mod imp {
                 return;
             }
 
+            let seq = self.filter_seq.get().wrapping_add(1);
+            self.filter_seq.set(seq);
             self.update_draw_buttons();
             self.update_save_state(true);
             let weak_obj = self.obj().downgrade();
             self.draw_canvas.apply_filter_async(filter, move |_applied| {
                 if let Some(obj) = weak_obj.upgrade() {
                     let imp = obj.imp();
-                    imp.filter_busy.set(false);
-                    imp.update_draw_buttons();
-                    imp.update_save_state(false);
+                    if imp.filter_seq.get() == seq {
+                        imp.filter_busy.set(false);
+                        imp.update_draw_buttons();
+                        imp.update_save_state(false);
+                    }
                 }
             });
         }
 
         fn setup_filters(&self) {
+            self.last_alpha_pct.set(-1);
+            self.last_width_val.set(self.draw_width.value().round().clamp(1.0, 200.0) as i32);
+
             let canvas = &self.draw_canvas;
 
             for filter in canvas.available_filters() {
                 let label = gtk::Label::builder()
                     .label(filter.label())
                     .xalign(0.)
+                    .ellipsize(gtk::pango::EllipsizeMode::End)
                     .build();
                 let button = gtk::Button::builder()
                     .child(&label)
-                    .has_frame(false)
+                    .tooltip_text(filter.label())
                     .build();
-                let row = gtk::ListBoxRow::new();
-                row.set_child(Some(&button));
-                row.set_activatable(false);
-                self.filter_list.append(&row);
+                button.add_css_class("filter-popover-btn");
+                let child = gtk::FlowBoxChild::builder()
+                    .child(&button)
+                    .focusable(false)
+                    .build();
+                self.filter_grid.insert(&child, -1);
 
                 let weak_obj = self.obj().downgrade();
                 button.connect_clicked(move |_| {
                     if let Some(obj) = weak_obj.upgrade() {
-                        obj.imp().apply_filter(filter);
-                        obj.imp().draw_filters.popdown();
+                        let imp = obj.imp();
+                        imp.draw_filters.popdown();
+                        imp.apply_filter(filter);
                     }
                 });
             }
@@ -1351,9 +1817,7 @@ mod imp {
         /// The editor now always opens in drawing mode. Cropping is folded into
         /// the drawing canvas, so there is no mode switch left to drive.
         fn start_drawing(&self) {
-            self.mode_stack.set_visible_child_name("draw");
             self.draw_toolbar.set_visible(true);
-            self.draw_statusbar.set_visible(true);
             self.ensure_draw_loaded();
         }
 
@@ -1434,37 +1898,56 @@ mod imp {
                 .set_sensitive(has_image && !busy && has_selection);
             self.draw_paste.set_sensitive(has_image && !busy);
             self.draw_filters.set_sensitive(has_image && !busy);
+            self.filter_grid.set_sensitive(has_image && !busy);
             self.draw_clear.set_sensitive(has_image && !busy);
             self.draw_crop
                 .set_sensitive(has_image && !busy && has_selection);
+            if has_selection {
+                self.draw_crop.add_css_class("suggested-action");
+            } else {
+                self.draw_crop.remove_css_class("suggested-action");
+            }
             self.draw_rotate_ccw.set_sensitive(has_image && !busy);
             self.draw_rotate_cw.set_sensitive(has_image && !busy);
             self.draw_flip_h.set_sensitive(has_image && !busy);
             self.draw_flip_v.set_sensitive(has_image && !busy);
             self.draw_color.set_sensitive(has_image && !busy);
+            self.palette_menu_btn.set_sensitive(has_image && !busy);
+            self.draw_opacity.set_sensitive(has_image && !busy);
+            self.palette_box.set_sensitive(has_image && !busy);
             self.recent_color_1.set_sensitive(has_image && !busy);
             self.recent_color_2.set_sensitive(has_image && !busy);
             self.recent_color_3.set_sensitive(has_image && !busy);
-            self.draw_width
-                .set_sensitive(!busy && has_image && tool_uses_line_width(tool));
-            self.draw_fill.set_sensitive(
-                !busy
-                    && has_image
-                    && matches!(
-                        tool,
-                        DrawTool::Rectangle | DrawTool::RoundedRectangle | DrawTool::Ellipse
-                    ),
+            let uses_width = !busy && has_image && tool_uses_line_width(tool);
+            self.draw_width.set_sensitive(uses_width);
+            self.draw_width_scale.set_sensitive(uses_width);
+            let fillable = matches!(
+                tool,
+                DrawTool::Rectangle | DrawTool::RoundedRectangle | DrawTool::Ellipse
             );
+            self.draw_fill.set_visible(fillable);
+            self.draw_fill.set_sensitive(!busy && has_image && fillable);
             self.zoom_out_btn.set_sensitive(has_image && !busy);
             self.zoom_fit_btn.set_sensitive(has_image && !busy);
             self.zoom_in_btn.set_sensitive(has_image && !busy);
             self.draw_canvas.set_sensitive(!busy);
 
-            self.filter_scope_label.set_label(&if has_selection {
-                gettext("Apply to Selection")
+            let canvas_info = if let Some((sw, sh)) = self.draw_canvas.selection_dimensions() {
+                format!("{}: {sw} × {sh}", gettext("Sel"))
+            } else if let Some((w, h)) = self.draw_canvas.canvas_dimensions() {
+                format!("{w} × {h}")
             } else {
-                gettext("Apply to Entire Image")
+                "—".to_string()
+            };
+            self.canvas_info_label.set_label(&canvas_info);
+
+            self.filter_scope_label.set_label(&if has_selection {
+                gettext("Selection")
+            } else {
+                gettext("Entire Image")
             });
+
+            self.update_header_title();
         }
 
         async fn save_draw(&self, new_file: &gio::File, cancellable: gio::Cancellable) -> bool {
@@ -1526,7 +2009,7 @@ mod imp {
             self.set_saving_status(Some(gettext("Saving Image")));
 
             let Ok(converted) = gio::spawn_blocking(move || {
-                convert_cairo_bgra_pixels(&data, w, h, s, opaque_white)
+                convert_cairo_bgra_pixels(data, w, h, s, opaque_white)
             })
             .await
             else {
@@ -1666,8 +2149,9 @@ mod imp {
 
         /// Close editing view
         fn cancel(&self) {
-            self.draw_filters.popdown();
             self.save.popdown();
+            self.draw_filters.popdown();
+            self.palette_menu_btn.popdown();
 
             if let Some(cancellable) = self.save_cancellable.replace(None) {
                 cancellable.cancel();
@@ -1675,6 +2159,13 @@ mod imp {
 
             if self.is_saving.get() {
                 return;
+            }
+
+            if self.filter_busy.replace(false) {
+                self.filter_seq.set(self.filter_seq.get().wrapping_add(1));
+                self.draw_canvas.cancel_pending_filter();
+                self.update_draw_buttons();
+                self.update_save_state(false);
             }
 
             if self.cancel_in_flight.replace(true) {
@@ -2027,6 +2518,7 @@ mod imp {
             self.save.set_sensitive(enabled);
             obj.action_set_enabled("edit.save-overwrite", enabled && self.can_overwrite());
             obj.action_set_enabled("edit.save-copy", enabled);
+            self.update_header_title();
         }
     }
 }
@@ -2101,5 +2593,45 @@ impl LpEditWindow {
         } else {
             glib::Propagation::Proceed
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn convert_bgra_inplace_and_lut_exactness() {
+        // Verify LUT matches exact division across all 1..255 alphas and 0..=a channels.
+        for a in 1u32..255 {
+            let rec = UNPREMUL_LUT[a as usize];
+            for c in 0..=a {
+                let exact = ((c * 255 + a / 2) / a).min(255) as u8;
+                let approx = (((c * rec + (1 << 15)) >> 16).min(255)) as u8;
+                assert_eq!(approx, exact, "LUT mismatch for c={c}, a={a}");
+            }
+        }
+
+        // In-place RGBA conversion (stride == width * 4)
+        let input = vec![
+            10, 20, 40, 255, // opaque BGRA -> RGBA [40, 20, 10, 255]
+            0, 0, 0, 0, // transparent
+            64, 32, 128, 128, // semi-transparent BGRA
+        ];
+        let ConvertedPixels::Rgba(rgba) = convert_cairo_bgra_pixels(input.clone(), 3, 1, 12, false)
+        else {
+            panic!("expected Rgba");
+        };
+        assert_eq!(&rgba[0..4], &[40, 20, 10, 255]);
+        assert_eq!(&rgba[4..8], &[0, 0, 0, 0]);
+        assert_eq!(&rgba[8..12], &[255, 64, 128, 128]);
+
+        // In-place opaque white RGB conversion (stride == width * 4)
+        let ConvertedPixels::Rgb(rgb) = convert_cairo_bgra_pixels(input, 3, 1, 12, true) else {
+            panic!("expected Rgb");
+        };
+        assert_eq!(&rgb[0..3], &[40, 20, 10]);
+        assert_eq!(&rgb[3..6], &[255, 255, 255]);
+        assert_eq!(&rgb[6..9], &[255, 159, 191]);
     }
 }

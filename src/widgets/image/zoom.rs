@@ -104,7 +104,7 @@ impl imp::LpImage {
     }
 
     pub(super) fn applicable_zoom_for(&self, zoom: f64) -> f64 {
-        decoder::tiling::zoom_normalize(zoom) / self.scaling()
+        decoder::tiling::zoom_normalize(zoom) / self.scaling.get()
     }
 
     /// Minimal zoom allowed for this image
@@ -216,11 +216,14 @@ impl imp::LpImage {
 
         let (h_adj, v_adj) = self.adj_for_position(cur_pos, img_pos, zoom);
 
-        self.zoom.set(zoom);
-        self.configure_adjustments();
+        {
+            let _guard = self.internal_adj_update_guard();
+            self.zoom.set(zoom);
+            self.configure_adjustments();
 
-        self.set_hadj_value(h_adj);
-        self.set_vadj_value(v_adj);
+            self.set_hadj_value(h_adj);
+            self.set_vadj_value(v_adj);
+        }
 
         obj.notify_zoom();
         obj.queue_draw();
@@ -342,7 +345,7 @@ impl imp::LpImage {
             }
             self.zoom_cursor_target.set(None);
             self.set_zoom(zoom);
-            self.set_zoom_target(zoom);
+            self.request_tiles();
         }
     }
 
@@ -424,6 +427,14 @@ impl LpImage {
     /// Used by shortcut
     pub fn zoom_best_fit(&self) {
         self.zoom_to(self.imp().zoom_level_best_fit());
+    }
+
+    /// Reset zoom to best fit without animation
+    ///
+    /// Used when resetting offscreen pages.
+    pub fn reset_zoom_best_fit(&self) {
+        let imp = self.imp();
+        imp.zoom_to_full(imp.zoom_level_best_fit(), false, true, false);
     }
 
     /// Zoom to specific level with animation

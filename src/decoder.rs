@@ -82,7 +82,7 @@ impl UpdateSender {
         let result = self.sender.force_send(update);
 
         match result {
-            Err(err) => tracing::error!("Failed to send update: {err}"),
+            Err(err) => tracing::debug!("Decoder update receiver closed: {err}"),
             Ok(Some(msg)) => tracing::error!("Unexpectedly replaced the message {msg:?}"),
             _ => {}
         }
@@ -161,6 +161,7 @@ impl Decoder {
         _mime_type: Option<String>,
         tiles: Arc<SharedFrameBuffer>,
         cancellable: gio::Cancellable,
+        still: bool,
     ) -> (Self, mpsc::Receiver<DecoderUpdate>) {
         let (sender, receiver) = mpsc::unbounded();
 
@@ -187,7 +188,7 @@ impl Decoder {
             }
         };
 
-        let format_decoder = Self::format_decoder(update_sender.clone(), image, tiles);
+        let format_decoder = Self::format_decoder(update_sender.clone(), image, tiles, still);
 
         let decoder = Self {
             decoder: format_decoder,
@@ -200,6 +201,7 @@ impl Decoder {
         update_sender: UpdateSender,
         image: glycin::Image,
         tiles: Arc<SharedFrameBuffer>,
+        still: bool,
     ) -> FormatDecoder {
         let mime_type = image.mime_type().to_string();
 
@@ -210,8 +212,12 @@ impl Decoder {
         if mime_type == "image/svg" || mime_type.starts_with("image/svg+") {
             FormatDecoder::Svg(Svg::new(image, update_sender, tiles))
         } else {
-            FormatDecoder::Glycin(Glycin::new(image, update_sender, tiles))
+            FormatDecoder::Glycin(Glycin::new(image, update_sender, tiles, still))
         }
+    }
+
+    pub fn needs_tiles(&self) -> bool {
+        matches!(self.decoder, FormatDecoder::Svg(_))
     }
 
     /// Request missing tiles

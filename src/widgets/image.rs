@@ -179,7 +179,7 @@ mod imp {
         pub(super) editable: Cell<bool>,
 
         /// Track changes to this image
-        pub(super) file_monitor: RefCell<Option<gio::FileMonitor>>,
+        pub(super) file_monitor: RefCell<Option<(gio::File, gio::FileMonitor)>>,
         pub(super) frame_buffer: Arc<SharedFrameBuffer>,
         pub(super) previous_frame_buffer: SharedFrameBuffer,
         pub(super) decoder: RefCell<Option<Arc<Decoder>>>,
@@ -258,6 +258,10 @@ mod imp {
         pub(super) tick_callback: RefCell<Option<gtk::TickCallbackId>>,
         /// Adjusted frame clock time for when the current frame was shown
         pub(super) last_animated_frame: Cell<Option<i64>>,
+        /// Whether the currently loaded image has multiple animation frames
+        pub(super) has_animation: Cell<bool>,
+        /// Suppresses redundant adjustment `value_changed` work during internal updates
+        pub(super) in_internal_adj_update: Cell<bool>,
 
         /// Gesture, zoom or rotate, used for the duration of the gesture
         pub(super) locked_gestured: Cell<Option<Gesture>>,
@@ -265,6 +269,7 @@ mod imp {
         pub(super) widget_dimensions: Cell<(i32, i32)>,
         pub(super) scaling: Cell<f64>,
         pub(super) surface_signals: OnceCell<SignalGroup>,
+        pub(super) dark_notify_handler: RefCell<Option<glib::SignalHandlerId>>,
 
         /// Number of snapshots created, debug only
         pub(super) nth_snapshot: Cell<u8>,
@@ -330,7 +335,38 @@ mod imp {
                     obj,
                     move |_, _| {
                         tracing::debug!("Scale changed signal");
+                        let imp = obj.imp();
+                        imp.scaling.set(imp.scaling());
                         obj.queue_resize();
+                    }
+                ),
+            );
+
+            surface_signals.connect_notify_local(
+                Some("state"),
+                glib::clone!(
+                    #[weak]
+                    obj,
+                    move |surface, _| {
+                        let Some(toplevel) = surface.downcast_ref::<gdk::Toplevel>() else {
+                            return;
+                        };
+                        let imp = obj.imp();
+                        let paused = toplevel.state().intersects(
+                            gdk::ToplevelState::MINIMIZED | gdk::ToplevelState::SUSPENDED,
+                        );
+                        if paused {
+                            imp.stop_animation();
+                        } else if imp.has_animation.get()
+                            && !imp.still.get()
+                            && obj.is_mapped()
+                            && imp.tick_callback.borrow().is_none()
+                        {
+                            imp.start_animation();
+                            if let Some(decoder) = imp.decoder.borrow().as_ref() {
+                                decoder.fill_frame_buffer();
+                            }
+                        }
                     }
                 ),
             );
@@ -341,6 +377,7 @@ mod imp {
                 move |obj| {
                     surface_signals.set_target(obj.native().and_then(|x| x.surface()).as_ref());
                     let imp = obj.imp();
+                    imp.scaling.set(imp.scaling());
                     if obj.is_loaded()
                         && imp.background_color.borrow().is_none()
                         && imp.fixed_background_color.borrow().is_none()
@@ -358,6 +395,19 @@ mod imp {
                 {
                     imp.spawn_background_color_guess(imp.load_id.get());
                 }
+                if imp.has_animation.get()
+                    && !imp.still.get()
+                    && !imp.is_toplevel_minimized_or_suspended()
+                {
+                    imp.start_animation();
+                    if let Some(decoder) = imp.decoder.borrow().as_ref() {
+                        decoder.fill_frame_buffer();
+                    }
+                }
+            });
+
+            obj.connect_unmap(|obj| {
+                obj.imp().stop_animation();
             });
 
             obj.connect_unrealize(glib::clone!(
@@ -368,7 +418,7 @@ mod imp {
                 }
             ));
 
-            adw::StyleManager::default().connect_dark_notify(glib::clone!(
+            let dark_handler = adw::StyleManager::default().connect_dark_notify(glib::clone!(
                 #[weak]
                 obj,
                 move |_| {
@@ -377,23 +427,36 @@ mod imp {
                     imp.bg_guess_in_flight.set(false);
                     if obj.is_loaded() {
                         imp.spawn_background_color_guess(imp.load_id.get());
-                    } else if obj.is_mapped() {
+                    }
+                    if obj.is_mapped() {
                         obj.queue_draw();
                     }
                 }
             ));
+            self.dark_notify_handler.replace(Some(dark_handler));
         }
 
         fn dispose(&self) {
             tracing::debug!("Disposing LpImage");
 
+            self.load_id.set(self.load_id.get().wrapping_add(1));
             self.stop_animation();
+            self.queued_reload.take();
+            self.specific_error.take();
+
+            if let Some(handler) = self.dark_notify_handler.take() {
+                adw::StyleManager::default().disconnect(handler);
+            }
+
+            if let Some(surface_signals) = self.surface_signals.get() {
+                surface_signals.set_target(gdk::Surface::NONE);
+            }
 
             if let Some(cancellable) = self.load_cancellable.take() {
                 cancellable.cancel();
             }
 
-            if let Some(monitor) = self.file_monitor.take() {
+            if let Some((_, monitor)) = self.file_monitor.take() {
                 monitor.cancel();
             }
 

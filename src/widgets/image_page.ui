@@ -7,6 +7,14 @@
         <attribute name="action">win.open-with</attribute>
       </item>
       <item>
+        <attribute name="label" translatable="yes">_Edit Image</attribute>
+        <attribute name="action">win.edit</attribute>
+      </item>
+      <item>
+        <attribute name="label" translatable="yes">Edit in External _App</attribute>
+        <attribute name="action">win.edit-external</attribute>
+      </item>
+      <item>
         <attribute name="label" translatable="yes">_Print…</attribute>
         <attribute name="action">win.print</attribute>
       </item>

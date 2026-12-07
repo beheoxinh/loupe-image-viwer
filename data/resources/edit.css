@@ -1,99 +1,191 @@
 .saving-overlay {
-  background: rgba(25, 25, 25, 0.8);
+  background-color: rgba(18, 18, 22, 0.72);
 }
 
-/* Vertical toolbar on the left edge of the drawing canvas. The fixed width
-   keeps the column from growing when a button's icon or a label is wider than
-   the rest. */
+.saving-card {
+  border-radius: 16px;
+  background-color: var(--osd-background-color);
+  border: 1px solid var(--osd-border-color);
+  box-shadow: var(--osd-shadow);
+  padding: 24px 32px;
+}
+
+/* Slim 1-column Photoshop-style tool rail on the left edge */
 .draw-sidebar {
-  background-color: var(--headerbar-bg-color, @headerbar_bg_color);
-  min-width: 56px;
+  background-color: var(--sidebar-bg-color, var(--headerbar-bg-color));
+  min-width: 48px;
 }
 
 .draw-sidebar:dir(ltr) {
-  border-right: 1px solid var(--border-color, alpha(currentColor, 0.15));
+  border-right: 1px solid var(--border-color, alpha(currentColor, 0.12));
 }
 
 .draw-sidebar:dir(rtl) {
-  border-left: 1px solid var(--border-color, alpha(currentColor, 0.15));
+  border-left: 1px solid var(--border-color, alpha(currentColor, 0.12));
 }
 
-/* Tool buttons must stay perfectly square and all the same size. A vertical
-   `GtkBox` stretches each child to the full column width, and a button otherwise
-   sizes itself to its icon, so without this the buttons come out wider than
-   they are tall. `padding: 0` matters too: a theme's button padding is added
-   around the minimum, which would make the square lopsided.
-   `GtkMenuButton` wraps its own inner `button`, which needs the same rule. */
-.square-buttons button,
-.square-buttons menubutton,
-.square-buttons menubutton > button {
-  min-width: 34px;
+.tool-rail button {
+  min-width: 36px;
   min-height: 34px;
   padding: 0;
-  border: none;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
 }
 
-.square-buttons button image,
-.square-buttons menubutton image {
-  -gtk-icon-size: 18px;
+.tool-rail button:hover {
+  background-color: alpha(currentColor, 0.08);
 }
 
-/* Colour, line width and the fill toggle live in the bar along the bottom of
-   the canvas, so they can no longer stretch the tool columns. */
-.draw-statusbar {
-  background-color: var(--headerbar-bg-color, @headerbar_bg_color);
-  border-top: 1px solid var(--border-color, alpha(currentColor, 0.15));
+.tool-rail button:checked {
+  background-color: color-mix(in srgb, var(--accent-bg-color) 18%, transparent);
+  border-color: color-mix(in srgb, var(--accent-color) 55%, transparent);
+  color: var(--accent-color);
 }
 
-/* One row height for everything in the bar, so the controls line up instead of
-   each taking its own natural size. `GtkColorDialogButton` wraps a
-   `button.color`, whose padding the theme sets, hence both nodes. */
-.draw-statusbar button,
-.draw-statusbar colordialogbutton,
-.draw-statusbar colordialogbutton > button {
-  min-height: 30px;
+.tool-rail button image {
+  -gtk-icon-size: 17px;
 }
 
-.draw-statusbar colordialogbutton,
-.draw-statusbar colordialogbutton > button {
+.tool-rail separator {
+  min-height: 1px;
+  margin: 3px 6px;
+  opacity: 0.22;
+}
+
+/* Single-row bottom studio inspector bar */
+.bottom-studio-bar {
+  background-color: var(--sidebar-bg-color, var(--headerbar-bg-color));
+  border-top: 1px solid var(--border-color, alpha(currentColor, 0.14));
+}
+
+.bottom-studio-bar colordialogbutton,
+.bottom-studio-bar colordialogbutton > button {
+  min-height: 28px;
+  min-width: 32px;
   padding: 0;
+  border-radius: 7px;
 }
 
-.draw-statusbar spinbutton {
-  min-height: 30px;
-}
-
-/* Recent color buttons */
-.draw-statusbar button.recent-color-btn {
-  min-width: 24px;
-  min-height: 24px;
+button.recent-color-btn,
+.recent-color-btn {
+  min-width: 22px;
+  min-height: 22px;
   padding: 0;
-  border-radius: 4px;
-  border: 1px solid var(--border-color, alpha(currentColor, 0.25));
+  border-radius: 999px;
+  border: 1px solid alpha(currentColor, 0.24);
+  transition: border-color 140ms ease;
 }
 
-.draw-statusbar button.recent-color-btn:hover {
+button.recent-color-btn:hover,
+.recent-color-btn:hover {
   border-color: var(--accent-color, #3584e4);
 }
 
-/* Zoom controls */
-.draw-statusbar .zoom-btn {
-  min-width: 28px;
+button.bar-icon-btn,
+.bar-icon-btn,
+menubutton.bar-icon-btn > button {
+  min-width: 30px;
+  min-height: 30px;
+  padding: 0;
+  border-radius: 7px;
+}
+
+.bar-icon-btn image,
+menubutton.bar-icon-btn > button image {
+  -gtk-icon-size: 16px;
+}
+
+.bottom-studio-bar spinbutton {
   min-height: 28px;
-  padding: 2px 6px;
 }
 
-.draw-statusbar .zoom-level-label {
-  font-size: 0.8rem;
+.bottom-studio-bar scale {
+  min-height: 24px;
+  padding: 0 2px;
+}
+
+.bar-label {
+  font-size: 0.78rem;
   font-weight: 600;
-  min-width: 44px;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.85;
 }
 
-.sidebar-heading {
-  font-size: 0.62rem;
-  font-weight: 700;
-  letter-spacing: 0.08em;
-  opacity: 0.5;
-  margin-top: 6px;
-  margin-bottom: 2px;
+.bar-separator {
+  min-width: 1px;
+  margin: 4px 2px;
+  opacity: 0.22;
+}
+
+/* Floating live text editor bar */
+.floating-text-bar {
+  border-radius: 14px;
+  background-color: var(--osd-background-color);
+  border: 1px solid var(--osd-border-color);
+  box-shadow: var(--osd-shadow);
+  padding: 10px 12px;
+  margin: 12px;
+}
+
+.floating-text-bar dropdown > button,
+.floating-text-bar button,
+.floating-text-bar spinbutton {
+  min-height: 30px;
+}
+
+.floating-text-bar button:checked {
+  background-color: color-mix(in srgb, var(--accent-bg-color) 18%, transparent);
+  border-color: color-mix(in srgb, var(--accent-color) 55%, transparent);
+  color: var(--accent-color);
+}
+
+.floating-text-input {
+  border-radius: 8px;
+  border: 1px solid var(--studio-border, alpha(currentColor, 0.16));
+  background-color: var(--view-bg-color, alpha(currentColor, 0.04));
+  padding: 4px 6px;
+}
+
+.floating-text-input textview,
+.floating-text-input textview text {
+  background-color: transparent;
+}
+
+/* Spacious filter popover & palette popover swatches */
+.filter-popover-btn {
+  min-height: 34px;
+  padding: 6px 12px;
+  border-radius: 9px;
+  font-size: 0.84rem;
+  font-weight: 600;
+  border: 1px solid var(--studio-border);
+  background-color: var(--studio-card-bg);
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.filter-popover-btn:hover {
+  background-color: alpha(currentColor, 0.08);
+  border-color: color-mix(in srgb, var(--accent-color) 40%, transparent);
+}
+
+button.palette-swatch,
+.palette-swatch {
+  min-width: 26px;
+  min-height: 26px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid alpha(currentColor, 0.24);
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+
+button.palette-swatch:hover,
+.palette-swatch:hover {
+  border-color: var(--accent-color, #3584e4);
+}
+
+button.palette-swatch:checked,
+.palette-swatch:checked {
+  border-color: var(--accent-color, #3584e4);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent-color) 35%, transparent);
 }

@@ -202,9 +202,120 @@ impl LpApplication {
         let names = gtk::StringList::new(&[]);
         names.append(&gettext("Ask every time"));
 
-        // The index in `app_ids` matches the index in the `names` string list.
-        let mut app_ids = vec![String::new()];
+        let row = adw::ComboRow::new();
+        row.set_title(&gettext("Image Editor"));
+        row.set_subtitle(&gettext("Used by the Edit in External App action"));
+        row.add_prefix(&gtk::Image::from_icon_name("applications-graphics-symbolic"));
+        row.set_model(Some(&names));
+        row.set_selected(0);
+        row.set_sensitive(false);
 
+        let confirm_row = adw::SwitchRow::new();
+        confirm_row.set_title(&gettext("Confirm Before Opening"));
+        confirm_row.set_subtitle(&gettext(
+            "Ask for confirmation before launching the external editor and closing the viewer",
+        ));
+        confirm_row.set_active(settings.boolean("external-editor-confirm"));
+        confirm_row.connect_active_notify(glib::clone!(
+            #[strong]
+            settings,
+            move |row| {
+                if let Err(err) = settings.set_boolean("external-editor-confirm", row.is_active()) {
+                    tracing::warn!("Failed to save external-editor-confirm setting: {}", err);
+                }
+            }
+        ));
+
+        let group = adw::PreferencesGroup::new();
+        group.set_title(&gettext("External Editor"));
+        group.set_description(Some(&gettext(
+            "Choose an application for advanced image editing",
+        )));
+        group.add(&row);
+        group.add(&confirm_row);
+
+        let shortcuts_row = adw::ActionRow::new();
+        shortcuts_row.set_title(&gettext("Keyboard Shortcuts"));
+        shortcuts_row.set_subtitle(&gettext(
+            "View all navigation, zoom, and editing shortcuts",
+        ));
+        shortcuts_row.set_activatable(true);
+        shortcuts_row.set_action_name(Some("app.shortcuts"));
+        shortcuts_row.add_prefix(&gtk::Image::from_icon_name("input-keyboard-symbolic"));
+        shortcuts_row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
+
+        let viewer_group = adw::PreferencesGroup::new();
+        viewer_group.set_title(&gettext("Viewer & Shortcuts"));
+        viewer_group.set_description(Some(&gettext(
+            "Quick access to viewer controls and keyboard shortcuts",
+        )));
+        viewer_group.add(&shortcuts_row);
+
+        let page = adw::PreferencesPage::new();
+        page.add(&group);
+        page.add(&viewer_group);
+
+        let dialog = adw::PreferencesDialog::new();
+        dialog.set_title(&gettext("Preferences"));
+        dialog.add(&page);
+        dialog.present(active_window.as_ref());
+
+        glib::spawn_future_local(glib::clone!(
+            #[weak]
+            row,
+            #[strong]
+            settings,
+            async move {
+                let apps = gio::spawn_blocking(Self::collect_external_editors)
+                    .await
+                    .unwrap_or_default();
+
+                let names = gtk::StringList::new(&[]);
+                names.append(&gettext("Ask every time"));
+
+                // The index in `app_ids` matches the index in the `names` string list.
+                let mut app_ids = vec![String::new()];
+                for (name, id) in apps {
+                    names.append(&name);
+                    app_ids.push(id);
+                }
+
+                let current = settings.string("external-editor");
+                let selected = if let Some(pos) =
+                    app_ids.iter().position(|id| id.as_str() == current.as_str())
+                {
+                    pos as u32
+                } else if !current.is_empty() {
+                    names.append(&gettext_f("{} (Not installed)", [current.as_str()]));
+                    app_ids.push(current.to_string());
+                    (app_ids.len() - 1) as u32
+                } else {
+                    0
+                };
+
+                row.set_model(Some(&names));
+                row.set_selected(selected);
+                row.set_sensitive(true);
+                row.connect_selected_notify(glib::clone!(
+                    #[strong]
+                    settings,
+                    #[strong]
+                    app_ids,
+                    move |row| {
+                        let Some(id) = app_ids.get(row.selected() as usize) else {
+                            return;
+                        };
+
+                        if let Err(err) = settings.set_string("external-editor", id) {
+                            tracing::warn!("Failed to save external-editor setting: {}", err);
+                        }
+                    }
+                ));
+            }
+        ));
+    }
+
+    fn collect_external_editors() -> Vec<(String, String)> {
         // Collect every application that can act as an image editor. Relying only
         // on `AppInfo::all_for_type` misses editors that register only a few (or
         // hidden per-format) desktop entries, and apps that take `%U` instead of
@@ -319,73 +430,7 @@ impl LpApplication {
             .map(|(_, _, id, name)| (name, id))
             .collect();
         apps.sort_by_key(|(name, _)| name.to_lowercase());
-
-        for (name, id) in apps {
-            names.append(&name);
-            app_ids.push(id);
-        }
-
-        let current = settings.string("external-editor");
-        let selected =
-            if let Some(pos) = app_ids.iter().position(|id| id.as_str() == current.as_str()) {
-                pos as u32
-            } else if !current.is_empty() {
-                names.append(&gettext_f("{} (Not installed)", [current.as_str()]));
-                app_ids.push(current.to_string());
-                (app_ids.len() - 1) as u32
-            } else {
-                0
-            };
-
-        let row = adw::ComboRow::new();
-        row.set_title(&gettext("Image Editor"));
-        row.set_subtitle(&gettext("Used by the Edit in External App action"));
-        row.set_model(Some(&names));
-        row.set_selected(selected);
-        row.connect_selected_notify(glib::clone!(
-            #[strong]
-            settings,
-            #[strong]
-            app_ids,
-            move |row| {
-                let Some(id) = app_ids.get(row.selected() as usize) else {
-                    return;
-                };
-
-                if let Err(err) = settings.set_string("external-editor", id) {
-                    tracing::warn!("Failed to save external-editor setting: {}", err);
-                }
-            }
-        ));
-
-        let confirm_row = adw::SwitchRow::new();
-        confirm_row.set_title(&gettext("Confirm Before Opening"));
-        confirm_row.set_subtitle(&gettext(
-            "Ask for confirmation before launching the external editor and closing the viewer",
-        ));
-        confirm_row.set_active(settings.boolean("external-editor-confirm"));
-        confirm_row.connect_active_notify(glib::clone!(
-            #[strong]
-            settings,
-            move |row| {
-                if let Err(err) = settings.set_boolean("external-editor-confirm", row.is_active()) {
-                    tracing::warn!("Failed to save external-editor-confirm setting: {}", err);
-                }
-            }
-        ));
-
-        let group = adw::PreferencesGroup::new();
-        group.set_title(&gettext("External Editor"));
-        group.add(&row);
-        group.add(&confirm_row);
-
-        let page = adw::PreferencesPage::new();
-        page.add(&group);
-
-        let dialog = adw::PreferencesDialog::new();
-        dialog.set_title(&gettext("Preferences"));
-        dialog.add(&page);
-        dialog.present(active_window.as_ref());
+        apps
     }
 
     pub fn show_help(&self) {

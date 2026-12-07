@@ -30,12 +30,14 @@
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::marker::PhantomData;
+use std::sync::LazyLock;
 
 use adw::prelude::*;
 use adw::subclass::prelude::*;
 use anyhow::Context;
 use ashpd::desktop::{ResponseError, wallpaper};
 use ashpd::{Error, WindowIdentifier};
+use glib::subclass::Signal;
 use glib::{Properties, clone};
 use gtk::CompositeTemplate;
 
@@ -49,7 +51,7 @@ use crate::widgets::{LpImage, LpImagePage, LpPrint, LpSlidingView};
 
 // The number of pages we want to buffer
 // on either side of the current page.
-const BUFFER: usize = 2;
+const BUFFER: usize = 1;
 
 mod imp {
 
@@ -67,6 +69,8 @@ mod imp {
         #[template_child]
         pub(super) controls_box_start: TemplateChild<gtk::Widget>,
         #[template_child]
+        pub(super) image_counter_label: TemplateChild<gtk::Label>,
+        #[template_child]
         pub(super) zoom_toggle: TemplateChild<gtk::ToggleButton>,
         #[template_child]
         pub(super) controls_box_start_events: TemplateChild<gtk::EventControllerMotion>,
@@ -78,6 +82,8 @@ mod imp {
         pub(super) controls_box_end_events: TemplateChild<gtk::EventControllerMotion>,
         #[template_child]
         pub(super) zoom_menu_button: TemplateChild<gtk::MenuButton>,
+        #[template_child]
+        pub(super) zoom_percent_label: TemplateChild<gtk::Label>,
         #[template_child]
         pub(super) zoom_to_list: TemplateChild<gtk::ListBox>,
         #[template_child]
@@ -105,10 +111,15 @@ mod imp {
         trash_restore: RefCell<Option<gio::File>>,
 
         pub(super) model: RefCell<LpFileModel>,
+        pub(super) model_changed_handler: RefCell<Option<glib::SignalHandlerId>>,
+        pub(super) model_changed_idle_source: RefCell<Option<glib::SourceId>>,
+        pub(super) pending_model_update: Cell<bool>,
         pub(super) load_generation: Cell<u64>,
         pub(super) preserve_content: Cell<bool>,
 
         pub(super) current_image_signals: OnceCell<glib::SignalGroup>,
+        pub(super) overlay_scrolling_handler:
+            RefCell<Option<(glib::WeakRef<gtk::Settings>, glib::SignalHandlerId)>>,
 
         #[property(get = Self::current_page)]
         _current_page: PhantomData<Option<LpImagePage>>,
@@ -152,6 +163,12 @@ mod imp {
 
         fn property(&self, id: usize, pspec: &glib::ParamSpec) -> glib::Value {
             self.derived_property(id, pspec)
+        }
+
+        fn signals() -> &'static [Signal] {
+            static SIGNALS: LazyLock<Vec<Signal>> =
+                LazyLock::new(|| vec![Signal::builder("model-changed").build()]);
+            SIGNALS.as_ref()
         }
 
         fn constructed(&self) {
@@ -202,6 +219,19 @@ mod imp {
                         {
                             imp.zoom_value.select_region(0, -1);
                         }
+                        view.update_zoom_percent_label();
+                    }
+                ),
+            );
+
+            current_image_signal_group.connect_closure(
+                "notify::best-fit",
+                true,
+                glib::closure_local!(
+                    #[watch]
+                    view,
+                    move |_: LpImage, _: glib::ParamSpec| {
+                        view.update_zoom_percent_label();
                     }
                 ),
             );
@@ -380,14 +410,41 @@ mod imp {
 
             // Adjust overlays margins to always visible scrollbars
             obj.update_scrollbar_styles();
-            obj.settings()
-                .connect_gtk_overlay_scrolling_notify(glib::clone!(
+            let settings = obj.settings();
+            let overlay_scrolling_handler = settings.connect_gtk_overlay_scrolling_notify(
+                glib::clone!(
                     #[weak]
                     obj,
                     move |_| obj.update_scrollbar_styles()
-                ));
+                ),
+            );
+            self.overlay_scrolling_handler
+                .replace(Some((settings.downgrade(), overlay_scrolling_handler)));
 
             obj.add_controller(self.drag_source.clone());
+
+            obj.update_counter();
+            obj.update_zoom_percent_label();
+        }
+
+        fn dispose(&self) {
+            if let Some((weak_settings, handler_id)) = self.overlay_scrolling_handler.take()
+                && let Some(settings) = weak_settings.upgrade()
+            {
+                settings.disconnect(handler_id);
+            }
+            if let Some(source) = self.model_changed_idle_source.take() {
+                source.remove();
+            }
+            let model = self.model.borrow();
+            model.cancel();
+            if let Some(handler_id) = self.model_changed_handler.take() {
+                model.disconnect(handler_id);
+            }
+            drop(model);
+            if let Some(signals) = self.current_image_signals.get() {
+                signals.set_target(None::<&LpImage>);
+            }
         }
     }
 
@@ -465,8 +522,14 @@ impl LpImageView {
         // Add image to recently used file. Does not work in Flatpaks:
         // <https://github.com/flatpak/xdg-desktop-portal/issues/215>
         let recent_manager = gtk::RecentManager::default();
-        for file in files.iter() {
-            recent_manager.add_item(&file.uri());
+        if files.len() > 10 {
+            if let Some(first) = files.first() {
+                recent_manager.add_item(&first.uri());
+            }
+        } else {
+            for file in files.iter() {
+                recent_manager.add_item(&file.uri());
+            }
         }
 
         if files.len() == 1 {
@@ -571,6 +634,8 @@ impl LpImageView {
                     } else {
                         obj.update_sliding_view(&obj.current_file().unwrap_or(file));
                     }
+
+                    obj.notify_model_changed();
                 }
             }
         ));
@@ -755,6 +820,7 @@ impl LpImageView {
                         if let Some(current_file) = obj.current_file() {
                             obj.update_sliding_view(&current_file);
                         }
+                        obj.notify_model_changed();
                     }
                 }
             }
@@ -776,6 +842,7 @@ impl LpImageView {
                     {
                         obj.update_sliding_view(&current_file);
                     }
+                    obj.notify_model_changed();
                 }
             }
         ));
@@ -784,12 +851,86 @@ impl LpImageView {
     }
 
     fn set_model(&self, model: LpFileModel) {
-        model.connect_changed(glib::clone!(
-            #[weak(rename_to = obj)]
-            self,
-            move |change| obj.model_content_changed_cb(change)
-        ));
-        self.imp().model.replace(model);
+        let imp = self.imp();
+
+        if let Some(source) = imp.model_changed_idle_source.take() {
+            source.remove();
+        }
+        imp.pending_model_update.set(false);
+
+        let handler_id = model.connect_local(
+            "changed",
+            false,
+            glib::clone!(
+                #[weak(rename_to = obj)]
+                self,
+                #[upgrade_or_default]
+                move |args| {
+                    if let Some(file_event) = args
+                        .get(1)
+                        .and_then(|x| x.get().ok())
+                        .and_then(|x| FileEvent::from_variant(&x))
+                    {
+                        obj.model_content_changed_cb(&file_event);
+                    } else {
+                        tracing::error!("Failed to read arguments from 'changed' signal.");
+                    }
+                    None
+                }
+            ),
+        );
+
+        let old_handler = imp.model_changed_handler.replace(Some(handler_id));
+        let old_model = imp.model.replace(model);
+        old_model.cancel();
+        if let Some(old_handler) = old_handler {
+            old_model.disconnect(old_handler);
+        }
+
+        self.notify_model_changed();
+    }
+
+    fn notify_model_changed(&self) {
+        self.update_counter();
+        self.emit_by_name::<()>("model-changed", &[]);
+    }
+
+    pub fn current_index_and_total(&self) -> Option<(usize, usize)> {
+        let file = self.current_file()?;
+        let model = self.model();
+        let index = model.index_of(&file)?;
+        let total = model.n_files();
+        if total > 0 {
+            Some((index, total))
+        } else {
+            None
+        }
+    }
+
+    fn update_counter(&self) {
+        let label = &self.imp().image_counter_label;
+        if let Some((idx, total)) = self.current_index_and_total()
+            && total > 1
+        {
+            label.set_label(&format!("{} / {}", idx + 1, total));
+            label.set_visible(true);
+        } else {
+            label.set_visible(false);
+        }
+    }
+
+    fn update_zoom_percent_label(&self) {
+        let label = &self.imp().zoom_percent_label;
+        if let Some(image) = self.current_image() {
+            if image.is_best_fit() {
+                label.set_label(&gettext("Fit"));
+            } else {
+                let percent = (image.zoom_target() * 100.0).round() as i64;
+                label.set_label(&format!("{percent}%"));
+            }
+        } else {
+            label.set_label(&gettext("Fit"));
+        }
     }
 
     /// Handle files are added or removed from directory
@@ -835,6 +976,7 @@ impl LpImageView {
         }
 
         let Some(current_file) = self.current_file() else {
+            self.schedule_model_changed_coalesce(false);
             return;
         };
 
@@ -842,12 +984,39 @@ impl LpImageView {
             && removed == &current_file.uri()
         {
             self.sliding_view().scroll_to_neighbor();
+            self.schedule_model_changed_coalesce(false);
             return;
         }
 
-        if !self.imp().preserve_content.get() {
-            self.update_sliding_view(&current_file);
+        self.schedule_model_changed_coalesce(!self.imp().preserve_content.get());
+    }
+
+    fn schedule_model_changed_coalesce(&self, update_sliding_view: bool) {
+        let imp = self.imp();
+        if update_sliding_view {
+            imp.pending_model_update.set(true);
         }
+        if imp.model_changed_idle_source.borrow().is_some() {
+            return;
+        }
+
+        let source = glib::idle_add_local_once(glib::clone!(
+            #[weak(rename_to = obj)]
+            self,
+            move || {
+                let imp = obj.imp();
+                imp.model_changed_idle_source.take();
+                let should_update = imp.pending_model_update.replace(false);
+                if should_update
+                    && !imp.preserve_content.get()
+                    && let Some(current_file) = obj.current_file()
+                {
+                    obj.update_sliding_view(&current_file);
+                }
+                obj.notify_model_changed();
+            }
+        ));
+        imp.model_changed_idle_source.replace(Some(source));
     }
 
     pub fn current_image(&self) -> Option<LpImage> {
@@ -876,7 +1045,7 @@ impl LpImageView {
     }
 
     pub fn current_file(&self) -> Option<gio::File> {
-        self.current_uri().map(|x| gio::File::for_uri(&x))
+        self.current_page().and_then(|p| p.image().file())
     }
 
     pub fn drag_source(&self) -> gtk::DragSource {
@@ -887,6 +1056,8 @@ impl LpImageView {
         self.notify_current_page();
         self.notify_is_next_available();
         self.notify_is_previous_available();
+        self.update_counter();
+        self.update_zoom_percent_label();
 
         let Some(new_page) = self.current_page() else {
             tracing::debug!("Page changed but no current page");
@@ -918,7 +1089,7 @@ impl LpImageView {
                 let image = page.image();
                 image.reset_rotation();
                 image.set_best_fit(true);
-                image.zoom_best_fit();
+                image.reset_zoom_best_fit();
             }
         }
     }

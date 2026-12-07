@@ -46,7 +46,7 @@ impl LpImage {
             scale,
         );
 
-        frame_buffer.add_to_snapshot(&snapshot, scale, &render_options);
+        frame_buffer.add_to_snapshot(&snapshot, scale, &render_options, None);
 
         let node = snapshot.to_node()?;
 

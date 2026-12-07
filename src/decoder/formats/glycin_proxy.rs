@@ -92,7 +92,10 @@ fn gdk_color_state(color_state: &glycin::ColorState) -> gdk::ColorState {
     }
 }
 
-async fn frame_to_tiles(frame: glycin::Frame) -> Result<Vec<tiling::Tile>, glycin::Error> {
+fn frame_to_tiles(
+    frame: glycin::Frame,
+    cancellable: &gio::Cancellable,
+) -> Result<Vec<tiling::Tile>, glycin::Error> {
     let width = frame.width();
     let height = frame.height();
 
@@ -106,70 +109,77 @@ async fn frame_to_tiles(frame: glycin::Frame) -> Result<Vec<tiling::Tile>, glyci
     }
 
     let gdk_format = glycin::gdk_memory_format(frame.memory_format());
-    let glycin_color_state = frame.color_state();
+    let color_state = gdk_color_state(frame.color_state());
     let bpp = memory_format_bytes(frame.memory_format());
     let src_stride = frame.stride() as usize;
     let src_bytes = frame.buf_bytes();
-
-    let slices = gio::spawn_blocking(move || {
-        let src: &[u8] = src_bytes.as_ref();
-        let mut slices = Vec::new();
-        let mut y = 0u32;
-        while y < height {
-            let tile_h = (height - y).min(RASTER_TILE_SIZE);
-            let mut x = 0u32;
-            while x < width {
-                let tile_w = (width - x).min(RASTER_TILE_SIZE);
-                let Some(tile_row_bytes) = (tile_w as usize).checked_mul(bpp) else {
-                    return Err("Tile row size overflow");
-                };
-                let Some(total_bytes) = tile_row_bytes.checked_mul(tile_h as usize) else {
-                    return Err("Tile buffer size overflow");
-                };
-                let mut tile_buf = Vec::with_capacity(total_bytes);
-
-                for row in 0..tile_h as usize {
-                    let Some(row_offset) = (y as usize + row).checked_mul(src_stride) else {
-                        return Err("Source row offset overflow");
-                    };
-                    let Some(col_offset) = (x as usize).checked_mul(bpp) else {
-                        return Err("Source column offset overflow");
-                    };
-                    let Some(src_offset) = row_offset.checked_add(col_offset) else {
-                        return Err("Source offset overflow");
-                    };
-                    let Some(src_end) = src_offset.checked_add(tile_row_bytes) else {
-                        return Err("Source end offset overflow");
-                    };
-                    let Some(row_slice) = src.get(src_offset..src_end) else {
-                        return Err("Frame buffer shorter than expected while slicing raster tile");
-                    };
-                    tile_buf.extend_from_slice(row_slice);
-                }
-
-                slices.push((
-                    x,
-                    y,
-                    tile_w,
-                    tile_h,
-                    tile_row_bytes,
-                    glib::Bytes::from_owned(tile_buf),
-                ));
-                x += tile_w;
-            }
-            y += tile_h;
-        }
-        Ok(slices)
-    })
-    .await
-    .map_err(|_| glycin::Error::other("Raster tiling worker panicked"))?
-    .map_err(glycin::Error::other)?;
-
-    let color_state = gdk_color_state(glycin_color_state);
     let zoom_level = tiling::zoom_to_level(1.);
-    let tiles = slices
-        .into_iter()
-        .map(|(x, y, tile_w, tile_h, tile_stride, tile_bytes)| {
+
+    let cols = width.div_ceil(RASTER_TILE_SIZE) as usize;
+    let rows = height.div_ceil(RASTER_TILE_SIZE) as usize;
+    let mut tiles = Vec::with_capacity(cols.saturating_mul(rows));
+
+    let mut y = 0u32;
+    while y < height {
+        let tile_h = (height - y).min(RASTER_TILE_SIZE);
+        let mut x = 0u32;
+        while x < width {
+            if cancellable.is_cancelled() {
+                return Ok(Vec::new());
+            }
+
+            let tile_w = (width - x).min(RASTER_TILE_SIZE);
+            let Some(row_offset) = (y as usize).checked_mul(src_stride) else {
+                return Err(glycin::Error::other("Source row offset overflow"));
+            };
+            let Some(col_offset) = (x as usize).checked_mul(bpp) else {
+                return Err(glycin::Error::other("Source column offset overflow"));
+            };
+            let Some(start) = row_offset.checked_add(col_offset) else {
+                return Err(glycin::Error::other("Source offset overflow"));
+            };
+            let Some(slice_len) = (tile_h as usize).checked_mul(src_stride) else {
+                return Err(glycin::Error::other("Slice length overflow"));
+            };
+
+            let (tile_bytes, tile_stride) = match start.checked_add(slice_len) {
+                Some(end) if end <= src_bytes.len() => {
+                    (glib::Bytes::from_bytes(&src_bytes, start..end), src_stride)
+                }
+                _ => {
+                    let Some(tile_row_bytes) = (tile_w as usize).checked_mul(bpp) else {
+                        return Err(glycin::Error::other("Tile row size overflow"));
+                    };
+                    let Some(total_bytes) = tile_row_bytes.checked_mul(tile_h as usize) else {
+                        return Err(glycin::Error::other("Tile buffer size overflow"));
+                    };
+                    let mut tile_buf = vec![0u8; total_bytes];
+                    let src: &[u8] = src_bytes.as_ref();
+
+                    for row in 0..tile_h as usize {
+                        let Some(src_offset) = (y as usize + row)
+                            .checked_mul(src_stride)
+                            .and_then(|r| r.checked_add(col_offset))
+                        else {
+                            return Err(glycin::Error::other("Source offset overflow"));
+                        };
+                        let Some(src_end) = src_offset.checked_add(tile_row_bytes) else {
+                            return Err(glycin::Error::other("Source end offset overflow"));
+                        };
+                        let Some(row_slice) = src.get(src_offset..src_end) else {
+                            return Err(glycin::Error::other(
+                                "Frame buffer shorter than expected while slicing raster tile",
+                            ));
+                        };
+                        let dst_offset = row * tile_row_bytes;
+                        tile_buf[dst_offset..dst_offset + tile_row_bytes]
+                            .copy_from_slice(row_slice);
+                    }
+
+                    (glib::Bytes::from_owned(tile_buf), tile_row_bytes)
+                }
+            };
+
             let texture = gdk::MemoryTextureBuilder::new()
                 .set_bytes(Some(&tile_bytes))
                 .set_width(tile_w as i32)
@@ -179,14 +189,17 @@ async fn frame_to_tiles(frame: glycin::Frame) -> Result<Vec<tiling::Tile>, glyci
                 .set_color_state(&color_state)
                 .build();
 
-            tiling::Tile {
+            tiles.push(tiling::Tile {
                 position: (x, y),
                 zoom_level,
                 bleed: 0,
                 texture,
-            }
-        })
-        .collect();
+            });
+
+            x += tile_w;
+        }
+        y += tile_h;
+    }
 
     Ok(tiles)
 }
@@ -208,6 +221,7 @@ impl Glycin {
         mut image: glycin::Image,
         updater: UpdateSender,
         tiles: Arc<SharedFrameBuffer>,
+        still: bool,
     ) -> Self {
         let cancellable = image.cancellable();
         let cancellable_ = cancellable.clone();
@@ -244,60 +258,83 @@ impl Glycin {
                 let frame_dimensions = (frame.width(), frame.height());
                 tiles.set_original_dimensions(frame_dimensions);
 
-                if let Some(delay) = frame.delay() {
-                    let frame_bytes = (frame.stride() as usize)
-                        .saturating_mul(frame.height() as usize)
-                        .max(1);
-                    let max_frames = (ANIMATION_BYTE_BUDGET / frame_bytes).clamp(2, FRAME_BUFFER);
-
-                    let frame_tiles = frame_to_tiles(frame).await?;
-                    if cancellable_.is_cancelled() {
-                        return Ok(());
-                    }
-
-                    tiles.push_frame_tiles(frame_tiles, frame_dimensions, delay);
-                    updater.send(DecoderUpdate::Redraw);
-                    updater.send(DecoderUpdate::Animated);
-
-                    loop {
-                        while tiles.n_frames() < max_frames {
-                            let frame = match image.next_frame().await {
-                                Ok(frame) => frame,
-                                Err(err)
-                                    if cancellable_.is_cancelled()
-                                        || err.is_cancelled()
-                                        || err.has_no_more_frames() =>
-                                {
-                                    return Ok(());
-                                }
-                                Err(err) => return Err(err),
-                            };
-
-                            let frame_dimensions = (frame.width(), frame.height());
-                            let frame_delay = frame.delay().unwrap_or(delay);
-                            let frame_tiles = frame_to_tiles(frame).await?;
-                            if cancellable_.is_cancelled() {
-                                return Ok(());
-                            }
-
-                            tiles.push_frame_tiles(frame_tiles, frame_dimensions, frame_delay);
-                        }
-
-                        if next_frame_recv.recv().await.is_err() {
-                            tracing::debug!("Animation handler gone");
-                            return Ok(());
-                        }
-                    }
-                } else {
-                    let frame_tiles = frame_to_tiles(frame).await?;
+                if still || frame.delay().is_none() {
+                    drop(image);
+                    let frame_tiles = frame_to_tiles(frame, &cancellable_)?;
                     if cancellable_.is_cancelled() {
                         return Ok(());
                     }
 
                     tiles.push_tiles(frame_tiles);
+                    return Ok(());
                 }
 
-                Ok(())
+                let delay = frame.delay().expect("checked above");
+                let frame_bytes = (frame.stride() as usize)
+                    .saturating_mul(frame.height() as usize)
+                    .max(1);
+                let max_frames = (ANIMATION_BYTE_BUDGET / frame_bytes).clamp(2, FRAME_BUFFER);
+
+                let frame_tiles = frame_to_tiles(frame, &cancellable_)?;
+                if cancellable_.is_cancelled() {
+                    return Ok(());
+                }
+
+                tiles.push_frame_tiles(frame_tiles, frame_dimensions, delay);
+                updater.send(DecoderUpdate::Redraw);
+                updater.send(DecoderUpdate::Animated);
+
+                loop {
+                    if cancellable_.is_cancelled() {
+                        return Ok(());
+                    }
+
+                    let recv_res = {
+                        let mut cancel_fut = std::pin::pin!(cancellable_.future());
+                        let mut recv_fut = std::pin::pin!(next_frame_recv.recv());
+                        std::future::poll_fn(|cx| {
+                            if cancel_fut.as_mut().poll(cx).is_ready() {
+                                return std::task::Poll::Ready(None);
+                            }
+                            if let std::task::Poll::Ready(res) = recv_fut.as_mut().poll(cx) {
+                                return std::task::Poll::Ready(Some(res));
+                            }
+                            std::task::Poll::Pending
+                        })
+                        .await
+                    };
+
+                    match recv_res {
+                        None | Some(Err(_)) => {
+                            tracing::debug!("Animation handler gone");
+                            return Ok(());
+                        }
+                        Some(Ok(())) => {}
+                    }
+
+                    while tiles.n_frames() < max_frames {
+                        let frame = match image.next_frame().await {
+                            Ok(frame) => frame,
+                            Err(err)
+                                if cancellable_.is_cancelled()
+                                    || err.is_cancelled()
+                                    || err.has_no_more_frames() =>
+                            {
+                                return Ok(());
+                            }
+                            Err(err) => return Err(err),
+                        };
+
+                        let frame_dimensions = (frame.width(), frame.height());
+                        let frame_delay = frame.delay().unwrap_or(delay);
+                        let frame_tiles = frame_to_tiles(frame, &cancellable_)?;
+                        if cancellable_.is_cancelled() {
+                            return Ok(());
+                        }
+
+                        tiles.push_frame_tiles(frame_tiles, frame_dimensions, frame_delay);
+                    }
+                }
             }
             .instrument(span),
         );

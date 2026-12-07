@@ -45,7 +45,7 @@ impl LpImage {
         let scale = f32::min(1., THUMBNAIL_SIZE / long_side as f32);
         let render_options = tiling::RenderOptions {
             scaling_filter: gsk::ScalingFilter::Trilinear,
-            scaling: imp.scaling(),
+            scaling: imp.scaling.get(),
             background_color: Some(imp.background_color()),
         };
 
@@ -58,7 +58,7 @@ impl LpImage {
             scale as f64,
         );
 
-        frame_buffer.add_to_snapshot(&snapshot, scale as f64, &render_options);
+        frame_buffer.add_to_snapshot(&snapshot, scale as f64, &render_options, None);
 
         snapshot.to_paintable(None)
     }

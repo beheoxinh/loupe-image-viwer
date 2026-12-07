@@ -43,10 +43,15 @@ impl LpImageWindow {
                 self.headerbar().set_opacity(1.);
             }
 
-            if window.is_fullscreen() && self.is_showing_image() && hiding && opacity < 0.9 {
-                self.set_cursor(gdk::Cursor::from_name("none", None).as_ref());
-            } else {
-                self.set_cursor(None);
+            let should_hide_cursor =
+                window.is_fullscreen() && self.is_showing_image() && hiding && opacity < 0.9;
+            if should_hide_cursor != self.imp().cursor_hidden.get() {
+                self.imp().cursor_hidden.set(should_hide_cursor);
+                if should_hide_cursor {
+                    self.set_cursor(gdk::Cursor::from_name("none", None).as_ref());
+                } else {
+                    self.set_cursor(None);
+                }
             }
         }
     }
@@ -95,15 +100,29 @@ impl LpImageWindow {
     /// inactivity
     pub fn schedule_hide_controls(&self) {
         self.unschedule_hide_controls();
+        self.imp().last_motion_time.set(glib::monotonic_time());
+        self.schedule_hide_controls_after(HIDE_CONTROLS_IDLE_TIMEOUT);
+    }
 
+    fn schedule_hide_controls_after(&self, delay_ms: u64) {
         let new_timeout = glib::timeout_add_local_once(
-            std::time::Duration::from_millis(HIDE_CONTROLS_IDLE_TIMEOUT),
+            std::time::Duration::from_millis(delay_ms),
             glib::clone!(
                 #[weak(rename_to = win)]
                 self,
                 move || {
-                    win.imp().hide_controls_timeout.take();
-                    win.hide_controls();
+                    let imp = win.imp();
+                    imp.hide_controls_timeout.take();
+
+                    let elapsed_us =
+                        glib::monotonic_time().saturating_sub(imp.last_motion_time.get());
+                    let timeout_us = (HIDE_CONTROLS_IDLE_TIMEOUT as i64) * 1000;
+                    if elapsed_us >= 0 && elapsed_us < timeout_us {
+                        let remaining_ms = ((timeout_us - elapsed_us + 999) / 1000).max(1) as u64;
+                        win.schedule_hide_controls_after(remaining_ms);
+                    } else {
+                        win.hide_controls();
+                    }
                 }
             ),
         );
@@ -170,6 +189,14 @@ impl LpImageWindow {
             return;
         }
         imp.pointer_position.set(pointer_position);
+
+        if self.are_controls_visible()
+            && imp.hide_controls_timeout.borrow().is_some()
+            && self.can_hide_controls()
+        {
+            imp.last_motion_time.set(glib::monotonic_time());
+            return;
+        }
 
         self.show_controls();
 

@@ -132,14 +132,18 @@ impl Tile {
             return;
         }
 
-        // TODO: do not clip outer boundaries of the image
-        snapshot.push_clip(&area);
+        if self.bleed > 0 {
+            // TODO: do not clip outer boundaries of the image
+            snapshot.push_clip(&area);
+        }
         // TODO: do not clip outer boundaries of the image
         if let Some(background_color) = &options.background_color {
             snapshot.append_color(background_color, &area_with_bleed);
         }
         snapshot.append_scaled_texture(&self.texture, options.scaling_filter, &area_with_bleed);
-        snapshot.pop();
+        if self.bleed > 0 {
+            snapshot.pop();
+        }
 
         if *TILING_DEBUG {
             snapshot.append_inset_shadow(
@@ -164,7 +168,7 @@ impl Tile {
 #[derive(Clone, Debug, Default)]
 pub struct FrameBuffer {
     /// The first entry is always the currently shown frame
-    pub images: VecDeque<TiledImage>,
+    pub images: VecDeque<Arc<TiledImage>>,
     pub update_sender: Option<UpdateSender>,
 }
 
@@ -175,13 +179,27 @@ impl FrameBuffer {
     /// If no image exists yet, a new one is inserted an returned.
     pub fn current(&mut self) -> &mut TiledImage {
         if self.images.is_empty() {
-            self.images.push_back(TiledImage::default())
+            self.images.push_back(Arc::new(TiledImage::default()))
         }
-        self.images.front_mut().unwrap()
+        Arc::make_mut(self.images.front_mut().unwrap())
     }
 
     pub fn original_dimensions(&self) -> Option<Coordinates> {
         self.images.front()?.original_dimensions
+    }
+
+    pub fn current_tiling(&self, zoom: f64) -> Option<Tiling> {
+        self.images.front()?.tiling_for_zoom(zoom)
+    }
+
+    pub fn needs_cleanup(&self) -> bool {
+        self.images.front().is_some_and(|img| {
+            img.tile_layers.len() > 1
+                && img
+                    .tile_layers
+                    .values()
+                    .any(|l| !matches!(l.covering, Covering::Simple))
+        })
     }
 
     pub fn set_update_sender(&mut self, sender: UpdateSender) {
@@ -189,16 +207,24 @@ impl FrameBuffer {
     }
 
     /// Render the current image into this snapshot
-    pub fn add_to_snapshot(&self, snapshot: &gtk::Snapshot, zoom: f64, options: &RenderOptions) {
+    pub fn add_to_snapshot(
+        &self,
+        snapshot: &gtk::Snapshot,
+        zoom: f64,
+        options: &RenderOptions,
+        visible_area_100: Option<&graphene::Rect>,
+    ) {
         if let Some(tiling) = self.images.front() {
-            tiling.add_to_snapshot(snapshot, zoom, options);
+            tiling.add_to_snapshot(snapshot, zoom, options, visible_area_100);
         } else {
             tracing::error!("Trying to snapshot empty tiling queue");
         }
     }
 
     pub fn cleanup(&mut self, zoom: f64, viewport: graphene::Rect) {
-        self.current().cleanup(zoom, viewport);
+        if self.needs_cleanup() {
+            self.current().cleanup(zoom, viewport);
+        }
     }
 
     pub fn contains(&self, zoom: f64, coordinates: Coordinates) -> bool {
@@ -221,7 +247,7 @@ impl FrameBuffer {
 /// This is the common representation for image textures.
 /// I many cases there might only be one tile.
 pub struct TiledImage {
-    pub tile_layers: BTreeMap<ZoomLevel, TileLayer>,
+    pub tile_layers: BTreeMap<ZoomLevel, Arc<TileLayer>>,
     /// Complete image size
     pub original_dimensions: Option<Coordinates>,
     /// Delay until to show this frame if animated
@@ -242,10 +268,54 @@ pub struct RenderOptions {
 }
 
 impl TiledImage {
+    pub fn tiling_for_zoom(&self, zoom: f64) -> Option<Tiling> {
+        let zoom_level = zoom_to_level(zoom);
+        if let Some(layer) = self.tile_layers.get(&zoom_level)
+            && let Covering::Tiling(tiling) = layer.covering
+        {
+            Some(tiling)
+        } else {
+            None
+        }
+    }
+
+    fn iter_tiles_back_to_front<'a>(
+        &'a self,
+        zoom: f64,
+        visible_area_100: Option<&'a graphene::Rect>,
+    ) -> impl Iterator<Item = &'a Tile> + 'a {
+        let zoom_level = zoom_to_level(zoom);
+        self.tile_layers
+            .range(..zoom_level)
+            .chain(self.tile_layers.range(zoom_level..).rev())
+            .flat_map(move |(layer_zoom_level, layer)| {
+                let layer_zoom = level_to_zoom(*layer_zoom_level) as f32;
+                let layer_visible = visible_area_100.and_then(|area| {
+                    if layer_zoom.is_finite() && layer_zoom > 0. {
+                        Some(area.scale(layer_zoom, layer_zoom))
+                    } else {
+                        None
+                    }
+                });
+                layer.tiles.values().rev().filter(move |tile| {
+                    let Some(ref visible) = layer_visible else {
+                        return visible_area_100.is_none();
+                    };
+                    tile.area_with_bleed().intersection(visible).is_some()
+                })
+            })
+    }
+
     /// Render tiles as image
     ///
     /// This is what actually draws the image
-    pub fn add_to_snapshot(&self, snapshot: &gtk::Snapshot, zoom: f64, options: &RenderOptions) {
+    pub fn add_to_snapshot(
+        &self,
+        snapshot: &gtk::Snapshot,
+        zoom: f64,
+        options: &RenderOptions,
+        visible_area_100: Option<&graphene::Rect>,
+    ) {
         if !zoom.is_finite()
             || zoom <= 0.
             || !options.scaling.is_finite()
@@ -254,31 +324,26 @@ impl TiledImage {
             return;
         }
 
-        let tiles: Vec<_> = self
-            .iter_tiles_rendering_priority(zoom)
-            .flat_map(|(_, tiles)| tiles)
-            .collect();
-
-        tracing::trace!("Rendering {} tiles", tiles.len());
-
         // Scale from application pixels back to physical pixels
         snapshot.scale(1. / options.scaling as f32, 1. / options.scaling as f32);
+        let mut rendered_count = 0usize;
         // reverse to put least fitting tiles in the background
-        for (_, tile) in tiles.iter().rev() {
+        for tile in self.iter_tiles_back_to_front(zoom, visible_area_100) {
             tile.add_to_snapshot(snapshot, zoom, options);
+            rendered_count += 1;
         }
         // reset scale
         snapshot.scale(options.scaling as f32, options.scaling as f32);
+        tracing::trace!("Rendering {rendered_count} tiles");
     }
 
     pub fn push(&mut self, tile: Tile) {
-        let layer = self
-            .tile_layers
-            .entry(tile.zoom_level)
-            .or_insert_with(|| TileLayer {
+        let layer = Arc::make_mut(self.tile_layers.entry(tile.zoom_level).or_insert_with(|| {
+            Arc::new(TileLayer {
                 tiles: Default::default(),
                 covering: Covering::Simple,
-            });
+            })
+        }));
         layer.tiles.insert(tile.coordinates(), tile);
     }
 
@@ -290,25 +355,22 @@ impl TiledImage {
             bleed: tiling.bleed,
         };
 
-        let layer = self
-            .tile_layers
-            .entry(tile.zoom_level)
-            .or_insert_with(|| TileLayer {
+        let layer = Arc::make_mut(self.tile_layers.entry(tile.zoom_level).or_insert_with(|| {
+            Arc::new(TileLayer {
                 tiles: Default::default(),
                 covering: Covering::Tiling(tiling),
-            });
+            })
+        }));
 
         layer.tiles.insert(tile.coordinates(), tile);
     }
 
     pub fn get_layer_tiling_or_default(&mut self, zoom: f64, viewport: graphene::Rect) -> Tiling {
         let zoom_level = zoom_to_level(zoom);
-        if let Some(TileLayer {
-            covering: Covering::Tiling(tiling),
-            ..
-        }) = self.tile_layers.get(&zoom_level)
+        if let Some(layer) = self.tile_layers.get(&zoom_level)
+            && let Covering::Tiling(tiling) = layer.covering
         {
-            return *tiling;
+            return tiling;
         };
 
         let origin_x = if viewport.x().is_finite() && viewport.x() >= 0. {
@@ -349,10 +411,10 @@ impl TiledImage {
 
         self.tile_layers.insert(
             zoom_level,
-            TileLayer {
+            Arc::new(TileLayer {
                 tiles: Default::default(),
                 covering: Covering::Tiling(tiling),
-            },
+            }),
         );
 
         tiling
@@ -385,6 +447,7 @@ impl TiledImage {
             .range(zoom_level..)
             // Afterwards try tiles with worse resolution
             .chain(self.tile_layers.range(..zoom_level).rev())
+            .map(|(level, layer)| (level, layer.as_ref()))
     }
 
     /// Viewport within zoom coordinates
@@ -409,44 +472,38 @@ impl TiledImage {
             return;
         }
 
-        let mut kept_tiles = Self {
-            original_dimensions: self.original_dimensions,
-            ..Self::default()
-        };
-
         // Always work with 100% zoom level for tiles
         let preserve_area_100 = preserve_area.scale(1. / zoom as f32, 1. / zoom as f32);
         let mut missing_tiles = vec![preserve_area_100];
 
         // Keep tiles in total-zoom-out layer
         // TODO: Change the top layer if window size changes
-        let mut top_zoom_level = None;
-        if let Some((zoom_level, top_layer)) = self.tile_layers.iter().next() {
-            if let Covering::Tiling(tiling) = top_layer.covering {
-                top_zoom_level = Some(*zoom_level);
-                for tile in top_layer.tiles.values() {
-                    kept_tiles.push_tile(tiling, tile.position, tile.texture.clone());
-                }
-            } else {
-                return;
-            }
+        let Some((&top_zoom_level, top_layer)) = self.tile_layers.iter().next() else {
+            return;
+        };
+        if !matches!(top_layer.covering, Covering::Tiling(_)) {
+            return;
         }
+
+        let total_tiles: usize = self.tile_layers.values().map(|l| l.tiles.len()).sum();
+        let mut kept_count = top_layer.tiles.len();
+        let mut kept_entries: Vec<(ZoomLevel, Coordinates)> = Vec::new();
 
         // Put all tiles in correct processing order
         let mut stored_tiles = self.iter_rendering_priority(zoom).peekable();
 
-        while let Some((zoom_level, tile_layer)) = stored_tiles.next() {
+        while let Some((&zoom_level, tile_layer)) = stored_tiles.next() {
             if missing_tiles.is_empty() {
                 break;
             }
-            if Some(*zoom_level) == top_zoom_level && stored_tiles.peek().is_none() {
+            if zoom_level == top_zoom_level && stored_tiles.peek().is_none() {
                 break;
             }
 
             // This should always be tiled since "Simple" would be in total-zoom-out layer
             if let Covering::Tiling(tiling) = tile_layer.covering {
                 let tiles = &tile_layer.tiles;
-                let tile_zoom = level_to_zoom(*zoom_level);
+                let tile_zoom = level_to_zoom(zoom_level);
                 if tile_zoom <= 0. || !tile_zoom.is_finite() {
                     continue;
                 }
@@ -454,36 +511,42 @@ impl TiledImage {
                 let mut next_missing_tiles = vec![];
 
                 // Tiling for this zoom level and viewport
-
                 let preserve_area_tiling =
                     preserve_area_100.scale(tiling.zoom as f32, tiling.zoom as f32);
-                for mut tile_instruction in tiling.relevant_tiles(&preserve_area_tiling) {
+                tiling.for_each_relevant_tile(&preserve_area_tiling, |tile_instruction| {
                     // scale to 100% reference
-                    tile_instruction.area = tile_instruction
+                    let tile_area = tile_instruction
                         .area
                         .scale(1. / tile_zoom as f32, 1. / tile_zoom as f32);
 
-                    // Determine if tile of this zoom level has overlap with a missing tile
-                    let mut intersections = missing_tiles
-                        .iter()
-                        .filter(|missing| tile_instruction.area.is_intersected(missing))
-                        .peekable();
-
-                    if intersections.peek().is_some() {
-                        if let Some(tile) = tiles.get(&tile_instruction.coordinates) {
+                    if let Some(tile) = tiles.get(&tile_instruction.coordinates) {
+                        if missing_tiles
+                            .iter()
+                            .any(|missing| missing.intersection(&tile_area).is_some())
+                        {
                             // we have this tile and can provide it
-                            if Some(*zoom_level) != top_zoom_level {
-                                kept_tiles.push_tile(tiling, tile.position, tile.texture.clone());
+                            if zoom_level != top_zoom_level {
+                                kept_entries.push((zoom_level, tile.position));
+                                kept_count += 1;
                             }
-                        } else {
-                            for missing in missing_tiles.iter() {
-                                if let Some(overlap) = missing.intersection(&tile_instruction.area)
-                                {
-                                    next_missing_tiles.push(overlap);
-                                }
+                        }
+                    } else {
+                        for missing in &missing_tiles {
+                            if let Some(overlap) = missing.intersection(&tile_area) {
+                                next_missing_tiles.push(overlap);
                             }
                         }
                     }
+                });
+
+                if next_missing_tiles.len() > 64
+                    && let Some(first) = next_missing_tiles.first().copied()
+                {
+                    let bbox = next_missing_tiles[1..]
+                        .iter()
+                        .fold(first, |acc, r| acc.union(r));
+                    next_missing_tiles.clear();
+                    next_missing_tiles.push(bbox);
                 }
 
                 missing_tiles = next_missing_tiles;
@@ -494,17 +557,35 @@ impl TiledImage {
             }
         }
 
-        tracing::trace!(
-            "Cleanup kept {} tiles",
-            kept_tiles
-                .tile_layers
-                .values()
-                .flat_map(|x| x.tiles.iter())
-                .count()
-        );
-
         drop(stored_tiles);
-        self.tile_layers = kept_tiles.tile_layers;
+
+        if kept_count >= total_tiles {
+            tracing::trace!("Cleanup kept all {total_tiles} tiles without allocation");
+            return;
+        }
+
+        let mut kept_layers: BTreeMap<ZoomLevel, Arc<TileLayer>> = BTreeMap::new();
+        if let Some((&top_zl, top_layer)) = self.tile_layers.iter().next() {
+            kept_layers.insert(top_zl, Arc::clone(top_layer));
+        }
+
+        for (zl, coords) in kept_entries {
+            if let Some(old_layer) = self.tile_layers.get(&zl)
+                && let Some(tile) = old_layer.tiles.get(&coords)
+            {
+                let new_layer = Arc::make_mut(kept_layers.entry(zl).or_insert_with(|| {
+                    Arc::new(TileLayer {
+                        tiles: Default::default(),
+                        covering: old_layer.covering,
+                    })
+                }));
+                new_layer.tiles.insert(coords, tile.clone());
+            }
+        }
+
+        tracing::trace!("Cleanup kept {kept_count} of {total_tiles} tiles");
+
+        self.tile_layers = kept_layers;
     }
 }
 
@@ -563,11 +644,12 @@ impl Tiling {
         }
     }
 
-    /// Returns relevant tiles
-    ///
-    /// This gives what tiles are needed for covering the `preload_area`.
-    /// Decoders use the [`TileInstructions`] to know what they have to render.
-    pub fn relevant_tiles(&self, preload_area: &graphene::Rect) -> Vec<TileInstructions> {
+    /// Iterates relevant tiles without sorting
+    pub fn for_each_relevant_tile(
+        &self,
+        preload_area: &graphene::Rect,
+        mut f: impl FnMut(TileInstructions),
+    ) {
         if self.tile_width == 0
             || self.tile_height == 0
             || !self.zoom.is_finite()
@@ -579,18 +661,18 @@ impl Tiling {
             || preload_area.width() <= 0.
             || preload_area.height() <= 0.
         {
-            return Vec::new();
+            return;
         }
 
         let (scaled_w, scaled_h) = self.scaled_dimensions();
         if scaled_w == 0 || scaled_h == 0 {
-            return Vec::new();
+            return;
         }
 
         let original_width = scaled_w as f32;
         let original_height = scaled_h as f32;
         if !original_width.is_finite() || !original_height.is_finite() {
-            return Vec::new();
+            return;
         }
 
         let area_x0 = preload_area.x().clamp(0., original_width);
@@ -598,7 +680,7 @@ impl Tiling {
         let area_y0 = preload_area.y().clamp(0., original_height);
         let area_y1 = (preload_area.y() + preload_area.height()).clamp(0., original_height);
         if area_x1 <= area_x0 || area_y1 <= area_y0 {
-            return Vec::new();
+            return;
         }
 
         let tile_width = self.tile_width as f32;
@@ -611,7 +693,6 @@ impl Tiling {
         let ky0 = ((area_y0 - shift_y) / tile_height).floor() as i64;
         let ky1 = ((area_y1 - shift_y) / tile_height).ceil() as i64;
 
-        let mut tiles = Vec::new();
         for kx in kx0..kx1 {
             let x = shift_x + kx as f32 * tile_width;
             for ky in ky0..ky1 {
@@ -621,17 +702,23 @@ impl Tiling {
                     continue;
                 };
 
-                let tile = TileInstructions {
+                f(TileInstructions {
                     tiling: *self,
                     area: restricted_area,
                     coordinates: (restricted_area.x() as u32, restricted_area.y() as u32),
-                };
-                tiles.push(tile);
+                });
             }
         }
+    }
 
+    /// Returns relevant tiles
+    ///
+    /// This gives what tiles are needed for covering the `preload_area`.
+    /// Decoders use the [`TileInstructions`] to know what they have to render.
+    pub fn relevant_tiles(&self, preload_area: &graphene::Rect) -> Vec<TileInstructions> {
+        let mut tiles = Vec::new();
+        self.for_each_relevant_tile(preload_area, |tile| tiles.push(tile));
         tiles.sort_by_key(|tile| tile.area.center().distance(&preload_area.center()).0 as u32);
-
         tiles
     }
 }
@@ -672,15 +759,10 @@ pub fn zoom_normalize(zoom: f64) -> f64 {
 }
 
 trait RectExt {
-    fn is_intersected(&self, b: &graphene::Rect) -> bool;
     fn restrict(&self, max_width: f32, max_height: f32) -> Option<graphene::Rect>;
 }
 
 impl RectExt for graphene::Rect {
-    fn is_intersected(&self, b: &graphene::Rect) -> bool {
-        self.intersection(b).is_some()
-    }
-
     fn restrict(&self, max_width: f32, max_height: f32) -> Option<graphene::Rect> {
         let mut x = self.x();
         let mut y = self.y();
@@ -782,6 +864,8 @@ impl SharedFrameBuffer {
         store.original_dimensions = Some(dimensions);
         store.delay = delay;
 
+        let store = Arc::new(store);
+
         self.buffer.rcu(|tiling_store| {
             let mut new_store = (**tiling_store).clone();
             if new_store.images.len() == 1 && new_store.images[0].tile_layers.is_empty() {
@@ -789,6 +873,18 @@ impl SharedFrameBuffer {
             } else {
                 new_store.images.push_back(store.clone());
             }
+            Arc::new(new_store)
+        });
+    }
+
+    /// Keep only the first frame when retaining a previous buffer during reload
+    pub fn truncate_to_first_frame(&self) {
+        if self.buffer.load().images.len() <= 1 {
+            return;
+        }
+        self.buffer.rcu(|tiling_store| {
+            let mut new_store = (**tiling_store).clone();
+            new_store.images.truncate(1);
             Arc::new(new_store)
         });
     }
@@ -805,6 +901,9 @@ impl SharedFrameBuffer {
     }
 
     pub fn get_layer_tiling_or_default(&self, zoom: f64, viewport: graphene::Rect) -> Tiling {
+        if let Some(tiling) = self.buffer.load().current_tiling(zoom) {
+            return tiling;
+        }
         let mut tiling = None;
         self.buffer.rcu(|tiling_store| {
             let mut new_store = (**tiling_store).clone();
@@ -944,5 +1043,181 @@ mod tests {
         assert_eq!(zoom_to_level(0.29), 290_000);
         assert_eq!(zoom_to_level(f64::NAN), 0);
         assert_eq!(zoom_to_level(-1.0), 0);
+    }
+
+    fn dummy_texture(width: i32, height: i32) -> gdk::Texture {
+        let bytes = glib::Bytes::from_owned(vec![0u8; (width * height * 4) as usize]);
+        gdk::MemoryTexture::new(
+            width,
+            height,
+            gdk::MemoryFormat::R8g8b8a8Premultiplied,
+            &bytes,
+            (width * 4) as usize,
+        )
+        .upcast()
+    }
+
+    #[test]
+    fn reverse_draw_order_puts_best_matching_layer_last() {
+        let mut img = TiledImage::default();
+        let make_tiling = |zoom: f64| Tiling {
+            origin: (0, 0),
+            tile_width: 100,
+            tile_height: 100,
+            original_dimensions: (200, 200),
+            zoom,
+            bleed: 0,
+        };
+
+        // Low-res layer (0.5x), target layer (1.0x), and high-res layer (2.0x)
+        img.push_tile(make_tiling(0.5), (0, 0), dummy_texture(50, 50));
+        img.push_tile(make_tiling(0.5), (50, 0), dummy_texture(50, 50));
+        img.push_tile(make_tiling(1.0), (0, 0), dummy_texture(100, 100));
+        img.push_tile(make_tiling(1.0), (100, 0), dummy_texture(100, 100));
+        img.push_tile(make_tiling(2.0), (0, 0), dummy_texture(200, 200));
+
+        let order: Vec<(u32, Coordinates)> = img
+            .iter_tiles_back_to_front(1.0, None)
+            .map(|t| (t.zoom_level, t.position))
+            .collect();
+
+        // Must match exact reverse of iter_tiles_rendering_priority(1.0)
+        let expected: Vec<(u32, Coordinates)> = img
+            .iter_tiles_rendering_priority(1.0)
+            .flat_map(|(_, tiles)| tiles.values())
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .map(|t| (t.zoom_level, t.position))
+            .collect();
+
+        assert_eq!(order, expected);
+        assert_eq!(
+            order,
+            vec![
+                (zoom_to_level(0.5), (50, 0)),
+                (zoom_to_level(0.5), (0, 0)),
+                (zoom_to_level(2.0), (0, 0)),
+                (zoom_to_level(1.0), (100, 0)),
+                (zoom_to_level(1.0), (0, 0)),
+            ]
+        );
+    }
+
+    #[test]
+    fn viewport_culling_filters_non_intersecting_tiles() {
+        let mut img = TiledImage::default();
+        let tiling_1x = Tiling {
+            origin: (0, 0),
+            tile_width: 100,
+            tile_height: 100,
+            original_dimensions: (300, 100),
+            zoom: 1.0,
+            bleed: 0,
+        };
+        img.push_tile(tiling_1x, (0, 0), dummy_texture(100, 100));
+        img.push_tile(tiling_1x, (100, 0), dummy_texture(100, 100));
+        img.push_tile(tiling_1x, (200, 0), dummy_texture(100, 100));
+
+        // 2x layer covering (200..400, 0..200) in 2x space == (100..200, 0..100) in 100% space
+        let tiling_2x = Tiling {
+            origin: (0, 0),
+            tile_width: 200,
+            tile_height: 200,
+            original_dimensions: (300, 100),
+            zoom: 2.0,
+            bleed: 0,
+        };
+        img.push_tile(tiling_2x, (0, 0), dummy_texture(200, 200));
+        img.push_tile(tiling_2x, (200, 0), dummy_texture(200, 200));
+
+        // Visible area in 100% space: (110, 10, 80, 80) -> only middle 1x tile and second 2x tile
+        let visible = graphene::Rect::new(110., 10., 80., 80.);
+        let drawn: Vec<(u32, Coordinates)> = img
+            .iter_tiles_back_to_front(2.0, Some(&visible))
+            .map(|t| (t.zoom_level, t.position))
+            .collect();
+
+        assert_eq!(
+            drawn,
+            vec![
+                (zoom_to_level(1.0), (100, 0)),
+                (zoom_to_level(2.0), (200, 0)),
+            ]
+        );
+    }
+
+    #[test]
+    fn needs_cleanup_skips_simple_and_single_layer_buffers() {
+        let mut fb = FrameBuffer::default();
+        assert!(!fb.needs_cleanup());
+
+        // Single Simple layer -> false
+        fb.current().push(Tile {
+            position: (0, 0),
+            zoom_level: zoom_to_level(1.0),
+            bleed: 0,
+            texture: dummy_texture(100, 100),
+        });
+        assert!(!fb.needs_cleanup());
+
+        // Multiple Simple layers -> false
+        fb.current().push(Tile {
+            position: (0, 0),
+            zoom_level: zoom_to_level(2.0),
+            bleed: 0,
+            texture: dummy_texture(100, 100),
+        });
+        assert!(!fb.needs_cleanup());
+
+        // Single Tiling layer -> false
+        let mut fb_tiled = FrameBuffer::default();
+        let tiling_1x = Tiling {
+            origin: (0, 0),
+            tile_width: 100,
+            tile_height: 100,
+            original_dimensions: (200, 200),
+            zoom: 1.0,
+            bleed: 0,
+        };
+        fb_tiled
+            .current()
+            .push_tile(tiling_1x, (0, 0), dummy_texture(100, 100));
+        assert!(!fb_tiled.needs_cleanup());
+
+        // Multiple layers with Tiling -> true
+        let tiling_2x = Tiling {
+            zoom: 2.0,
+            ..tiling_1x
+        };
+        fb_tiled
+            .current()
+            .push_tile(tiling_2x, (0, 0), dummy_texture(100, 100));
+        assert!(fb_tiled.needs_cleanup());
+    }
+
+    #[test]
+    fn truncate_to_first_frame_keeps_only_front_frame() {
+        let sfb = SharedFrameBuffer::default();
+        sfb.truncate_to_first_frame();
+        assert_eq!(sfb.n_frames(), 0);
+
+        for i in 0..5 {
+            sfb.push_frame(
+                Tile {
+                    position: (i, 0),
+                    zoom_level: zoom_to_level(1.0),
+                    bleed: 0,
+                    texture: dummy_texture(10, 10),
+                },
+                (10, 10),
+                Duration::from_millis(50),
+            );
+        }
+        assert_eq!(sfb.n_frames(), 5);
+
+        sfb.truncate_to_first_frame();
+        assert_eq!(sfb.n_frames(), 1);
+        assert!(sfb.load().images[0].contains(1.0, (0, 0)));
     }
 }

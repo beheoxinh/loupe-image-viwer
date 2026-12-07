@@ -110,6 +110,10 @@ mod imp {
     pub struct LpSlidingView {
         /// Pages that can be slided through
         pub(super) pages: RefCell<Vec<LpImagePage>>,
+        /// Scratch buffer reused across `size_allocate` / `measure` calls
+        pub(super) pages_scratch: RefCell<Vec<LpImagePage>>,
+        /// Tracks whether any removed pages may still need unparenting
+        pub(super) has_pending_unparents: Cell<bool>,
         /// Page that is currently shown or the animation is animating towards
         #[property(get)]
         pub(super) current_page: RefCell<Option<LpImagePage>>,
@@ -199,29 +203,29 @@ mod imp {
                 #[upgrade_or]
                 glib::Propagation::Proceed,
                 move |_, x, _| {
+                    let n_pages = obj.n_pages();
+                    if n_pages == 0 {
+                        return glib::Propagation::Stop;
+                    }
+
+                    let shift = obj.position_shift();
+                    let min_snap = -shift;
+                    let max_snap = (n_pages - 1) as f64 - shift;
                     let direction_sign = if obj.imp().is_rtl() { -1. } else { 1. };
 
                     if x * direction_sign > 0. {
                         // check end
-                        if let Some(max) = obj.imp().snap_points().last() {
-                            if obj.position() >= *max {
-                                glib::Propagation::Stop
-                            } else {
-                                glib::Propagation::Proceed
-                            }
-                        } else {
+                        if obj.position() >= max_snap {
                             glib::Propagation::Stop
+                        } else {
+                            glib::Propagation::Proceed
                         }
                     } else {
-                        //check beginning
-                        if let Some(min) = obj.imp().snap_points().first() {
-                            if obj.position() <= *min {
-                                glib::Propagation::Stop
-                            } else {
-                                glib::Propagation::Proceed
-                            }
-                        } else {
+                        // check beginning
+                        if obj.position() <= min_snap {
                             glib::Propagation::Stop
+                        } else {
+                            glib::Propagation::Proceed
                         }
                     }
                 }
@@ -232,6 +236,19 @@ mod imp {
 
         fn dispose(&self) {
             let obj = self.obj();
+            if let Some(anim) = self.scroll_animation.get() {
+                anim.pause();
+                anim.set_target(&adw::CallbackAnimationTarget::new(|_| {}));
+            }
+            if let Some(anim) = self.step_animation.get() {
+                anim.pause();
+                anim.set_target(&adw::CallbackAnimationTarget::new(|_| {}));
+            }
+            *self.position_tracking.borrow_mut() = PositionTracking::default();
+            self.pages.borrow_mut().clear();
+            self.pages_scratch.borrow_mut().clear();
+            self.current_page.take();
+            self.has_pending_unparents.set(false);
             while let Some(child) = obj.first_child() {
                 child.unparent();
             }
@@ -248,23 +265,20 @@ mod imp {
             );
 
             // Unparent deleted children if not in animation that might contain them
-            if is_position_tracking && let Some(mut child) = obj.first_child() {
-                let mut children = vec![child.clone()];
-                while let Some(new_child) = child.next_sibling() {
-                    child = new_child;
-                    children.push(child.clone());
-                }
-
-                for child in children {
-                    if let Ok(page) = child.downcast::<LpImagePage>()
+            if is_position_tracking && self.has_pending_unparents.get() {
+                let mut child = obj.first_child();
+                while let Some(current) = child {
+                    child = current.next_sibling();
+                    if let Ok(page) = current.downcast::<LpImagePage>()
                         && obj.index_of(&page).is_none()
                     {
                         page.unparent();
                     }
                 }
+                self.has_pending_unparents.set(false);
             }
 
-            let pages: Vec<LpImagePage> = self.pages.borrow().iter().cloned().collect();
+            let pages = self.take_pages_scratch();
             let stacked_cards = match &*self.position_tracking.borrow() {
                 PositionTracking::Position(_) => None,
                 PositionTracking::StackedCards(cards) => Some(cards.clone()),
@@ -287,11 +301,13 @@ mod imp {
             if let Some(stacked_cards) = stacked_cards {
                 self.size_allocate_stacked_cards(&stacked_cards, width, height);
             }
+
+            self.restore_pages_scratch(pages);
         }
 
         fn measure(&self, orientation: gtk::Orientation, for_size: i32) -> (i32, i32, i32, i32) {
             let obj = self.obj();
-            let pages: Vec<LpImagePage> = self.pages.borrow().iter().cloned().collect();
+            let pages = self.take_pages_scratch();
             let current_page = obj.current_page();
 
             for page in &pages {
@@ -299,6 +315,8 @@ mod imp {
                     page.measure(orientation, for_size);
                 }
             }
+
+            self.restore_pages_scratch(pages);
 
             if let Some(current_page) = current_page {
                 current_page.measure(orientation, for_size)
@@ -371,10 +389,13 @@ mod imp {
 
         fn cancel_progress(&self) -> f64 {
             let obj = self.obj();
-            let snap_points = self.snap_points();
+            let n_pages = obj.n_pages();
 
-            if let (Some(min), Some(max)) = (snap_points.first(), snap_points.last()) {
-                obj.position().round().clamp(*min, *max)
+            if n_pages > 0 {
+                let shift = obj.position_shift();
+                let min = -shift;
+                let max = (n_pages - 1) as f64 - shift;
+                obj.position().round().clamp(min, max)
             } else {
                 0.
             }
@@ -466,6 +487,21 @@ mod imp {
             }
         }
 
+        fn take_pages_scratch(&self) -> Vec<LpImagePage> {
+            let mut pages = std::mem::take(&mut *self.pages_scratch.borrow_mut());
+            pages.clear();
+            pages.extend(self.pages.borrow().iter().cloned());
+            pages
+        }
+
+        fn restore_pages_scratch(&self, mut pages: Vec<LpImagePage>) {
+            pages.clear();
+            let mut scratch = self.pages_scratch.borrow_mut();
+            if pages.capacity() >= scratch.capacity() {
+                *scratch = pages;
+            }
+        }
+
         fn page_spacing(&self, width: i32) -> f32 {
             width as f32 * PAGE_SPACING_PERCENT + PAGE_SPACING_FIXED
         }
@@ -554,6 +590,8 @@ impl LpSlidingView {
             // Only unparent if far enough away to not be involved in delete animation
             if current_index.is_some_and(|x| x.abs_diff(index) as isize > 1) {
                 page.unparent();
+            } else {
+                self.imp().has_pending_unparents.set(true);
             }
 
             self.imp().pages.borrow_mut().remove(index);
@@ -588,6 +626,7 @@ impl LpSlidingView {
         self.step_animation().pause();
 
         self.imp().pages.borrow_mut().clear();
+        self.imp().has_pending_unparents.set(false);
 
         while let Some(child) = self.first_child() {
             child.unparent();

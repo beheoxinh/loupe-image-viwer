@@ -21,13 +21,38 @@ use decoder::DecoderError;
 use super::*;
 
 impl imp::LpImage {
-    // Set filename when (re)loading image
-    async fn set_file_loaded(&self, file: &gio::File) {
-        // Do not check if same file since it might be set via initialized with
-        // `Self::init` before
-        self.file.replace(Some(file.clone()));
-        self.reload_file_info().await;
-        self.setup_file_monitor().await;
+    async fn setup_file_monitor(&self) {
+        let obj = self.obj();
+
+        let Some(file) = obj.file() else {
+            if let Some((_, old_monitor)) = self.file_monitor.take() {
+                old_monitor.cancel();
+            }
+            return;
+        };
+
+        if self.file_monitor.borrow().as_ref().is_some_and(
+            |(monitored_file, monitor)| !monitor.is_cancelled() && monitored_file.equal(&file),
+        ) {
+            return;
+        }
+
+        let monitor =
+            file.monitor_file(gio::FileMonitorFlags::WATCH_MOVES, gio::Cancellable::NONE);
+        if let Ok(m) = &monitor {
+            m.connect_changed(glib::clone!(
+                #[weak]
+                obj,
+                move |_, file_a, file_b, event| {
+                    obj.imp().file_changed(event, file_a, file_b);
+                }
+            ));
+        }
+
+        let new_entry = monitor.ok().map(|m| (file, m));
+        if let Some((_, old_monitor)) = self.file_monitor.replace(new_entry) {
+            old_monitor.cancel();
+        }
     }
 
     /// Set filename after filename changed
@@ -53,28 +78,6 @@ impl imp::LpImage {
         self.setup_file_monitor().await;
     }
 
-    async fn setup_file_monitor(&self) {
-        let obj = self.obj();
-
-        if let Some(file) = obj.file() {
-            let monitor =
-                file.monitor_file(gio::FileMonitorFlags::WATCH_MOVES, gio::Cancellable::NONE);
-            if let Ok(m) = &monitor {
-                m.connect_changed(glib::clone!(
-                    #[weak]
-                    obj,
-                    move |_, file_a, file_b, event| {
-                        obj.imp().file_changed(event, file_a, file_b);
-                    }
-                ));
-            }
-
-            if let Some(old_monitor) = self.file_monitor.replace(monitor.ok()) {
-                old_monitor.cancel();
-            }
-        }
-    }
-
     /// Called when decoder sends update
     pub fn update(&self, update: DecoderUpdate, expected_load_id: u64) {
         if self.load_id.get() != expected_load_id {
@@ -89,15 +92,19 @@ impl imp::LpImage {
         match update {
             DecoderUpdate::Metadata(metadata) => {
                 tracing::debug!("Received metadata");
+                let prev_mime = self.metadata.borrow().mime_type();
                 self.metadata.borrow_mut().merge(*metadata);
+                let new_mime = self.metadata.borrow().mime_type();
                 self.emmit_metadata_changed();
 
                 obj.reset_rotation();
-                glib::spawn_future_local(glib::clone!(
-                    #[weak(rename_to=obj)]
-                    self,
-                    async move { obj.check_editable(expected_load_id).await },
-                ));
+                if new_mime.is_some() && new_mime != prev_mime {
+                    glib::spawn_future_local(glib::clone!(
+                        #[weak(rename_to=obj)]
+                        self,
+                        async move { obj.check_editable(expected_load_id).await },
+                    ));
+                }
             }
             DecoderUpdate::Dimensions => {
                 tracing::debug!("Received dimensions: {:?}", self.untransformed_dimensions());
@@ -111,31 +118,35 @@ impl imp::LpImage {
                 self.previous_frame_buffer.reset();
 
                 obj.queue_draw();
-                self.frame_buffer.rcu(|tiles| {
-                    let mut new_tiles = (**tiles).clone();
-                    new_tiles.cleanup(self.zoom_target.get(), self.preload_area());
-                    new_tiles
-                });
-                if self.background_color.borrow().is_none() {
+                if self.frame_buffer.load().needs_cleanup() {
+                    let zoom_target = self.zoom_target.get();
+                    let preload_area = self.preload_area();
+                    self.frame_buffer.rcu(|tiles| {
+                        let mut new_tiles = (**tiles).clone();
+                        new_tiles.cleanup(zoom_target, preload_area);
+                        new_tiles
+                    });
+                }
+                if obj.is_mapped()
+                    && self.background_color.borrow().is_none()
+                    && self.fixed_background_color.borrow().is_none()
+                {
                     self.spawn_background_color_guess(expected_load_id);
                 }
             }
             DecoderUpdate::Animated => {
+                self.has_animation.set(true);
                 if self.still.get() {
                     // Only advance past an empty front frame if present
                     if self.frame_buffer.load().is_empty() {
                         self.frame_buffer.next_frame();
                     }
-                } else {
+                } else if obj.is_mapped() && !self.is_toplevel_minimized_or_suspended() {
                     self.stop_animation();
-                    let callback_id = obj.add_tick_callback(glib::clone!(
-                        #[weak(rename_to = obj)]
-                        self,
-                        #[upgrade_or]
-                        glib::ControlFlow::Break,
-                        move |_, clock| obj.tick_callback(clock)
-                    ));
-                    self.tick_callback.replace(Some(callback_id));
+                    self.start_animation();
+                    if let Some(decoder) = self.decoder.borrow().as_ref() {
+                        decoder.fill_frame_buffer();
+                    }
                 }
             }
             DecoderUpdate::Error(err) => {
@@ -146,6 +157,32 @@ impl imp::LpImage {
                 }
             }
         }
+    }
+
+    pub(super) fn is_toplevel_minimized_or_suspended(&self) -> bool {
+        self.obj()
+            .native()
+            .and_then(|n| n.surface())
+            .and_then(|s| s.downcast::<gdk::Toplevel>().ok())
+            .is_some_and(|toplevel| {
+                toplevel
+                    .state()
+                    .intersects(gdk::ToplevelState::MINIMIZED | gdk::ToplevelState::SUSPENDED)
+            })
+    }
+
+    pub(super) fn start_animation(&self) {
+        if self.tick_callback.borrow().is_some() {
+            return;
+        }
+        let callback_id = self.obj().add_tick_callback(glib::clone!(
+            #[weak(rename_to = obj)]
+            self,
+            #[upgrade_or]
+            glib::ControlFlow::Break,
+            move |_, clock| obj.tick_callback(clock)
+        ));
+        self.tick_callback.replace(Some(callback_id));
     }
 
     pub(super) fn stop_animation(&self) {
@@ -195,24 +232,39 @@ impl imp::LpImage {
 
     fn preload_area(&self) -> graphene::Rect {
         let viewport = self.viewport();
+        Self::preload_area_for(&viewport)
+    }
+
+    fn preload_area_for(viewport: &graphene::Rect) -> graphene::Rect {
         viewport.inset_r(-viewport.width() / 3., -viewport.height() / 3.)
     }
 
     pub(super) fn request_tiles(&self) {
-        if let Some(decoder) = self.decoder.borrow().as_ref()
-            && self
+        if self.locked_gestured.get().is_some()
+            || self
                 .zoom_animation
                 .get()
-                .is_none_or(|anim| anim.state() != adw::AnimationState::Playing)
+                .is_some_and(|anim| anim.state() == adw::AnimationState::Playing)
+            || self
+                .rotation_animation
+                .get()
+                .is_some_and(|anim| anim.state() == adw::AnimationState::Playing)
         {
+            return;
+        }
+
+        if let Some(decoder) = self.decoder.borrow().as_ref()
+            && decoder.needs_tiles()
+        {
+            let viewport = self.viewport();
             // Force minimum tile size of 1000x1000 since with smaller
             // tiles the tiled rendering advantage disappears
-            let x_inset = f32::min(-3., (self.viewport().width() - 1000.) / 2.);
-            let y_inset = f32::min(-3., (self.viewport().height() - 1000.) / 2.);
+            let x_inset = f32::min(-3., (viewport.width() - 1000.) / 2.);
+            let y_inset = f32::min(-3., (viewport.height() - 1000.) / 2.);
 
             decoder.request(crate::decoder::TileRequest {
-                viewport: self.viewport().inset_r(x_inset, y_inset),
-                area: self.preload_area(),
+                viewport: viewport.inset_r(x_inset, y_inset),
+                area: Self::preload_area_for(&viewport),
                 zoom: self.zoom_target.get(),
             });
         }
@@ -225,7 +277,7 @@ impl imp::LpImage {
         file_a: &gio::File,
         file_b: Option<&gio::File>,
     ) {
-        let obj = self.obj().to_owned();
+        let obj = self.obj();
 
         match event {
             gio::FileMonitorEvent::Renamed => {
@@ -236,27 +288,37 @@ impl imp::LpImage {
                     let file_replace = obj.file().is_some_and(|x| x.equal(&file));
                     if file_replace {
                         tracing::debug!("Image got replaced {}", file.uri());
-                        glib::spawn_future_local(async move {
-                            obj.load(&file).await;
-                        });
+                        glib::spawn_future_local(glib::clone!(
+                            #[weak]
+                            obj,
+                            async move {
+                                obj.load(&file).await;
+                            }
+                        ));
                     } else {
                         let old_file = file_a.clone();
-                        glib::spawn_future_local(async move {
-                            if obj.is_error() {
-                                // Tmp files might be renamed quickly after creation. In this case
-                                // the original load fails, because the filename is already invalid.
-                                // Therefore reload on name change loading caused an error.
-                                obj.load(&file).await;
-                            } else {
-                                obj.imp().set_file_changed(&old_file, &file).await;
+                        glib::spawn_future_local(glib::clone!(
+                            #[weak]
+                            obj,
+                            async move {
+                                if obj.is_error() {
+                                    // Tmp files might be renamed quickly after creation. In this case
+                                    // the original load fails, because the filename is already invalid.
+                                    // Therefore reload on name change loading caused an error.
+                                    obj.load(&file).await;
+                                } else {
+                                    obj.imp().set_file_changed(&old_file, &file).await;
+                                }
                             }
-                        });
+                        ));
                     }
                 }
             }
             gio::FileMonitorEvent::MovedIn => {
                 tracing::debug!("Image got replaced by moving into dir {}", file_a.uri());
                 glib::spawn_future_local(glib::clone!(
+                    #[weak]
+                    obj,
                     #[strong]
                     file_a,
                     async move {
@@ -265,18 +327,25 @@ impl imp::LpImage {
                 ));
             }
             gio::FileMonitorEvent::ChangesDoneHint => {
-                let obj = self.obj().to_owned();
                 let file = file_a.clone();
                 tracing::debug!("Image was edited {}", file.uri());
-                glib::spawn_future_local(async move {
-                    obj.load(&file).await;
-                });
+                glib::spawn_future_local(glib::clone!(
+                    #[weak]
+                    obj,
+                    async move {
+                        obj.load(&file).await;
+                    }
+                ));
             }
             gio::FileMonitorEvent::AttributeChanged => {
                 tracing::debug!("Image attributes changed {}", file_a.uri());
-                glib::spawn_future_local(async move {
-                    obj.imp().reload_file_info().await;
-                });
+                glib::spawn_future_local(glib::clone!(
+                    #[weak]
+                    obj,
+                    async move {
+                        obj.imp().reload_file_info().await;
+                    }
+                ));
             }
             gio::FileMonitorEvent::Deleted
             | gio::FileMonitorEvent::MovedOut
@@ -371,6 +440,7 @@ impl LpImage {
         imp.load_cancellable.replace(Some(cancellable.clone()));
 
         imp.stop_animation();
+        imp.has_animation.set(false);
         imp.decoder.take();
         imp.bg_guess_in_flight.set(false);
         imp.bg_guess_id.set(imp.bg_guess_id.get().wrapping_add(1));
@@ -386,12 +456,16 @@ impl LpImage {
 
         imp.metadata.replace(Metadata::default());
         imp.emmit_metadata_changed();
-        imp.set_file_loaded(file).await;
+        imp.file.replace(Some(file.clone()));
 
-        if imp.load_id.get() != my_load_id {
-            tracing::debug!("Load {my_load_id} superseded before decoder creation");
-            return;
-        }
+        let weak_obj = self.downgrade();
+        glib::spawn_future_local(async move {
+            if let Some(obj) = weak_obj.upgrade() {
+                let imp = obj.imp();
+                imp.setup_file_monitor().await;
+                imp.reload_file_info().await;
+            }
+        });
 
         let tiles = &imp.frame_buffer;
 
@@ -399,6 +473,7 @@ impl LpImage {
         let previous_frame_buffer = tiles.reset();
         // Store previous frames to show until new texture is loaded
         if !previous_frame_buffer.load().is_empty() {
+            previous_frame_buffer.truncate_to_first_frame();
             imp.previous_frame_buffer
                 .swap(previous_frame_buffer.load_full());
         }
@@ -406,8 +481,14 @@ impl LpImage {
         imp.set_background_color(None);
 
         let mime_type = self.metadata().mime_type();
-        let (decoder, decoder_update) =
-            Decoder::new(file.clone(), mime_type, tiles.clone(), cancellable).await;
+        let (decoder, decoder_update) = Decoder::new(
+            file.clone(),
+            mime_type,
+            tiles.clone(),
+            cancellable,
+            imp.still.get(),
+        )
+        .await;
 
         if imp.load_id.get() != my_load_id {
             tracing::debug!("Load {my_load_id} superseded during decoder creation");
@@ -426,6 +507,13 @@ impl LpImage {
                     imp.update(update, my_load_id);
                 } else {
                     break;
+                }
+            }
+            if let Some(obj) = weak_obj.upgrade() {
+                let imp = obj.imp();
+                if imp.load_id.get() == my_load_id && !obj.is_loaded() {
+                    imp.previous_frame_buffer.reset();
+                    obj.queue_draw();
                 }
             }
             tracing::debug!("Stopped listening to decoder since sender is gone");

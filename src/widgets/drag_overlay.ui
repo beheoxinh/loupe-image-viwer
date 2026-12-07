@@ -13,6 +13,7 @@
                 <property name="child">
                   <object class="AdwStatusPage">
                     <property name="title" translatable="yes">Drop Image to View</property>
+                    <property name="description" translatable="yes">Release to open images</property>
                     <property name="icon-name">image-round-symbolic</property>
                     <style>
                       <class name="overlay-status" />

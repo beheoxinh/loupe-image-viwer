@@ -18,6 +18,7 @@
 //! Decode using librsvg
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_channel as mpsc;
 use gtk::prelude::*;
@@ -36,6 +37,7 @@ pub const RSVG_MAX_SIZE: u32 = 32_767;
 pub struct Svg {
     wakeup: mpsc::Sender<()>,
     current_request: Arc<std::sync::RwLock<Request>>,
+    request_gen: Arc<AtomicU64>,
     cancellable: gio::Cancellable,
 }
 
@@ -46,9 +48,18 @@ enum Request {
     Tile(TileRequest),
 }
 
-impl Request {
-    fn is_waiting(&self) -> bool {
-        !matches!(self, Self::None)
+async fn wait_for_request_change(
+    wakeup_resv: &mpsc::Receiver<()>,
+    request_gen: &AtomicU64,
+    active_gen: u64,
+) {
+    loop {
+        if request_gen.load(Ordering::Acquire) != active_gen {
+            return;
+        }
+        if wakeup_resv.recv().await.is_err() {
+            return;
+        }
     }
 }
 
@@ -67,6 +78,8 @@ impl Svg {
     ) -> Self {
         let current_request: Arc<std::sync::RwLock<Request>> = Default::default();
         let request_store = current_request.clone();
+        let request_gen = Arc::new(AtomicU64::new(0));
+        let request_gen_ = request_gen.clone();
         let cancellable = image.cancellable();
         let cancellable_ = cancellable.clone();
         let (wakeup, wakeup_resv) = mpsc::bounded(1);
@@ -82,11 +95,12 @@ impl Svg {
             let mut is_first_frame = true;
 
             loop {
-                let tile_request = {
+                let (tile_request, active_gen) = {
                     let mut request = request_store.write().unwrap_or_else(|e| e.into_inner());
                     let value = request.clone();
                     *request = Request::None;
-                    value
+                    let current_gen = request_gen_.load(Ordering::Acquire);
+                    (value, current_gen)
                 };
 
                 if cancellable.is_cancelled() {
@@ -96,9 +110,24 @@ impl Svg {
 
                 match tile_request {
                     Request::None => {
-                        let result = wakeup_resv.recv().await;
-                        if result.is_err() {
-                            return Ok(());
+                        let cancelled = {
+                            let mut cancel_fut = std::pin::pin!(cancellable.future());
+                            let mut recv_fut = std::pin::pin!(wakeup_resv.recv());
+                            std::future::poll_fn(|cx| {
+                                if cancel_fut.as_mut().poll(cx).is_ready() {
+                                    return std::task::Poll::Ready(true);
+                                }
+                                match recv_fut.as_mut().poll(cx) {
+                                    std::task::Poll::Ready(Ok(())) => std::task::Poll::Ready(false),
+                                    std::task::Poll::Ready(Err(_)) => std::task::Poll::Ready(true),
+                                    std::task::Poll::Pending => std::task::Poll::Pending,
+                                }
+                            })
+                            .await
+                        };
+                        if cancelled {
+                            tracing::debug!("Terminating SVG decoder thread");
+                            break;
                         }
                     }
 
@@ -109,14 +138,8 @@ impl Svg {
                         let relevant_tiles = tiling.relevant_tiles(&tile_request.area);
 
                         for tile_instructions in relevant_tiles {
-                            if cancellable.is_cancelled() {
-                                break;
-                            }
-
-                            if request_store
-                                .read()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .is_waiting()
+                            if cancellable.is_cancelled()
+                                || request_gen_.load(Ordering::Acquire) != active_gen
                             {
                                 break;
                             }
@@ -155,7 +178,43 @@ impl Svg {
                                 .scale(total_width, total_height)
                                 .clip(clip_x, clip_y, clip_w, clip_h);
 
-                            match image.specific_frame(frame_request).await {
+                            let frame_result = {
+                                let mut cancel_fut = std::pin::pin!(cancellable.future());
+                                let mut req_fut = std::pin::pin!(wait_for_request_change(
+                                    &wakeup_resv,
+                                    &request_gen_,
+                                    active_gen,
+                                ));
+                                let mut frame_fut =
+                                    std::pin::pin!(image.specific_frame(frame_request));
+
+                                std::future::poll_fn(|cx| {
+                                    if cancel_fut.as_mut().poll(cx).is_ready() {
+                                        return std::task::Poll::Ready(None);
+                                    }
+                                    if req_fut.as_mut().poll(cx).is_ready() {
+                                        return std::task::Poll::Ready(None);
+                                    }
+                                    if let std::task::Poll::Ready(res) = frame_fut.as_mut().poll(cx)
+                                    {
+                                        return std::task::Poll::Ready(Some(res));
+                                    }
+                                    std::task::Poll::Pending
+                                })
+                                .await
+                            };
+
+                            let Some(frame_result) = frame_result else {
+                                break;
+                            };
+
+                            if cancellable.is_cancelled()
+                                || request_gen_.load(Ordering::Acquire) != active_gen
+                            {
+                                break;
+                            }
+
+                            match frame_result {
                                 Ok(frame) => {
                                     if is_first_frame {
                                         is_first_frame = false;
@@ -177,6 +236,7 @@ impl Svg {
                                     if !err.is_cancelled() && !cancellable.is_cancelled() {
                                         updater.send_error(err);
                                     }
+                                    break;
                                 }
                             }
                         }
@@ -190,16 +250,20 @@ impl Svg {
         Self {
             wakeup,
             current_request,
+            request_gen,
             cancellable: cancellable_,
         }
     }
 
     pub fn request(&self, request: TileRequest) -> anyhow::Result<()> {
-        let mut current_request = self
-            .current_request
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        *current_request = Request::Tile(request);
+        {
+            let mut current_request = self
+                .current_request
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            *current_request = Request::Tile(request);
+            self.request_gen.fetch_add(1, Ordering::Release);
+        }
         match self.wakeup.try_send(()) {
             Ok(()) | Err(mpsc::TrySendError::Full(())) => Ok(()),
             Err(mpsc::TrySendError::Closed(())) => {

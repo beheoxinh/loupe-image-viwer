@@ -9,526 +9,6 @@
     <property name="child">
       <object class="AdwToolbarView" id="toolbar_view">
         <property name="top-bar-style">raised</property>
-        <property name="content">
-          <object class="GtkOverlay">
-            <property name="child">
-              <object class="GtkBox">
-                <property name="orientation">horizontal</property>
-                <child>
-                  <object class="GtkScrolledWindow" id="draw_toolbar">
-                    <property name="hscrollbar-policy">never</property>
-                    <property name="vscrollbar-policy">automatic</property>
-                    <property name="width-request">56</property>
-                    <style>
-                      <class name="draw-sidebar" />
-                    </style>
-                    <property name="child">
-                      <object class="GtkBox" id="draw_toolbar_box">
-                        <property name="orientation">vertical</property>
-                        <property name="spacing">6</property>
-                        <property name="margin-top">8</property>
-                        <property name="margin-bottom">8</property>
-                        <property name="margin-start">6</property>
-                        <property name="margin-end">6</property>
-                        <child>
-                          <object class="GtkLabel">
-                            <property name="label" translatable="yes">TOOLS</property>
-                            <style>
-                              <class name="sidebar-heading" />
-                            </style>
-                          </object>
-                        </child>
-                        <child>
-                          <object class="GtkBox">
-                            <property name="orientation">vertical</property>
-                            <property name="halign">center</property>
-                            <style>
-                              <class name="square-buttons" />
-                              <class name="linked" />
-                            </style>
-                            <child>
-                              <object class="GtkToggleButton" id="tool_select">
-                                <property name="icon-name">edit-select-all-symbolic</property>
-                                <property name="tooltip-text" translatable="yes">Select Area (S)</property>
-                              </object>
-                            </child>
-                            <child>
-                              <object class="GtkToggleButton" id="tool_move">
-                                <property name="icon-name">loupe-tool-move-symbolic</property>
-                                <property name="tooltip-text" translatable="yes">Move Selection (M)</property>
-                              </object>
-                            </child>
-                            <child>
-                              <object class="GtkToggleButton" id="tool_picker">
-                                <property name="icon-name">color-select-symbolic</property>
-                                <property name="tooltip-text" translatable="yes">Pick Color (I)</property>
-                              </object>
-                            </child>
-                          </object>
-                        </child>
-                        <child>
-                          <object class="GtkBox">
-                            <property name="orientation">vertical</property>
-                            <property name="halign">center</property>
-                            <style>
-                              <class name="square-buttons" />
-                              <class name="linked" />
-                            </style>
-                            <child>
-                              <object class="GtkToggleButton" id="tool_pencil">
-                                <property name="active">true</property>
-                                <property name="icon-name">loupe-tool-pencil-symbolic</property>
-                                <property name="tooltip-text" translatable="yes">Pencil (P)</property>
-                              </object>
-                            </child>
-                            <child>
-                              <object class="GtkToggleButton" id="tool_brush">
-                                <property name="icon-name">loupe-tool-brush-symbolic</property>
-                                <property name="tooltip-text" translatable="yes">Brush (B)</property>
-                              </object>
-                            </child>
-                            <child>
-                              <object class="GtkToggleButton" id="tool_eraser">
-                                <property name="icon-name">loupe-tool-eraser-symbolic</property>
-                                <property name="tooltip-text" translatable="yes">Eraser (E)</property>
-                              </object>
-                            </child>
-                            <child>
-                              <object class="GtkToggleButton" id="tool_highlight">
-                                <property name="icon-name">loupe-tool-highlight-symbolic</property>
-                                <property name="tooltip-text" translatable="yes">Highlighter (H)</property>
-                              </object>
-                            </child>
-                          </object>
-                        </child>
-                        <child>
-                          <object class="GtkBox">
-                            <property name="orientation">vertical</property>
-                            <property name="halign">center</property>
-                            <style>
-                              <class name="square-buttons" />
-                              <class name="linked" />
-                            </style>
-                            <child>
-                              <object class="GtkToggleButton" id="tool_line">
-                                <property name="icon-name">loupe-tool-line-symbolic</property>
-                                <property name="tooltip-text" translatable="yes">Line (L)</property>
-                              </object>
-                            </child>
-                            <child>
-                              <object class="GtkToggleButton" id="tool_arrow">
-                                <property name="icon-name">loupe-tool-arrow-symbolic</property>
-                                <property name="tooltip-text" translatable="yes">Arrow (A) — mark up screenshots</property>
-                              </object>
-                            </child>
-                            <child>
-                              <object class="GtkToggleButton" id="tool_rectangle">
-                                <property name="icon-name">loupe-tool-rectangle-symbolic</property>
-                                <property name="tooltip-text" translatable="yes">Rectangle (R)</property>
-                              </object>
-                            </child>
-                            <child>
-                              <object class="GtkToggleButton" id="tool_round_rect">
-                                <property name="icon-name">loupe-tool-round-rect-symbolic</property>
-                                <property name="tooltip-text" translatable="yes">Rounded Rectangle (D)</property>
-                              </object>
-                            </child>
-                            <child>
-                              <object class="GtkToggleButton" id="tool_ellipse">
-                                <property name="icon-name">loupe-tool-oval-symbolic</property>
-                                <property name="tooltip-text" translatable="yes">Ellipse (O)</property>
-                              </object>
-                            </child>
-                          </object>
-                        </child>
-                        <child>
-                          <object class="GtkBox">
-                            <property name="orientation">vertical</property>
-                            <property name="halign">center</property>
-                            <style>
-                              <class name="square-buttons" />
-                              <class name="linked" />
-                            </style>
-                            <child>
-                              <object class="GtkToggleButton" id="tool_text">
-                                <property name="icon-name">loupe-tool-text-symbolic</property>
-                                <property name="tooltip-text" translatable="yes">Text (T)</property>
-                              </object>
-                            </child>
-                            <child>
-                              <object class="GtkToggleButton" id="tool_bucket">
-                                <property name="icon-name">loupe-tool-paint-symbolic</property>
-                                <property name="tooltip-text" translatable="yes">Fill Area (F)</property>
-                              </object>
-                            </child>
-                          </object>
-                        </child>
-                        <child>
-                          <object class="GtkSeparator">
-                            <property name="orientation">horizontal</property>
-                            <property name="margin-top">2</property>
-                            <property name="margin-bottom">2</property>
-                          </object>
-                        </child>
-                        <child>
-                          <object class="GtkLabel">
-                            <property name="label" translatable="yes">EDIT</property>
-                            <style>
-                              <class name="sidebar-heading" />
-                            </style>
-                          </object>
-                        </child>
-                        <child>
-                          <object class="GtkBox">
-                            <property name="orientation">vertical</property>
-                            <property name="halign">center</property>
-                            <style>
-                              <class name="square-buttons" />
-                              <class name="linked" />
-                            </style>
-                            <child>
-                              <object class="GtkButton" id="draw_undo">
-                                <property name="icon-name">edit-undo-symbolic</property>
-                                <property name="tooltip-text" translatable="yes">Undo (Ctrl+Z)</property>
-                              </object>
-                            </child>
-                            <child>
-                              <object class="GtkButton" id="draw_redo">
-                                <property name="icon-name">edit-redo-symbolic</property>
-                                <property name="tooltip-text" translatable="yes">Redo (Ctrl+Shift+Z)</property>
-                              </object>
-                            </child>
-                            <child>
-                              <object class="GtkButton" id="draw_cut">
-                                <property name="icon-name">edit-cut-symbolic</property>
-                                <property name="tooltip-text" translatable="yes">Cut Selection (Ctrl+X)</property>
-                              </object>
-                            </child>
-                            <child>
-                              <object class="GtkButton" id="draw_copy">
-                                <property name="icon-name">edit-copy-symbolic</property>
-                                <property name="tooltip-text" translatable="yes">Copy to Clipboard (Ctrl+C)</property>
-                              </object>
-                            </child>
-                            <child>
-                              <object class="GtkButton" id="draw_paste">
-                                <property name="icon-name">edit-paste-symbolic</property>
-                                <property name="tooltip-text" translatable="yes">Paste from Clipboard (Ctrl+V)</property>
-                              </object>
-                            </child>
-                            <child>
-                              <object class="GtkMenuButton" id="draw_filters">
-                                <property name="icon-name">loupe-tool-filters-symbolic</property>
-                                <property name="tooltip-text" translatable="yes">Image Filters</property>
-                                <property name="popover">
-                                  <object class="GtkPopover">
-                                    <property name="child">
-                                      <object class="GtkBox">
-                                        <property name="orientation">vertical</property>
-                                        <property name="spacing">6</property>
-                                        <child>
-                                          <object class="GtkLabel" id="filter_scope_label">
-                                            <property name="label" translatable="yes">Apply to Entire Image</property>
-                                            <property name="xalign">0</property>
-                                            <style>
-                                              <class name="dimmed" />
-                                              <class name="caption" />
-                                            </style>
-                                          </object>
-                                        </child>
-                                        <child>
-                                          <object class="GtkScrolledWindow">
-                                            <property name="max-content-height">420</property>
-                                            <property name="propagate-natural-height">true</property>
-                                            <property name="hscrollbar-policy">never</property>
-                                            <property name="child">
-                                              <object class="GtkListBox" id="filter_list">
-                                                <property name="selection-mode">none</property>
-                                                <style>
-                                                  <class name="boxed-list" />
-                                                </style>
-                                              </object>
-                                            </property>
-                                          </object>
-                                        </child>
-                                      </object>
-                                    </property>
-                                  </object>
-                                </property>
-                              </object>
-                            </child>
-                            <child>
-                              <object class="GtkButton" id="draw_clear">
-                                <property name="icon-name">edit-clear-all-symbolic</property>
-                                <property name="tooltip-text" translatable="yes">Clear Drawing</property>
-                              </object>
-                            </child>
-                          </object>
-                        </child>
-                        <child>
-                          <object class="GtkSeparator">
-                            <property name="orientation">horizontal</property>
-                            <property name="margin-top">2</property>
-                            <property name="margin-bottom">2</property>
-                          </object>
-                        </child>
-                        <child>
-                          <object class="GtkLabel">
-                            <property name="label" translatable="yes">TRANSFORM</property>
-                            <style>
-                              <class name="sidebar-heading" />
-                            </style>
-                          </object>
-                        </child>
-                        <child>
-                          <object class="GtkBox">
-                            <property name="orientation">vertical</property>
-                            <property name="halign">center</property>
-                            <style>
-                              <class name="square-buttons" />
-                              <class name="linked" />
-                            </style>
-                            <child>
-                              <object class="GtkButton" id="draw_crop">
-                                <property name="icon-name">crop-symbolic</property>
-                                <property name="tooltip-text" translatable="yes">Crop to Selection (Ctrl+Return)</property>
-                              </object>
-                            </child>
-                            <child>
-                              <object class="GtkButton" id="draw_rotate_ccw">
-                                <property name="icon-name">object-rotate-left-symbolic</property>
-                                <property name="tooltip-text" translatable="yes">Rotate Counterclockwise (Ctrl+Shift+R)</property>
-                              </object>
-                            </child>
-                            <child>
-                              <object class="GtkButton" id="draw_rotate_cw">
-                                <property name="icon-name">object-rotate-right-symbolic</property>
-                                <property name="tooltip-text" translatable="yes">Rotate Clockwise (Ctrl+R)</property>
-                              </object>
-                            </child>
-                            <child>
-                              <object class="GtkButton" id="draw_flip_h">
-                                <property name="icon-name">edit-mirror-horizontally-symbolic</property>
-                                <property name="tooltip-text" translatable="yes">Flip Horizontally (Ctrl+Shift+H)</property>
-                              </object>
-                            </child>
-                            <child>
-                              <object class="GtkButton" id="draw_flip_v">
-                                <property name="icon-name">edit-mirror-vertically-symbolic</property>
-                                <property name="tooltip-text" translatable="yes">Flip Vertically (Ctrl+Shift+V)</property>
-                              </object>
-                            </child>
-                          </object>
-                        </child>
-                      </object>
-                    </property>
-                  </object>
-                </child>
-                <child>
-                  <object class="GtkStack" id="mode_stack">
-                    <property name="transition-type">crossfade</property>
-                    <property name="hexpand">true</property>
-                    <property name="vexpand">true</property>
-                    <child>
-                      <object class="GtkStackPage">
-                        <property name="name">draw</property>
-                        <property name="child">
-                          <object class="LpDrawCanvas" id="draw_canvas" />
-                        </property>
-                      </object>
-                    </child>
-                  </object>
-                </child>
-              </object>
-            </property>
-            <child type="overlay">
-              <object class="GtkRevealer" id="saving_revealer">
-                <property name="transition-type">crossfade</property>
-                <property name="transition-duration">500</property>
-                <property name="can-target" bind-source="saving_revealer" bind-property="reveal-child" bind-flags="sync-create" />
-                <property name="child">
-                  <object class="AdwBin">
-                    <style>
-                      <class name="saving-overlay" />
-                    </style>
-                    <property name="child">
-                      <object class="GtkRevealer" id="saving_info">
-                        <property name="transition-type">crossfade</property>
-                        <property name="transition-duration">500</property>
-                        <property name="child">
-                          <object class="GtkBox">
-                            <property name="orientation">vertical</property>
-                            <property name="valign">center</property>
-                            <property name="spacing">18</property>
-                            <child>
-                              <object class="AdwSpinner">
-                                <property name="width-request">64</property>
-                                <property name="height-request">64</property>
-                              </object>
-                            </child>
-                            <child>
-                              <object class="GtkLabel" id="saving_status">
-                                <property name="label" translatable="yes">Preparing to Save Image</property>
-                                <style>
-                                  <class name="title-2" />
-                                </style>
-                              </object>
-                            </child>
-                          </object>
-                        </property>
-                      </object>
-                    </property>
-                  </object>
-                </property>
-              </object>
-            </child>
-          </object>
-        </property>
-        <child type="bottom">
-          <object class="GtkBox" id="draw_statusbar">
-            <property name="orientation">horizontal</property>
-            <property name="spacing">6</property>
-            <property name="margin-start">8</property>
-            <property name="margin-end">8</property>
-            <property name="margin-top">4</property>
-            <property name="margin-bottom">4</property>
-            <style>
-              <class name="draw-statusbar" />
-            </style>
-            <child>
-              <object class="GtkLabel">
-                <property name="label" translatable="yes">COLOR</property>
-                <style>
-                  <class name="sidebar-heading" />
-                </style>
-              </object>
-            </child>
-            <child>
-              <object class="GtkColorDialogButton" id="draw_color">
-                <property name="tooltip-text" translatable="yes">Drawing Color</property>
-              </object>
-            </child>
-            <child>
-              <object class="GtkBox" id="recent_colors_box">
-                <property name="orientation">horizontal</property>
-                <property name="spacing">3</property>
-                <property name="valign">center</property>
-                <child>
-                  <object class="GtkButton" id="recent_color_1">
-                    <property name="tooltip-text" translatable="yes">Recent Color 1</property>
-                    <style>
-                      <class name="recent-color-btn" />
-                    </style>
-                  </object>
-                </child>
-                <child>
-                  <object class="GtkButton" id="recent_color_2">
-                    <property name="tooltip-text" translatable="yes">Recent Color 2</property>
-                    <style>
-                      <class name="recent-color-btn" />
-                    </style>
-                  </object>
-                </child>
-                <child>
-                  <object class="GtkButton" id="recent_color_3">
-                    <property name="tooltip-text" translatable="yes">Recent Color 3</property>
-                    <style>
-                      <class name="recent-color-btn" />
-                    </style>
-                  </object>
-                </child>
-              </object>
-            </child>
-            <child>
-              <object class="GtkSeparator">
-                <property name="orientation">vertical</property>
-                <property name="margin-start">4</property>
-                <property name="margin-end">4</property>
-              </object>
-            </child>
-            <child>
-              <object class="GtkLabel">
-                <property name="label" translatable="yes">WIDTH</property>
-                <style>
-                  <class name="sidebar-heading" />
-                </style>
-              </object>
-            </child>
-            <child>
-              <object class="GtkSpinButton" id="draw_width">
-                <property name="width-chars">2</property>
-                <property name="max-width-chars">4</property>
-                <property name="numeric">true</property>
-                <property name="tooltip-text" translatable="yes">Line Width</property>
-                <property name="adjustment">
-                  <object class="GtkAdjustment">
-                    <property name="lower">1</property>
-                    <property name="upper">200</property>
-                    <property name="value">4</property>
-                    <property name="step-increment">1</property>
-                    <property name="page-increment">10</property>
-                  </object>
-                </property>
-              </object>
-            </child>
-            <child>
-              <object class="GtkSeparator">
-                <property name="orientation">vertical</property>
-                <property name="margin-start">4</property>
-                <property name="margin-end">4</property>
-              </object>
-            </child>
-            <child>
-              <object class="GtkToggleButton" id="draw_fill">
-                <property name="label" translatable="yes">Fill Shape</property>
-                <property name="tooltip-text" translatable="yes">Fill Shape</property>
-              </object>
-            </child>
-            <child>
-              <object class="GtkBox">
-                <property name="hexpand">true</property>
-              </object>
-            </child>
-            <child>
-              <object class="GtkBox" id="zoom_controls_box">
-                <property name="orientation">horizontal</property>
-                <property name="spacing">2</property>
-                <property name="valign">center</property>
-                <style>
-                  <class name="linked" />
-                </style>
-                <child>
-                  <object class="GtkButton" id="zoom_out_btn">
-                    <property name="icon-name">zoom-out-symbolic</property>
-                    <property name="tooltip-text" translatable="yes">Zoom Out (Ctrl+- / Ctrl+Scroll)</property>
-                    <style>
-                      <class name="zoom-btn" />
-                    </style>
-                  </object>
-                </child>
-                <child>
-                  <object class="GtkButton" id="zoom_fit_btn">
-                    <property name="label">100%</property>
-                    <property name="tooltip-text" translatable="yes">Reset Zoom (Ctrl+0)</property>
-                    <style>
-                      <class name="zoom-btn" />
-                      <class name="zoom-level-label" />
-                    </style>
-                  </object>
-                </child>
-                <child>
-                  <object class="GtkButton" id="zoom_in_btn">
-                    <property name="icon-name">zoom-in-symbolic</property>
-                    <property name="tooltip-text" translatable="yes">Zoom In (Ctrl++ / Ctrl+Scroll)</property>
-                    <style>
-                      <class name="zoom-btn" />
-                    </style>
-                  </object>
-                </child>
-              </object>
-            </child>
-          </object>
-        </child>
         <child type="top">
           <object class="AdwHeaderBar">
             <property name="show-start-title-buttons">true</property>
@@ -544,15 +24,8 @@
               </lookup>
             </binding>
             <property name="title-widget">
-              <object class="GtkBox">
-                <child>
-                  <object class="GtkLabel">
-                    <property name="label" translatable="yes">Draw</property>
-                    <style>
-                      <class name="title" />
-                    </style>
-                  </object>
-                </child>
+              <object class="AdwWindowTitle" id="edit_title">
+                <property name="title" translatable="yes">Edit Image</property>
               </object>
             </property>
             <child type="start">
@@ -562,12 +35,42 @@
                 <property name="action-name">edit.cancel</property>
               </object>
             </child>
+            <child type="start">
+              <object class="GtkSeparator">
+                <property name="orientation">vertical</property>
+                <property name="margin-top">6</property>
+                <property name="margin-bottom">6</property>
+                <property name="margin-start">2</property>
+                <property name="margin-end">2</property>
+              </object>
+            </child>
+            <child type="start">
+              <object class="GtkBox">
+                <property name="orientation">horizontal</property>
+                <style>
+                  <class name="linked" />
+                </style>
+                <child>
+                  <object class="GtkButton" id="draw_undo">
+                    <property name="icon-name">edit-undo-symbolic</property>
+                    <property name="tooltip-text" translatable="yes">Undo (Ctrl+Z)</property>
+                  </object>
+                </child>
+                <child>
+                  <object class="GtkButton" id="draw_redo">
+                    <property name="icon-name">edit-redo-symbolic</property>
+                    <property name="tooltip-text" translatable="yes">Redo (Ctrl+Shift+Z)</property>
+                  </object>
+                </child>
+              </object>
+            </child>
             <child type="end">
               <object class="GtkMenuButton" id="save">
                 <property name="label" translatable="yes">_Save</property>
                 <property name="use-underline">true</property>
                 <style>
                   <class name="suggested-action" />
+                  <class name="pill" />
                 </style>
                 <property name="popover">
                   <object class="GtkPopover">
@@ -639,6 +142,771 @@
                 </property>
               </object>
             </child>
+            <child type="end">
+              <object class="GtkToggleButton" id="inspector_toggle">
+                <property name="icon-name">view-more-horizontal-symbolic</property>
+                <property name="active">true</property>
+                <property name="tooltip-text" translatable="yes">Toggle Controls Bar</property>
+                <style>
+                  <class name="flat" />
+                </style>
+              </object>
+            </child>
+          </object>
+        </child>
+        <property name="content">
+          <object class="GtkBox">
+            <property name="orientation">horizontal</property>
+            <child>
+              <object class="GtkScrolledWindow" id="draw_toolbar">
+                <property name="width-request">48</property>
+                <property name="hscrollbar-policy">never</property>
+                <property name="vscrollbar-policy">automatic</property>
+                <style>
+                  <class name="draw-sidebar" />
+                </style>
+                <property name="child">
+                  <object class="GtkBox" id="draw_toolbar_box">
+                    <property name="orientation">vertical</property>
+                    <property name="spacing">2</property>
+                    <property name="margin-top">6</property>
+                    <property name="margin-bottom">6</property>
+                    <property name="margin-start">5</property>
+                    <property name="margin-end">5</property>
+                    <style>
+                      <class name="tool-rail" />
+                    </style>
+                    <child>
+                      <object class="GtkToggleButton" id="tool_select">
+                        <property name="icon-name">edit-select-all-symbolic</property>
+                        <property name="tooltip-text" translatable="yes">Select Area (S)</property>
+                        <style>
+                          <class name="flat" />
+                        </style>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkToggleButton" id="tool_move">
+                        <property name="icon-name">loupe-tool-move-symbolic</property>
+                        <property name="tooltip-text" translatable="yes">Move Selection (M)</property>
+                        <style>
+                          <class name="flat" />
+                        </style>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkSeparator">
+                        <property name="orientation">horizontal</property>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkToggleButton" id="tool_pencil">
+                        <property name="active">true</property>
+                        <property name="icon-name">loupe-tool-pencil-symbolic</property>
+                        <property name="tooltip-text" translatable="yes">Pencil (P)</property>
+                        <style>
+                          <class name="flat" />
+                        </style>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkToggleButton" id="tool_brush">
+                        <property name="icon-name">loupe-tool-brush-symbolic</property>
+                        <property name="tooltip-text" translatable="yes">Brush (B)</property>
+                        <style>
+                          <class name="flat" />
+                        </style>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkToggleButton" id="tool_eraser">
+                        <property name="icon-name">loupe-tool-eraser-symbolic</property>
+                        <property name="tooltip-text" translatable="yes">Eraser (E)</property>
+                        <style>
+                          <class name="flat" />
+                        </style>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkToggleButton" id="tool_highlight">
+                        <property name="icon-name">loupe-tool-highlight-symbolic</property>
+                        <property name="tooltip-text" translatable="yes">Highlighter (H)</property>
+                        <style>
+                          <class name="flat" />
+                        </style>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkSeparator">
+                        <property name="orientation">horizontal</property>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkToggleButton" id="tool_line">
+                        <property name="icon-name">loupe-tool-line-symbolic</property>
+                        <property name="tooltip-text" translatable="yes">Line (L)</property>
+                        <style>
+                          <class name="flat" />
+                        </style>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkToggleButton" id="tool_arrow">
+                        <property name="icon-name">loupe-tool-arrow-symbolic</property>
+                        <property name="tooltip-text" translatable="yes">Arrow (A) — mark up screenshots</property>
+                        <style>
+                          <class name="flat" />
+                        </style>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkToggleButton" id="tool_rectangle">
+                        <property name="icon-name">loupe-tool-rectangle-symbolic</property>
+                        <property name="tooltip-text" translatable="yes">Rectangle (R)</property>
+                        <style>
+                          <class name="flat" />
+                        </style>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkToggleButton" id="tool_round_rect">
+                        <property name="icon-name">loupe-tool-round-rect-symbolic</property>
+                        <property name="tooltip-text" translatable="yes">Rounded Rectangle (D)</property>
+                        <style>
+                          <class name="flat" />
+                        </style>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkToggleButton" id="tool_ellipse">
+                        <property name="icon-name">loupe-tool-oval-symbolic</property>
+                        <property name="tooltip-text" translatable="yes">Ellipse (O)</property>
+                        <style>
+                          <class name="flat" />
+                        </style>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkSeparator">
+                        <property name="orientation">horizontal</property>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkToggleButton" id="tool_text">
+                        <property name="icon-name">loupe-tool-text-symbolic</property>
+                        <property name="tooltip-text" translatable="yes">Text (T)</property>
+                        <style>
+                          <class name="flat" />
+                        </style>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkToggleButton" id="tool_bucket">
+                        <property name="icon-name">loupe-tool-paint-symbolic</property>
+                        <property name="tooltip-text" translatable="yes">Fill Area (F)</property>
+                        <style>
+                          <class name="flat" />
+                        </style>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkToggleButton" id="tool_picker">
+                        <property name="icon-name">color-select-symbolic</property>
+                        <property name="tooltip-text" translatable="yes">Pick Color (I)</property>
+                        <style>
+                          <class name="flat" />
+                        </style>
+                      </object>
+                    </child>
+                  </object>
+                </property>
+              </object>
+            </child>
+            <child>
+              <object class="GtkOverlay">
+                <property name="hexpand">true</property>
+                <property name="vexpand">true</property>
+                <property name="child">
+                  <object class="LpDrawCanvas" id="draw_canvas" />
+                </property>
+                <child type="overlay">
+                  <object class="GtkRevealer" id="text_editor_revealer">
+                    <property name="valign">start</property>
+                    <property name="halign">center</property>
+                    <property name="transition-type">slide-down</property>
+                    <property name="reveal-child">false</property>
+                    <property name="can-target" bind-source="text_editor_revealer" bind-property="reveal-child" bind-flags="sync-create" />
+                    <property name="child">
+                      <object class="GtkBox">
+                        <property name="orientation">vertical</property>
+                        <property name="spacing">6</property>
+                        <style>
+                          <class name="floating-text-bar" />
+                        </style>
+                        <child>
+                          <object class="GtkBox">
+                            <property name="orientation">horizontal</property>
+                            <property name="spacing">6</property>
+                            <property name="valign">center</property>
+                            <child>
+                              <object class="GtkDropDown" id="text_font_dropdown">
+                                <property name="tooltip-text" translatable="yes">Font Family</property>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="GtkSpinButton" id="text_size_spin">
+                                <property name="width-chars">3</property>
+                                <property name="max-width-chars">4</property>
+                                <property name="numeric">true</property>
+                                <property name="tooltip-text" translatable="yes">Font Size (px)</property>
+                                <property name="adjustment">
+                                  <object class="GtkAdjustment">
+                                    <property name="lower">8</property>
+                                    <property name="upper">200</property>
+                                    <property name="value">24</property>
+                                    <property name="step-increment">2</property>
+                                    <property name="page-increment">8</property>
+                                  </object>
+                                </property>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="GtkToggleButton" id="text_bold_btn">
+                                <property name="icon-name">format-text-bold-symbolic</property>
+                                <property name="tooltip-text" translatable="yes">Bold</property>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="GtkToggleButton" id="text_italic_btn">
+                                <property name="icon-name">format-text-italic-symbolic</property>
+                                <property name="tooltip-text" translatable="yes">Italic</property>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="GtkToggleButton" id="text_wrap_btn">
+                                <property name="icon-name">format-justify-left-symbolic</property>
+                                <property name="active">true</property>
+                                <property name="tooltip-text" translatable="yes">Wrap Text</property>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="GtkSeparator">
+                                <property name="orientation">vertical</property>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="GtkButton" id="text_cancel_btn">
+                                <property name="label" translatable="yes">Cancel</property>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="GtkButton" id="text_apply_btn">
+                                <property name="label" translatable="yes">Apply</property>
+                                <style>
+                                  <class name="suggested-action" />
+                                </style>
+                              </object>
+                            </child>
+                          </object>
+                        </child>
+                        <child>
+                          <object class="GtkScrolledWindow">
+                            <property name="min-content-width">380</property>
+                            <property name="min-content-height">36</property>
+                            <property name="max-content-height">100</property>
+                            <property name="propagate-natural-height">true</property>
+                            <property name="hscrollbar-policy">automatic</property>
+                            <property name="vscrollbar-policy">automatic</property>
+                            <style>
+                              <class name="floating-text-input" />
+                            </style>
+                            <property name="child">
+                              <object class="GtkTextView" id="text_editor_view">
+                                <property name="wrap-mode">word-char</property>
+                                <property name="accepts-tab">false</property>
+                              </object>
+                            </property>
+                          </object>
+                        </child>
+                        <child>
+                          <object class="GtkLabel">
+                            <property name="label" translatable="yes">Drag text directly on image to move • Ctrl+Enter to apply • Esc to cancel</property>
+                            <property name="xalign">0</property>
+                            <style>
+                              <class name="caption" />
+                              <class name="dimmed" />
+                            </style>
+                          </object>
+                        </child>
+                      </object>
+                    </property>
+                  </object>
+                </child>
+                <child type="overlay">
+                  <object class="GtkRevealer" id="saving_revealer">
+                    <property name="transition-type">crossfade</property>
+                    <property name="transition-duration">500</property>
+                    <property name="can-target" bind-source="saving_revealer" bind-property="reveal-child" bind-flags="sync-create" />
+                    <property name="child">
+                      <object class="AdwBin">
+                        <style>
+                          <class name="saving-overlay" />
+                        </style>
+                        <property name="child">
+                          <object class="GtkRevealer" id="saving_info">
+                            <property name="transition-type">crossfade</property>
+                            <property name="transition-duration">500</property>
+                            <property name="child">
+                              <object class="GtkBox">
+                                <property name="orientation">vertical</property>
+                                <property name="valign">center</property>
+                                <property name="halign">center</property>
+                                <property name="spacing">18</property>
+                                <style>
+                                  <class name="saving-card" />
+                                </style>
+                                <child>
+                                  <object class="AdwSpinner">
+                                    <property name="width-request">48</property>
+                                    <property name="height-request">48</property>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="GtkLabel" id="saving_status">
+                                    <property name="label" translatable="yes">Preparing to Save Image</property>
+                                    <style>
+                                      <class name="title-2" />
+                                    </style>
+                                  </object>
+                                </child>
+                              </object>
+                            </property>
+                          </object>
+                        </property>
+                      </object>
+                    </property>
+                  </object>
+                </child>
+              </object>
+            </child>
+          </object>
+        </property>
+        <child type="bottom">
+          <object class="GtkRevealer" id="bottom_bar_revealer">
+            <property name="transition-type">slide-up</property>
+            <property name="reveal-child" bind-source="inspector_toggle" bind-property="active" bind-flags="bidirectional|sync-create" />
+            <property name="child">
+              <object class="GtkScrolledWindow">
+                <property name="vscrollbar-policy">never</property>
+                <property name="hscrollbar-policy">automatic</property>
+                <style>
+                  <class name="bottom-studio-bar" />
+                </style>
+                <property name="child">
+                  <object class="GtkBox">
+                    <property name="orientation">horizontal</property>
+                    <property name="spacing">6</property>
+                    <property name="margin-start">10</property>
+                    <property name="margin-end">10</property>
+                    <property name="margin-top">6</property>
+                    <property name="margin-bottom">6</property>
+                    <property name="valign">center</property>
+                    <child>
+                      <object class="GtkColorDialogButton" id="draw_color">
+                        <property name="tooltip-text" translatable="yes">Drawing Color</property>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkButton" id="recent_color_1">
+                        <property name="valign">center</property>
+                        <property name="tooltip-text" translatable="yes">Recent Color 1</property>
+                        <style>
+                          <class name="recent-color-btn" />
+                        </style>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkButton" id="recent_color_2">
+                        <property name="valign">center</property>
+                        <property name="tooltip-text" translatable="yes">Recent Color 2</property>
+                        <style>
+                          <class name="recent-color-btn" />
+                        </style>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkButton" id="recent_color_3">
+                        <property name="valign">center</property>
+                        <property name="tooltip-text" translatable="yes">Recent Color 3</property>
+                        <style>
+                          <class name="recent-color-btn" />
+                        </style>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkMenuButton" id="palette_menu_btn">
+                        <property name="direction">up</property>
+                        <property name="icon-name">pan-up-symbolic</property>
+                        <property name="tooltip-text" translatable="yes">Color Palette</property>
+                        <style>
+                          <class name="bar-icon-btn" />
+                          <class name="flat" />
+                        </style>
+                        <property name="popover">
+                          <object class="GtkPopover">
+                            <property name="child">
+                              <object class="GtkBox">
+                                <property name="orientation">vertical</property>
+                                <property name="spacing">8</property>
+                                <property name="margin-top">10</property>
+                                <property name="margin-bottom">10</property>
+                                <property name="margin-start">10</property>
+                                <property name="margin-end">10</property>
+                                <child>
+                                  <object class="GtkBox">
+                                    <property name="orientation">horizontal</property>
+                                    <property name="spacing">8</property>
+                                    <child>
+                                      <object class="GtkLabel">
+                                        <property name="label" translatable="yes">Palette</property>
+                                        <property name="hexpand">true</property>
+                                        <property name="xalign">0</property>
+                                        <style>
+                                          <class name="heading" />
+                                        </style>
+                                      </object>
+                                    </child>
+                                    <child>
+                                      <object class="GtkLabel" id="color_hex_label">
+                                        <property name="label">#000000</property>
+                                        <style>
+                                          <class name="monospace" />
+                                          <class name="caption" />
+                                          <class name="dimmed" />
+                                        </style>
+                                      </object>
+                                    </child>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="GtkBox" id="palette_box">
+                                    <property name="orientation">vertical</property>
+                                    <property name="spacing">6</property>
+                                  </object>
+                                </child>
+                              </object>
+                            </property>
+                          </object>
+                        </property>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkScale" id="draw_opacity">
+                        <property name="width-request">72</property>
+                        <property name="draw-value">false</property>
+                        <property name="tooltip-text" translatable="yes">Color Opacity</property>
+                        <property name="adjustment">
+                          <object class="GtkAdjustment">
+                            <property name="lower">0</property>
+                            <property name="upper">100</property>
+                            <property name="value">100</property>
+                            <property name="step-increment">1</property>
+                            <property name="page-increment">10</property>
+                          </object>
+                        </property>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkLabel" id="opacity_value_label">
+                        <property name="label">100%</property>
+                        <property name="width-chars">4</property>
+                        <property name="xalign">1</property>
+                        <style>
+                          <class name="bar-label" />
+                          <class name="numeric" />
+                        </style>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkSeparator">
+                        <property name="orientation">vertical</property>
+                        <style>
+                          <class name="bar-separator" />
+                        </style>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkScale" id="draw_width_scale">
+                        <property name="width-request">80</property>
+                        <property name="draw-value">false</property>
+                        <property name="tooltip-text" translatable="yes">Line Width</property>
+                        <property name="adjustment">
+                          <object class="GtkAdjustment">
+                            <property name="lower">1</property>
+                            <property name="upper">100</property>
+                            <property name="value">4</property>
+                            <property name="step-increment">1</property>
+                            <property name="page-increment">10</property>
+                          </object>
+                        </property>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkSpinButton" id="draw_width">
+                        <property name="width-chars">3</property>
+                        <property name="max-width-chars">4</property>
+                        <property name="numeric">true</property>
+                        <property name="tooltip-text" translatable="yes">Line Width</property>
+                        <property name="adjustment">
+                          <object class="GtkAdjustment">
+                            <property name="lower">1</property>
+                            <property name="upper">200</property>
+                            <property name="value">4</property>
+                            <property name="step-increment">1</property>
+                            <property name="page-increment">10</property>
+                          </object>
+                        </property>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkToggleButton" id="draw_fill">
+                        <property name="label" translatable="yes">Fill</property>
+                        <property name="tooltip-text" translatable="yes">Fill Shape</property>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkSeparator">
+                        <property name="orientation">vertical</property>
+                        <style>
+                          <class name="bar-separator" />
+                        </style>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkButton" id="draw_crop">
+                        <property name="icon-name">crop-symbolic</property>
+                        <property name="tooltip-text" translatable="yes">Crop to Selection (Ctrl+Return)</property>
+                        <style>
+                          <class name="bar-icon-btn" />
+                          <class name="flat" />
+                        </style>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkButton" id="draw_rotate_ccw">
+                        <property name="icon-name">object-rotate-left-symbolic</property>
+                        <property name="tooltip-text" translatable="yes">Rotate Counterclockwise (Ctrl+Shift+R)</property>
+                        <style>
+                          <class name="bar-icon-btn" />
+                          <class name="flat" />
+                        </style>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkButton" id="draw_rotate_cw">
+                        <property name="icon-name">object-rotate-right-symbolic</property>
+                        <property name="tooltip-text" translatable="yes">Rotate Clockwise (Ctrl+R)</property>
+                        <style>
+                          <class name="bar-icon-btn" />
+                          <class name="flat" />
+                        </style>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkButton" id="draw_flip_h">
+                        <property name="icon-name">edit-mirror-horizontally-symbolic</property>
+                        <property name="tooltip-text" translatable="yes">Flip Horizontally (Ctrl+Shift+H)</property>
+                        <style>
+                          <class name="bar-icon-btn" />
+                          <class name="flat" />
+                        </style>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkButton" id="draw_flip_v">
+                        <property name="icon-name">edit-mirror-vertically-symbolic</property>
+                        <property name="tooltip-text" translatable="yes">Flip Vertically (Ctrl+Shift+V)</property>
+                        <style>
+                          <class name="bar-icon-btn" />
+                          <class name="flat" />
+                        </style>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkSeparator">
+                        <property name="orientation">vertical</property>
+                        <style>
+                          <class name="bar-separator" />
+                        </style>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkMenuButton" id="draw_filters">
+                        <property name="direction">up</property>
+                        <property name="icon-name">loupe-tool-filters-symbolic</property>
+                        <property name="tooltip-text" translatable="yes">Filters</property>
+                        <style>
+                          <class name="bar-icon-btn" />
+                          <class name="flat" />
+                        </style>
+                        <property name="popover">
+                          <object class="GtkPopover">
+                            <property name="child">
+                              <object class="GtkBox">
+                                <property name="orientation">vertical</property>
+                                <property name="spacing">10</property>
+                                <property name="width-request">340</property>
+                                <property name="margin-top">12</property>
+                                <property name="margin-bottom">12</property>
+                                <property name="margin-start">12</property>
+                                <property name="margin-end">12</property>
+                                <child>
+                                  <object class="GtkBox">
+                                    <property name="orientation">horizontal</property>
+                                    <property name="spacing">8</property>
+                                    <child>
+                                      <object class="GtkLabel">
+                                        <property name="label" translatable="yes">Filters</property>
+                                        <property name="hexpand">true</property>
+                                        <property name="xalign">0</property>
+                                        <style>
+                                          <class name="heading" />
+                                        </style>
+                                      </object>
+                                    </child>
+                                    <child>
+                                      <object class="GtkLabel" id="filter_scope_label">
+                                        <property name="label" translatable="yes">Entire Image</property>
+                                        <property name="xalign">1</property>
+                                        <style>
+                                          <class name="dimmed" />
+                                          <class name="caption" />
+                                        </style>
+                                      </object>
+                                    </child>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="GtkFlowBox" id="filter_grid">
+                                    <property name="max-children-per-line">2</property>
+                                    <property name="min-children-per-line">2</property>
+                                    <property name="homogeneous">true</property>
+                                    <property name="selection-mode">none</property>
+                                    <property name="row-spacing">8</property>
+                                    <property name="column-spacing">8</property>
+                                  </object>
+                                </child>
+                              </object>
+                            </property>
+                          </object>
+                        </property>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkSeparator">
+                        <property name="orientation">vertical</property>
+                        <style>
+                          <class name="bar-separator" />
+                        </style>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkButton" id="draw_cut">
+                        <property name="icon-name">edit-cut-symbolic</property>
+                        <property name="tooltip-text" translatable="yes">Cut Selection (Ctrl+X)</property>
+                        <style>
+                          <class name="bar-icon-btn" />
+                          <class name="flat" />
+                        </style>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkButton" id="draw_copy">
+                        <property name="icon-name">edit-copy-symbolic</property>
+                        <property name="tooltip-text" translatable="yes">Copy to Clipboard (Ctrl+C)</property>
+                        <style>
+                          <class name="bar-icon-btn" />
+                          <class name="flat" />
+                        </style>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkButton" id="draw_paste">
+                        <property name="icon-name">edit-paste-symbolic</property>
+                        <property name="tooltip-text" translatable="yes">Paste from Clipboard (Ctrl+V)</property>
+                        <style>
+                          <class name="bar-icon-btn" />
+                          <class name="flat" />
+                        </style>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkButton" id="draw_clear">
+                        <property name="icon-name">edit-clear-all-symbolic</property>
+                        <property name="tooltip-text" translatable="yes">Clear Drawing</property>
+                        <style>
+                          <class name="bar-icon-btn" />
+                          <class name="flat" />
+                        </style>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkBox">
+                        <property name="hexpand">true</property>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkLabel" id="canvas_info_label">
+                        <property name="label">—</property>
+                        <style>
+                          <class name="bar-label" />
+                          <class name="numeric" />
+                        </style>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkSeparator">
+                        <property name="orientation">vertical</property>
+                        <style>
+                          <class name="bar-separator" />
+                        </style>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkButton" id="zoom_out_btn">
+                        <property name="icon-name">zoom-out-symbolic</property>
+                        <property name="tooltip-text" translatable="yes">Zoom Out (Ctrl+- / Ctrl+Scroll)</property>
+                        <style>
+                          <class name="bar-icon-btn" />
+                          <class name="flat" />
+                        </style>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkButton" id="zoom_fit_btn">
+                        <property name="label">100%</property>
+                        <property name="tooltip-text" translatable="yes">Reset Zoom (Ctrl+0)</property>
+                        <style>
+                          <class name="bar-label" />
+                          <class name="numeric" />
+                          <class name="flat" />
+                        </style>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkButton" id="zoom_in_btn">
+                        <property name="icon-name">zoom-in-symbolic</property>
+                        <property name="tooltip-text" translatable="yes">Zoom In (Ctrl++ / Ctrl+Scroll)</property>
+                        <style>
+                          <class name="bar-icon-btn" />
+                          <class name="flat" />
+                        </style>
+                      </object>
+                    </child>
+                  </object>
+                </property>
+              </object>
+            </property>
           </object>
         </child>
       </object>

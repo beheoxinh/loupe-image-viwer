@@ -95,10 +95,20 @@
                 <style>
                   <class name="fullscreen-osd" />
                 </style>
+                <property name="title-widget">
+                  <object class="AdwWindowTitle" id="header_title" />
+                </property>
                 <child type="start">
                   <object class="GtkButton" id="fullscreen_button">
                     <property name="action-name">win.toggle-fullscreen</property>
                     <property name="tooltip-text" translatable="yes">Toggle Fullscreen</property>
+                  </object>
+                </child>
+                <child type="start">
+                  <object class="GtkButton">
+                    <property name="icon-name">document-open-symbolic</property>
+                    <property name="action-name">win.open</property>
+                    <property name="tooltip-text" translatable="yes">Open Files… (Ctrl+O)</property>
                   </object>
                 </child>
                 <child type="end">
@@ -173,7 +183,8 @@
                 <property name="content">
                   <object class="AdwOverlaySplitView" id="properties_split_view">
                     <property name="sidebar-position">end</property>
-                    <property name="min-sidebar-width">255</property>
+                    <property name="min-sidebar-width">300</property>
+                    <property name="max-sidebar-width">350</property>
                     <property name="show-sidebar" bind-source="properties_button" bind-property="active" bind-flags="bidirectional|sync-create" />
                     <property name="sidebar">
                       <object class="AdwLayoutSlot">
@@ -208,8 +219,14 @@
                           <class name="bottom-properties" />
                         </style>
                         <property name="child">
-                          <object class="AdwLayoutSlot">
-                            <property name="id">properties</property>
+                          <object class="GtkScrolledWindow">
+                            <property name="max-content-height">320</property>
+                            <property name="propagate-natural-height">true</property>
+                            <property name="child">
+                              <object class="AdwLayoutSlot">
+                                <property name="id">properties</property>
+                              </object>
+                            </property>
                           </object>
                         </property>
                       </object>
@@ -238,18 +255,203 @@
                     </child>
                     <child>
                       <object class="AdwStatusPage" id="status_page">
-                        <property name="title" translatable="yes">View and Edit Images</property>
-                        <property name="description" translatable="yes">Drag and drop images here</property>
+                        <property name="title" translatable="yes">Loupe Image Viewer</property>
+                        <property name="description" translatable="yes">Open or drop images anywhere to view, inspect, and edit</property>
                         <child>
-                          <object class="GtkButton">
+                          <object class="GtkBox">
+                            <property name="orientation">vertical</property>
+                            <property name="spacing">18</property>
                             <property name="halign">center</property>
-                            <property name="label" translatable="yes">_Open Files…</property>
-                            <property name="use-underline">True</property>
-                            <property name="action-name">win.open</property>
-                            <style>
-                              <class name="pill" />
-                              <class name="suggested-action" />
-                            </style>
+                            <child>
+                              <object class="GtkBox">
+                                <property name="spacing">12</property>
+                                <property name="halign">center</property>
+                                <child>
+                                  <object class="GtkButton">
+                                    <property name="label" translatable="yes">_Open Files…</property>
+                                    <property name="use-underline">True</property>
+                                    <property name="action-name">win.open</property>
+                                    <style>
+                                      <class name="pill" />
+                                      <class name="suggested-action" />
+                                    </style>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="GtkButton">
+                                    <property name="label" translatable="yes">_Preferences</property>
+                                    <property name="use-underline">True</property>
+                                    <property name="action-name">app.preferences</property>
+                                    <style>
+                                      <class name="pill" />
+                                    </style>
+                                  </object>
+                                </child>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="GtkBox">
+                                <property name="spacing">14</property>
+                                <property name="halign">center</property>
+                                <style>
+                                  <class name="welcome-shortcuts-row" />
+                                </style>
+                                <child>
+                                  <object class="GtkBox">
+                                    <property name="spacing">6</property>
+                                    <property name="valign">center</property>
+                                    <child>
+                                      <object class="GtkLabel">
+                                        <property name="label">Ctrl+O</property>
+                                        <style>
+                                          <class name="kbd-chip" />
+                                        </style>
+                                      </object>
+                                    </child>
+                                    <child>
+                                      <object class="GtkLabel">
+                                        <property name="label" translatable="yes">Open</property>
+                                        <style>
+                                          <class name="dimmed" />
+                                          <class name="caption" />
+                                        </style>
+                                      </object>
+                                    </child>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="GtkBox">
+                                    <property name="spacing">6</property>
+                                    <property name="valign">center</property>
+                                    <child>
+                                      <object class="GtkLabel">
+                                        <property name="label">E</property>
+                                        <style>
+                                          <class name="kbd-chip" />
+                                        </style>
+                                      </object>
+                                    </child>
+                                    <child>
+                                      <object class="GtkLabel">
+                                        <property name="label" translatable="yes">Edit</property>
+                                        <style>
+                                          <class name="dimmed" />
+                                          <class name="caption" />
+                                        </style>
+                                      </object>
+                                    </child>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="GtkBox">
+                                    <property name="spacing">6</property>
+                                    <property name="valign">center</property>
+                                    <child>
+                                      <object class="GtkLabel">
+                                        <property name="label">F11</property>
+                                        <style>
+                                          <class name="kbd-chip" />
+                                        </style>
+                                      </object>
+                                    </child>
+                                    <child>
+                                      <object class="GtkLabel">
+                                        <property name="label" translatable="yes">Fullscreen</property>
+                                        <style>
+                                          <class name="dimmed" />
+                                          <class name="caption" />
+                                        </style>
+                                      </object>
+                                    </child>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="GtkBox">
+                                    <property name="spacing">6</property>
+                                    <property name="valign">center</property>
+                                    <child>
+                                      <object class="GtkLabel">
+                                        <property name="label">Ctrl+?</property>
+                                        <style>
+                                          <class name="kbd-chip" />
+                                        </style>
+                                      </object>
+                                    </child>
+                                    <child>
+                                      <object class="GtkLabel">
+                                        <property name="label" translatable="yes">Shortcuts</property>
+                                        <style>
+                                          <class name="dimmed" />
+                                          <class name="caption" />
+                                        </style>
+                                      </object>
+                                    </child>
+                                  </object>
+                                </child>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="GtkBox">
+                                <property name="spacing">6</property>
+                                <property name="halign">center</property>
+                                <child>
+                                  <object class="GtkLabel">
+                                    <property name="label">PNG</property>
+                                    <style>
+                                      <class name="format-badge" />
+                                    </style>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="GtkLabel">
+                                    <property name="label">JPEG</property>
+                                    <style>
+                                      <class name="format-badge" />
+                                    </style>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="GtkLabel">
+                                    <property name="label">WebP</property>
+                                    <style>
+                                      <class name="format-badge" />
+                                    </style>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="GtkLabel">
+                                    <property name="label">AVIF</property>
+                                    <style>
+                                      <class name="format-badge" />
+                                    </style>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="GtkLabel">
+                                    <property name="label">HEIC</property>
+                                    <style>
+                                      <class name="format-badge" />
+                                    </style>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="GtkLabel">
+                                    <property name="label">SVG</property>
+                                    <style>
+                                      <class name="format-badge" />
+                                    </style>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="GtkLabel">
+                                    <property name="label">GIF</property>
+                                    <style>
+                                      <class name="format-badge" />
+                                    </style>
+                                  </object>
+                                </child>
+                              </object>
+                            </child>
                           </object>
                         </child>
                       </object>

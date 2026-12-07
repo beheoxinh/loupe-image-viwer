@@ -107,6 +107,9 @@ impl imp::LpImage {
 
         if let Some(file) = obj.file() {
             let file_info = metadata::FileInfo::new(&file).await;
+            if !obj.file().is_some_and(|f| f.equal(&file)) {
+                return;
+            }
             match file_info {
                 Ok(file_info) => self.metadata.borrow_mut().set_file_info(file_info),
                 Err(err) => tracing::warn!("Failed to load file information: {err}"),

@@ -19,7 +19,20 @@ use super::*;
 
 impl ScrollableImpl for imp::LpImage {}
 
+pub(super) struct InternalAdjUpdateGuard<'a>(&'a Cell<bool>, bool);
+
+impl Drop for InternalAdjUpdateGuard<'_> {
+    fn drop(&mut self) {
+        self.0.set(self.1);
+    }
+}
+
 impl imp::LpImage {
+    pub(super) fn internal_adj_update_guard(&self) -> InternalAdjUpdateGuard<'_> {
+        let prev = self.in_internal_adj_update.replace(true);
+        InternalAdjUpdateGuard(&self.in_internal_adj_update, prev)
+    }
+
     /// Adjustment setter needed for Scrollable implementation
     ///
     /// The adjustment get's set by the `GtkScrolledWindow`
@@ -32,7 +45,11 @@ impl imp::LpImage {
             #[weak]
             obj,
             move |_| {
-                obj.imp().request_tiles();
+                let imp = obj.imp();
+                if imp.in_internal_adj_update.get() {
+                    return;
+                }
+                imp.request_tiles();
                 obj.queue_draw();
             }
         ));
@@ -50,7 +67,11 @@ impl imp::LpImage {
             #[weak]
             obj,
             move |_| {
-                obj.imp().request_tiles();
+                let imp = obj.imp();
+                if imp.in_internal_adj_update.get() {
+                    return;
+                }
+                imp.request_tiles();
                 obj.queue_draw();
             }
         ));
@@ -69,6 +90,7 @@ impl imp::LpImage {
 
     /// Configure scrollbars for current situation
     pub(super) fn configure_adjustments(&self) {
+        let _guard = self.internal_adj_update_guard();
         let obj = self.obj();
 
         let hadjustment = obj.hadj();

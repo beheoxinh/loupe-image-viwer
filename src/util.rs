@@ -291,18 +291,22 @@ pub enum ErrorType {
 }
 
 pub fn locale_uses_inch() -> bool {
-    // Use inch for USA and Liberia
-    if let Some(unit_locale) = getlocale(gettextrs::LocaleCategory::LcMeasurement)
-        && let Some(locale) = unit_locale
-            .split(|x| *x == b'_')
-            .nth(1)
-            .and_then(|x| x.get(0..2))
-        && (locale == b"US" || locale == b"LR")
-    {
-        true
-    } else {
-        false
-    }
+    static USES_INCH: OnceLock<bool> = OnceLock::new();
+
+    *USES_INCH.get_or_init(|| {
+        // Use inch for USA and Liberia
+        if let Some(unit_locale) = getlocale(gettextrs::LocaleCategory::LcMeasurement)
+            && let Some(locale) = unit_locale
+                .split(|x| *x == b'_')
+                .nth(1)
+                .and_then(|x| x.get(0..2))
+            && (locale == b"US" || locale == b"LR")
+        {
+            true
+        } else {
+            false
+        }
+    })
 }
 
 // TODO: Upstream to gettext if possible

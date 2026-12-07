@@ -79,6 +79,8 @@ mod imp {
 
         /// Pending timeout that saves the window size after the user stops resizing.
         size_save_timeout: RefCell<Option<glib::SourceId>>,
+        /// Pending timeout that presents the window if image dimensions arrive slowly.
+        show_window_timeout: RefCell<Option<glib::SourceId>>,
         /// Guards `close_request()` against re-entrant invocations while a save
         /// confirmation dialog is open.
         close_in_flight: Cell<bool>,
@@ -158,17 +160,21 @@ mod imp {
                 glib::Propagation::Stop
             });
 
-            glib::timeout_add_local_once(
+            let show_timeout = glib::timeout_add_local_once(
                 std::time::Duration::from_millis(SHOW_WINDOW_AFTER),
                 glib::clone!(
                     #[weak]
                     obj,
-                    move || if !obj.is_visible() {
-                        tracing::debug!("Showing window after timeout");
-                        obj.present()
+                    move || {
+                        obj.imp().show_window_timeout.take();
+                        if !obj.is_visible() {
+                            tracing::debug!("Showing window after timeout");
+                            obj.present()
+                        }
                     }
                 ),
             );
+            self.show_window_timeout.replace(Some(show_timeout));
 
             obj.resize_default();
 
@@ -185,6 +191,9 @@ mod imp {
         }
 
         fn dispose(&self) {
+            if let Some(source) = self.show_window_timeout.take() {
+                source.remove();
+            }
             if let Some(source) = self.size_save_timeout.take() {
                 source.remove();
             }

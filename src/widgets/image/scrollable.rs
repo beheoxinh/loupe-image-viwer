@@ -27,6 +27,15 @@ impl Drop for InternalAdjUpdateGuard<'_> {
     }
 }
 
+#[inline]
+fn finite_non_neg(value: f64) -> f64 {
+    if value.is_finite() && value > 0.0 {
+        value
+    } else {
+        0.0
+    }
+}
+
 impl imp::LpImage {
     pub(super) fn internal_adj_update_guard(&self) -> InternalAdjUpdateGuard<'_> {
         let prev = self.in_internal_adj_update.replace(true);
@@ -95,12 +104,13 @@ impl imp::LpImage {
 
         let hadjustment = obj.hadj();
         // round to application pixels to avoid tiny rounding errors from zoom
-        let content_width = self.round_f64(self.image_displayed_width());
-        let widget_width = self.widget_width();
+        let content_width = finite_non_neg(self.round_f64(self.image_displayed_width()));
+        let widget_width = finite_non_neg(self.widget_width());
+        let max_h = finite_non_neg(content_width - widget_width);
 
         hadjustment.configure(
             // value
-            hadjustment.value().clamp(0., self.max_hadjustment_value()),
+            finite_non_neg(hadjustment.value()).min(max_h),
             // lower
             0.,
             // upper
@@ -115,11 +125,12 @@ impl imp::LpImage {
 
         let vadjustment = obj.vadj();
         // round to application pixels to avoid tiny rounding errors from zoom
-        let content_height = self.round_f64(self.image_displayed_height());
-        let widget_height = self.widget_height();
+        let content_height = finite_non_neg(self.round_f64(self.image_displayed_height()));
+        let widget_height = finite_non_neg(self.widget_height());
+        let max_v = finite_non_neg(content_height - widget_height);
 
         vadjustment.configure(
-            vadjustment.value().clamp(0., self.max_vadjustment_value()),
+            finite_non_neg(vadjustment.value()).min(max_v),
             // lower
             0.,
             // upper
@@ -160,16 +171,16 @@ impl imp::LpImage {
     }
 
     pub fn max_hadjustment_value(&self) -> f64 {
-        f64::max(
-            self.round_f64(self.image_displayed_width()) - self.widget_width(),
-            0.,
+        finite_non_neg(
+            finite_non_neg(self.round_f64(self.image_displayed_width()))
+                - finite_non_neg(self.widget_width()),
         )
     }
 
     pub fn max_vadjustment_value(&self) -> f64 {
-        f64::max(
-            self.round_f64(self.image_displayed_height()) - self.widget_height(),
-            0.,
+        finite_non_neg(
+            finite_non_neg(self.round_f64(self.image_displayed_height()))
+                - finite_non_neg(self.widget_height()),
         )
     }
 }

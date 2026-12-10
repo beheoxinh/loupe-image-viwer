@@ -43,7 +43,7 @@ use gtk::CompositeTemplate;
 
 use crate::decoder::DecoderError;
 use crate::deps::*;
-use crate::file_model::{FileEvent, LpFileModel};
+use crate::file_model::{FileEvent, LpFileModel, SortOrder};
 use crate::util::gettext::*;
 use crate::util::root::ParentWindow;
 use crate::util::{self, Direction, Position};
@@ -72,6 +72,8 @@ mod imp {
         pub(super) image_counter_label: TemplateChild<gtk::Label>,
         #[template_child]
         pub(super) zoom_toggle: TemplateChild<gtk::ToggleButton>,
+        #[template_child]
+        pub(super) animation_button: TemplateChild<gtk::Button>,
         #[template_child]
         pub(super) controls_box_start_events: TemplateChild<gtk::EventControllerMotion>,
 
@@ -116,6 +118,7 @@ mod imp {
         pub(super) pending_model_update: Cell<bool>,
         pub(super) load_generation: Cell<u64>,
         pub(super) preserve_content: Cell<bool>,
+        pub(super) sort_override: Cell<Option<(SortOrder, bool)>>,
 
         pub(super) current_image_signals: OnceCell<glib::SignalGroup>,
         pub(super) overlay_scrolling_handler:
@@ -552,6 +555,9 @@ impl LpImageView {
                     if obj.imp().load_generation.get() != generation {
                         return;
                     }
+                    if let Some((order, descending)) = obj.imp().sort_override.get() {
+                        model.set_sort_order(order, descending);
+                    }
                     obj.set_model(model);
                     let page = obj.new_image_page(&first);
 
@@ -597,6 +603,9 @@ impl LpImageView {
                 let model = LpFileModel::from_file(file.clone()).await;
                 if obj.imp().load_generation.get() != generation {
                     return;
+                }
+                if let Some((order, descending)) = obj.imp().sort_override.get() {
+                    model.set_sort_order(order, descending);
                 }
                 obj.set_model(model.clone());
                 tracing::debug!("New model created");
@@ -791,8 +800,17 @@ impl LpImageView {
         self.imp().controls_box_end_events.clone()
     }
 
-    fn model(&self) -> LpFileModel {
+    pub fn model(&self) -> LpFileModel {
         self.imp().model.borrow().clone()
+    }
+
+    pub fn set_sort_order(&self, order: SortOrder, descending: bool) {
+        self.imp().sort_override.set(Some((order, descending)));
+        self.model().set_sort_order(order, descending);
+    }
+
+    pub fn animation_button(&self) -> gtk::Button {
+        self.imp().animation_button.clone()
     }
 
     /// Create new image that communicates updates to file model
@@ -912,7 +930,10 @@ impl LpImageView {
         if let Some((idx, total)) = self.current_index_and_total()
             && total > 1
         {
-            label.set_label(&format!("{} / {}", idx + 1, total));
+            let text = format!("{} / {}", idx + 1, total);
+            if label.label().as_str() != text {
+                label.set_label(&text);
+            }
             label.set_visible(true);
         } else {
             label.set_visible(false);

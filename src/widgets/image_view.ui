@@ -81,6 +81,18 @@
               </object>
             </child>
             <child>
+              <object class="GtkButton" id="animation_button">
+                <property name="visible">False</property>
+                <property name="icon-name">media-playback-pause-symbolic</property>
+                <property name="action-name">win.toggle-animation</property>
+                <property name="tooltip-text" translatable="yes">Pause Animation</property>
+                <style>
+                  <class name="flat" />
+                  <class name="circular" />
+                </style>
+              </object>
+            </child>
+            <child>
               <object class="GtkEventControllerMotion" id="controls_box_start_events" />
             </child>
           </object>
@@ -184,6 +196,7 @@
                         <property name="spacing">6</property>
                         <child>
                           <object class="GtkListBox" id="zoom_to_list">
+                            <property name="selection-mode">none</property>
                             <child>
                               <object class="GtkListBoxRow" id="zoom_to_300">
                                 <property name="child">

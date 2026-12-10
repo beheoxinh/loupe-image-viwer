@@ -12,6 +12,39 @@
       </item>
     </section>
     <section>
+      <submenu>
+        <attribute name="label" translatable="yes">_Sort By</attribute>
+        <section>
+          <item>
+            <attribute name="label" translatable="yes">_Name</attribute>
+            <attribute name="action">win.sort-order</attribute>
+            <attribute name="target">name</attribute>
+          </item>
+          <item>
+            <attribute name="label" translatable="yes">_Modified Date</attribute>
+            <attribute name="action">win.sort-order</attribute>
+            <attribute name="target">modified</attribute>
+          </item>
+          <item>
+            <attribute name="label" translatable="yes">_File Size</attribute>
+            <attribute name="action">win.sort-order</attribute>
+            <attribute name="target">size</attribute>
+          </item>
+          <item>
+            <attribute name="label" translatable="yes">File _Type</attribute>
+            <attribute name="action">win.sort-order</attribute>
+            <attribute name="target">type</attribute>
+          </item>
+        </section>
+        <section>
+          <item>
+            <attribute name="label" translatable="yes">_Descending</attribute>
+            <attribute name="action">win.sort-descending</attribute>
+          </item>
+        </section>
+      </submenu>
+    </section>
+    <section>
       <item>
         <attribute name="label" translatable="yes">_Open With…</attribute>
         <attribute name="action">win.open-with</attribute>
@@ -43,6 +76,14 @@
       <item>
         <attribute name="label" translatable="yes">_Set as Background…</attribute>
         <attribute name="action">win.set-background</attribute>
+      </item>
+      <item>
+        <attribute name="label" translatable="yes">Copy File _Path</attribute>
+        <attribute name="action">win.copy-path</attribute>
+      </item>
+      <item>
+        <attribute name="label" translatable="yes">Open Containing _Folder</attribute>
+        <attribute name="action">win.open-folder</attribute>
       </item>
       <item>
         <attribute name="label" translatable="yes">_Delete</attribute>

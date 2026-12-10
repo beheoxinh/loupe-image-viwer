@@ -93,6 +93,16 @@ pub enum Action {
     Edit,
     #[strum(to_string = "win.edit-external")]
     EditExternal,
+    #[strum(to_string = "win.toggle-animation")]
+    ToggleAnimation,
+    #[strum(to_string = "win.copy-path")]
+    CopyPath,
+    #[strum(to_string = "win.open-folder")]
+    OpenFolder,
+    #[strum(to_string = "win.sort-order")]
+    SortOrder,
+    #[strum(to_string = "win.sort-descending")]
+    SortDescending,
 }
 
 impl Action {
@@ -282,11 +292,7 @@ impl Action {
 
                 Action::Reload => {
                     klass.install_action_async(&action, None, move |win, _, _| async move {
-                        if let Some(current_page) = win.imp().image_view.current_page() {
-                            current_page.image().reload().await;
-                        } else {
-                            tracing::error!("No current image to reload");
-                        }
+                        win.reload().await;
                     });
                 }
 
@@ -300,6 +306,32 @@ impl Action {
                     klass.install_action_async(&action, None, move |obj, _, _| async move {
                         obj.open_in_editor().await;
                     });
+                }
+
+                Action::ToggleAnimation => {
+                    klass.install_action(&action, None, move |win, _, _| {
+                        win.toggle_animation();
+                    });
+                }
+
+                Action::CopyPath => {
+                    klass.install_action(&action, None, move |win, _, _| {
+                        win.copy_path();
+                    });
+                }
+
+                Action::OpenFolder => {
+                    klass.install_action_async(&action, None, move |win, _, _| async move {
+                        win.open_folder().await;
+                    });
+                }
+
+                Action::SortOrder => {
+                    klass.install_property_action(&action, "sort-order");
+                }
+
+                Action::SortDescending => {
+                    klass.install_property_action(&action, "sort-descending");
                 }
             }
         }
@@ -380,6 +412,10 @@ impl Action {
             Action::Reload => &[(Key::F5, &[])],
             Action::Edit => &[(Key::e, &[])],
             Action::EditExternal => &[(Key::e, &[ModifierType::CONTROL_MASK])],
+            Action::CopyPath => &[(
+                Key::c,
+                &[ModifierType::CONTROL_MASK, ModifierType::SHIFT_MASK],
+            )],
             _ => &[],
         }
     }

@@ -89,10 +89,24 @@ impl imp::LpImage {
             // that will change the zoom level anyway.
             if self.locked_gestured.get().is_none() {
                 let best_fit_level = self.zoom_level_best_fit();
+                let obj = self.obj();
+                let zoom_changed = (self.zoom.get() - best_fit_level).abs() > f64::EPSILON;
+                let target_changed =
+                    (self.zoom_target.get() - best_fit_level).abs() > f64::EPSILON;
+
                 self.zoom.set(best_fit_level);
-                self.set_zoom_target(best_fit_level);
-                if let Some(anim) = self.zoom_animation.get() {
+                self.zoom_cursor_target.set(None);
+                if let Some(anim) = self.zoom_animation.get()
+                    && anim.state() == adw::AnimationState::Playing
+                {
                     anim.pause();
+                }
+                if target_changed {
+                    self.zoom_target.set(best_fit_level);
+                    obj.notify_zoom_target();
+                }
+                if zoom_changed {
+                    obj.notify_zoom();
                 }
             }
             self.configure_adjustments();
@@ -230,10 +244,11 @@ impl imp::LpImage {
     }
 
     pub(super) fn set_zoom_target(&self, zoom_target: f64) {
-        tracing::trace!("Setting zoom target {zoom_target}");
-
-        self.zoom_target.set(zoom_target);
-        self.obj().notify_zoom_target();
+        if (self.zoom_target.get() - zoom_target).abs() > f64::EPSILON {
+            tracing::trace!("Setting zoom target {zoom_target}");
+            self.zoom_target.set(zoom_target);
+            self.obj().notify_zoom_target();
+        }
 
         if self.obj().zoom() == self.zoom_target.get() {
             self.request_tiles();
@@ -256,21 +271,27 @@ impl imp::LpImage {
         tracing::trace!(zoom, animated, snap_best_fit, force_cursor_center, fit_mode=?obj.fit_mode(), "Zoom instruction");
 
         let min_zoom = self.min_zoom();
-        if zoom <= min_zoom {
+        let is_min_zoom = if zoom <= min_zoom {
             tracing::trace!(zoom, min_zoom, "Zoom reached minimum zoom level");
             zoom = min_zoom;
-            obj.set_is_min_zoom(true);
+            true
         } else {
-            obj.set_is_min_zoom(false);
+            false
+        };
+        if obj.is_min_zoom() != is_min_zoom {
+            obj.set_is_min_zoom(is_min_zoom);
         }
 
         let max_zoom = self.max_zoom();
-        if zoom >= max_zoom {
+        let is_max_zoom = if zoom >= max_zoom {
             tracing::trace!(zoom, max_zoom, "Zoom reached maximum zoom level");
             zoom = max_zoom;
-            obj.set_is_max_zoom(true);
+            true
         } else {
-            obj.set_is_max_zoom(false);
+            false
+        };
+        if obj.is_max_zoom() != is_max_zoom {
+            obj.set_is_max_zoom(is_max_zoom);
         }
 
         let extended_best_fit_threshold = if snap_best_fit {
@@ -289,34 +310,51 @@ impl imp::LpImage {
             obj.set_fit_mode(FitMode::BestFit)
         }
 
-        if zoom <= extended_best_fit_threshold && obj.fit_mode() != FitMode::ExactVolatile {
+        let is_best_fit = if zoom <= extended_best_fit_threshold
+            && obj.fit_mode() != FitMode::ExactVolatile
+        {
             tracing::trace!(
                 zoom,
                 extended_best_fit_threshold,
                 "Zoom too small for best fit, locking to best-fit"
             );
             zoom = self.zoom_level_best_fit();
-            obj.set_best_fit(true);
+            true
         } else {
             tracing::trace!(zoom, extended_best_fit_threshold, "Not locking to best-fit");
-            obj.set_best_fit(false);
+            false
+        };
+        if obj.is_best_fit() != is_best_fit {
+            obj.set_best_fit(is_best_fit);
         }
 
         tracing::trace!("Zoom to {zoom:.3}");
 
-        self.set_zoom_target(zoom);
+        let was_animating = self
+            .zoom_animation
+            .get()
+            .is_some_and(|a| a.state() == adw::AnimationState::Playing);
+        let target_changed = (self.zoom_target.get() - zoom).abs() > f64::EPSILON;
 
         // abort if already at correct zoom level
         if zoom == obj.zoom() {
             tracing::trace!("Already at correct zoom level");
-            if let Some(animation) = self.zoom_animation.get() {
+            if !was_animating && !target_changed && self.zoom_cursor_target.get().is_none() {
+                return;
+            }
+            if let Some(animation) = self.zoom_animation.get()
+                && was_animating
+            {
                 animation.pause();
             }
             self.zoom_cursor_target.set(None);
+            self.set_zoom_target(zoom);
             self.configure_adjustments();
             obj.queue_draw();
             return;
         }
+
+        self.set_zoom_target(zoom);
 
         if animated {
             let animation = self.zoom_animation();
@@ -336,11 +374,17 @@ impl imp::LpImage {
                 }
             }
 
-            animation.set_value_from(obj.zoom());
-            animation.set_value_to(zoom);
-            animation.play();
+            if animation.state() != adw::AnimationState::Playing
+                || (animation.value_to() - zoom).abs() > f64::EPSILON
+            {
+                animation.set_value_from(obj.zoom());
+                animation.set_value_to(zoom);
+                animation.play();
+            }
         } else {
-            if let Some(animation) = self.zoom_animation.get() {
+            if let Some(animation) = self.zoom_animation.get()
+                && was_animating
+            {
                 animation.pause();
             }
             self.zoom_cursor_target.set(None);
@@ -367,7 +411,9 @@ impl imp::LpImage {
                 move |_| {
                     let imp = obj.imp();
                     imp.zoom_cursor_target.set(None);
-                    imp.set_zoom_target(obj.imp().zoom_target.get());
+                    if (obj.zoom() - imp.zoom_target.get()).abs() <= f64::EPSILON {
+                        imp.request_tiles();
+                    }
                     imp.configure_adjustments();
                     obj.queue_draw();
                 }
@@ -378,9 +424,12 @@ impl imp::LpImage {
     }
 
     pub fn set_fit_mode(&self, fit_mode: FitMode) {
-        self.fit_mode.replace(fit_mode);
+        if self.fit_mode.replace(fit_mode) == fit_mode {
+            return;
+        }
         if fit_mode != FitMode::ExactVolatile {
             self.configure_best_fit();
+            self.request_tiles();
         }
     }
 }

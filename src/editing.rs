@@ -17,12 +17,15 @@
 
 use std::sync::Arc;
 
+use anyhow::Context;
 use arc_swap::ArcSwap;
 use glycin::{EditOutcome, Operations};
 use gtk::gio::prelude::FileExt;
+use gtk::prelude::{CastNone, WidgetExt};
 
 use crate::deps::*;
-use crate::widgets::LpImage;
+use crate::util::gettext::gettext_f;
+use crate::widgets::{LpImage, LpWindow};
 
 /// Queue for image edit operations that still have to be applied.
 ///
@@ -55,7 +58,15 @@ impl Queue {
                 }
                 Ok(false) => {}
                 Err(err) => {
-                    tracing::error!("Failed to write image edit operations: {err}");
+                    tracing::error!("Failed to write image edit operations: {err:#}");
+                    if let Some(window) = image.root().and_downcast::<LpWindow>() {
+                        let toast = adw::Toast::new(&gettext_f(
+                            "Failed to save image edits: {}",
+                            [err.to_string()],
+                        ));
+                        toast.set_priority(adw::ToastPriority::High);
+                        window.add_toast(toast);
+                    }
                 }
             }
             drop(lock);
@@ -63,10 +74,6 @@ impl Queue {
     }
 
     async fn apply(&self, image: &LpImage) -> anyhow::Result<bool> {
-        let Some(file) = image.file() else {
-            anyhow::bail!("No file");
-        };
-
         let mut list = Vec::new();
         self.operations.rcu(|current_operations| {
             list.clone_from(&(**current_operations));
@@ -77,29 +84,29 @@ impl Queue {
             return Ok(false);
         }
 
-        let result = async {
-            let editor = glycin::Editor::new(file.clone()).edit().await?;
-            let operations = Operations::new(list.clone());
-            let edit_instruction = editor.apply_sparse(&operations).await?;
-            let outcome = edit_instruction.apply_to(file.clone()).await?;
+        let Some(file) = image.file() else {
+            anyhow::bail!("No image file available for editing");
+        };
 
-            if outcome == EditOutcome::Unchanged {
-                tracing::warn!("Writing new files is not supported yet");
-            }
+        let file_label = file.parse_name();
+        let editor = glycin::Editor::new(file.clone())
+            .edit()
+            .await
+            .with_context(|| format!("Failed to open editor for '{file_label}'"))?;
+        let operations = Operations::new(list);
+        let edit_instruction = editor
+            .apply_sparse(&operations)
+            .await
+            .with_context(|| format!("Failed to apply edit operations to '{file_label}'"))?;
+        let outcome = edit_instruction
+            .apply_to(file)
+            .await
+            .with_context(|| format!("Failed to write edited image to '{file_label}'"))?;
 
-            Ok(outcome == EditOutcome::Changed)
+        if outcome == EditOutcome::Unchanged {
+            tracing::warn!("Writing new files is not supported yet");
         }
-        .await;
 
-        if result.is_err() && image.file().is_some_and(|f| f.equal(&file)) {
-            // Preserve failed operations in front of any operations queued in the meantime
-            self.operations.rcu(move |current_operations| {
-                let mut combined = list.clone();
-                combined.extend((**current_operations).iter().cloned());
-                combined
-            });
-        }
-
-        result
+        Ok(outcome == EditOutcome::Changed)
     }
 }

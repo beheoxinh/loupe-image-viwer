@@ -149,7 +149,7 @@ use decoder::DecoderError;
 mod imp {
     use super::*;
 
-    #[derive(Debug, Default, Properties)]
+    #[derive(Debug, Properties)]
     #[properties(wrapper_type = super::LpImage)]
     pub struct LpImage {
         pub(super) file: RefCell<Option<gio::File>>,
@@ -259,7 +259,11 @@ mod imp {
         /// Adjusted frame clock time for when the current frame was shown
         pub(super) last_animated_frame: Cell<Option<i64>>,
         /// Whether the currently loaded image has multiple animation frames
+        #[property(get)]
         pub(super) has_animation: Cell<bool>,
+        /// Whether animation playback is currently paused
+        #[property(get, set = Self::set_animation_paused, explicit_notify)]
+        pub(super) animation_paused: Cell<bool>,
         /// Suppresses redundant adjustment `value_changed` work during internal updates
         pub(super) in_internal_adj_update: Cell<bool>,
 
@@ -276,6 +280,65 @@ mod imp {
 
         /// Editing queue
         pub(super) editing_queue: crate::editing::Queue,
+    }
+
+    impl Default for LpImage {
+        fn default() -> Self {
+            Self {
+                file: Default::default(),
+                load_id: Default::default(),
+                load_cancellable: Default::default(),
+                queued_reload: Default::default(),
+                is_deleted: Default::default(),
+                specific_error: Default::default(),
+                is_error: Default::default(),
+                is_loaded: Default::default(),
+                background_color: Default::default(),
+                fixed_background_color: Default::default(),
+                bg_guess_in_flight: Default::default(),
+                bg_guess_id: Default::default(),
+                still: Default::default(),
+                editable: Default::default(),
+                file_monitor: Default::default(),
+                frame_buffer: Default::default(),
+                previous_frame_buffer: Default::default(),
+                decoder: Default::default(),
+                rotation_target: Default::default(),
+                rotation: Default::default(),
+                rotation_animation: Default::default(),
+                mirrored: Default::default(),
+                zoom: Cell::new(1.0),
+                zoom_animation: Default::default(),
+                zoom_target: Cell::new(1.0),
+                zoom_cursor_target: Default::default(),
+                best_fit: Cell::new(true),
+                fit_mode: Default::default(),
+                is_min_zoom: Default::default(),
+                is_max_zoom: Default::default(),
+                hadjustment: Default::default(),
+                vadjustment: Default::default(),
+                _hscroll_policy: Default::default(),
+                _vscroll_policy: Default::default(),
+                metadata: Default::default(),
+                _image_size_available: Default::default(),
+                pointer_position: Default::default(),
+                zoom_gesture_center: Default::default(),
+                last_drag_value: Default::default(),
+                scroll_zoomed: Default::default(),
+                tick_callback: Default::default(),
+                last_animated_frame: Default::default(),
+                has_animation: Default::default(),
+                animation_paused: Default::default(),
+                in_internal_adj_update: Default::default(),
+                locked_gestured: Default::default(),
+                widget_dimensions: Default::default(),
+                scaling: Cell::new(1.0),
+                surface_signals: Default::default(),
+                dark_notify_handler: Default::default(),
+                nth_snapshot: Default::default(),
+                editing_queue: Default::default(),
+            }
+        }
     }
 
     #[glib::object_subclass]
@@ -320,7 +383,12 @@ mod imp {
             self.zoom.set(1.);
             self.zoom_target.set(1.);
             self.best_fit.set(true);
-            self.scaling.set(self.scaling());
+            let initial_scaling = self.scaling();
+            self.scaling.set(if initial_scaling.is_finite() && initial_scaling > 0. {
+                initial_scaling
+            } else {
+                1.0
+            });
 
             self.connect_input_handling();
 
@@ -336,7 +404,8 @@ mod imp {
                     move |_, _| {
                         tracing::debug!("Scale changed signal");
                         let imp = obj.imp();
-                        imp.scaling.set(imp.scaling());
+                        let s = imp.scaling();
+                        imp.scaling.set(if s.is_finite() && s > 0. { s } else { 1.0 });
                         obj.queue_resize();
                     }
                 ),
@@ -355,7 +424,7 @@ mod imp {
                         let paused = toplevel.state().intersects(
                             gdk::ToplevelState::MINIMIZED | gdk::ToplevelState::SUSPENDED,
                         );
-                        if paused {
+                        if paused || imp.animation_paused.get() {
                             imp.stop_animation();
                         } else if imp.has_animation.get()
                             && !imp.still.get()
@@ -377,7 +446,8 @@ mod imp {
                 move |obj| {
                     surface_signals.set_target(obj.native().and_then(|x| x.surface()).as_ref());
                     let imp = obj.imp();
-                    imp.scaling.set(imp.scaling());
+                    let s = imp.scaling();
+                    imp.scaling.set(if s.is_finite() && s > 0. { s } else { 1.0 });
                     if obj.is_loaded()
                         && imp.background_color.borrow().is_none()
                         && imp.fixed_background_color.borrow().is_none()
@@ -397,6 +467,7 @@ mod imp {
                 }
                 if imp.has_animation.get()
                     && !imp.still.get()
+                    && !imp.animation_paused.get()
                     && !imp.is_toplevel_minimized_or_suspended()
                 {
                     imp.start_animation();
@@ -493,5 +564,9 @@ impl LpImage {
         let image = Self::new();
         image.imp().still.replace(true);
         image
+    }
+
+    pub fn toggle_animation_paused(&self) {
+        self.set_animation_paused(!self.animation_paused());
     }
 }

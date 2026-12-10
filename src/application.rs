@@ -449,6 +449,68 @@ impl LpApplication {
     pub fn settings(&self) -> gio::Settings {
         self.imp().settings.clone()
     }
+
+    fn save_setting(&self, key: &str, result: Result<(), glib::BoolError>) {
+        if let Err(err) = result {
+            tracing::warn!("Failed to save {key} setting: {err}");
+        }
+    }
+
+    pub fn sort_order(&self) -> String {
+        self.imp().settings.string("sort-order").into()
+    }
+
+    pub fn set_sort_order(&self, order: &str) {
+        self.save_setting("sort-order", self.imp().settings.set_string("sort-order", order));
+    }
+
+    pub fn sort_descending(&self) -> bool {
+        self.imp().settings.boolean("sort-descending")
+    }
+
+    pub fn set_sort_descending(&self, descending: bool) {
+        self.save_setting(
+            "sort-descending",
+            self.imp().settings.set_boolean("sort-descending", descending),
+        );
+    }
+
+    pub fn export_jpeg_quality(&self) -> i32 {
+        self.imp().settings.int("export-jpeg-quality")
+    }
+
+    pub fn set_export_jpeg_quality(&self, quality: i32) {
+        self.save_setting(
+            "export-jpeg-quality",
+            self.imp()
+                .settings
+                .set_int("export-jpeg-quality", quality.clamp(10, 100)),
+        );
+    }
+
+    pub fn export_png_compression(&self) -> i32 {
+        self.imp().settings.int("export-png-compression")
+    }
+
+    pub fn set_export_png_compression(&self, compression: i32) {
+        self.save_setting(
+            "export-png-compression",
+            self.imp()
+                .settings
+                .set_int("export-png-compression", compression.clamp(0, 9)),
+        );
+    }
+
+    pub fn edit_grid_enabled(&self) -> bool {
+        self.imp().settings.boolean("edit-grid-enabled")
+    }
+
+    pub fn set_edit_grid_enabled(&self, enabled: bool) {
+        self.save_setting(
+            "edit-grid-enabled",
+            self.imp().settings.set_boolean("edit-grid-enabled", enabled),
+        );
+    }
 }
 
 impl Default for LpApplication {

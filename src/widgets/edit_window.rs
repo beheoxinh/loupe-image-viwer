@@ -17,15 +17,22 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+mod panels;
+
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use adw::prelude::*;
 use adw::subclass::prelude::*;
+use gufo::common::orientation::Rotation;
+use gufo::common::physical_dimension::PixelDensity;
 
 use super::LpImage;
-use super::{DrawFilter, DrawTool, LpDrawCanvas};
+use super::{
+    CompareMode, CropAspect, DrawFilter, DrawTool, FillMode, GuideOverlay, LpDrawCanvas,
+    RedactMode, StrokeStyle, TextAlign,
+};
 use crate::deps::*;
 use crate::util::ErrorType;
 use crate::util::gettext::*;
@@ -49,6 +56,8 @@ fn focus_is_text_input(window: &super::LpEditWindow) -> bool {
         || imp.save.is_active()
         || imp.draw_filters.is_active()
         || imp.palette_menu_btn.is_active()
+        || imp.compare_menu_btn.is_active()
+        || imp.guides_menu_btn.is_active()
         || has_visible_dialog(window)
     {
         return true;
@@ -79,9 +88,26 @@ fn focus_is_text_input(window: &super::LpEditWindow) -> bool {
 fn tool_uses_line_width(tool: DrawTool) -> bool {
     !matches!(
         tool,
-        DrawTool::Select | DrawTool::Move | DrawTool::Picker | DrawTool::Bucket | DrawTool::Pencil
+        DrawTool::Select
+            | DrawTool::Move
+            | DrawTool::Picker
+            | DrawTool::Bucket
+            | DrawTool::Pencil
+            | DrawTool::Crop
+            | DrawTool::Redact
     )
 }
+
+const CROP_ASPECTS: [(&str, CropAspect); 8] = [
+    ("Free", CropAspect::Free),
+    ("Original", CropAspect::Original),
+    ("1:1 Square", CropAspect::Square1x1),
+    ("4:3 Classic", CropAspect::Ratio4x3),
+    ("16:9 Wide", CropAspect::Ratio16x9),
+    ("4:5 Portrait", CropAspect::Ratio4x5),
+    ("3:2 Photo", CropAspect::Ratio3x2),
+    ("A4 Print", CropAspect::A4),
+];
 
 const TEXT_FONT_FAMILIES: &[&str] = &[
     "Sans",
@@ -400,6 +426,134 @@ mod imp {
         tool_bucket: TemplateChild<gtk::ToggleButton>,
         #[template_child]
         tool_picker: TemplateChild<gtk::ToggleButton>,
+        #[template_child]
+        tool_crop: TemplateChild<gtk::ToggleButton>,
+        #[template_child]
+        tool_redact: TemplateChild<gtk::ToggleButton>,
+        #[template_child]
+        tool_clone: TemplateChild<gtk::ToggleButton>,
+        #[template_child]
+        tool_callout: TemplateChild<gtk::ToggleButton>,
+
+        #[template_child]
+        pub(super) compare_menu_btn: TemplateChild<gtk::MenuButton>,
+        #[template_child]
+        compare_none_btn: TemplateChild<gtk::CheckButton>,
+        #[template_child]
+        pub(super) compare_vsplit_btn: TemplateChild<gtk::CheckButton>,
+        #[template_child]
+        compare_hsplit_btn: TemplateChild<gtk::CheckButton>,
+        #[template_child]
+        compare_hold_btn: TemplateChild<gtk::CheckButton>,
+
+        #[template_child]
+        pub(super) guides_menu_btn: TemplateChild<gtk::MenuButton>,
+        #[template_child]
+        guide_none_btn: TemplateChild<gtk::CheckButton>,
+        #[template_child]
+        guide_thirds_btn: TemplateChild<gtk::CheckButton>,
+        #[template_child]
+        pub(super) guide_golden_btn: TemplateChild<gtk::CheckButton>,
+        #[template_child]
+        guide_grid_btn: TemplateChild<gtk::CheckButton>,
+        #[template_child]
+        guide_cross_btn: TemplateChild<gtk::CheckButton>,
+        #[template_child]
+        guide_grid_spacing_spin: TemplateChild<gtk::SpinButton>,
+
+        #[template_child]
+        export_jpeg_quality_scale: TemplateChild<gtk::Scale>,
+        #[template_child]
+        export_jpeg_quality_label: TemplateChild<gtk::Label>,
+        #[template_child]
+        export_png_compression_scale: TemplateChild<gtk::Scale>,
+        #[template_child]
+        export_png_compression_label: TemplateChild<gtk::Label>,
+
+        #[template_child]
+        pub(super) studio_adjust_btn: TemplateChild<gtk::ToggleButton>,
+        #[template_child]
+        pub(super) studio_layers_btn: TemplateChild<gtk::ToggleButton>,
+        #[template_child]
+        pub(super) studio_layout_btn: TemplateChild<gtk::ToggleButton>,
+        #[template_child]
+        pub(super) studio_sidebar_toggle: TemplateChild<gtk::ToggleButton>,
+        #[template_child]
+        pub(super) studio_split_view: TemplateChild<adw::OverlaySplitView>,
+        #[template_child]
+        studio_sidebar_title: TemplateChild<gtk::Label>,
+        #[template_child]
+        studio_sidebar_close_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub(super) studio_stack: TemplateChild<gtk::Stack>,
+
+        #[template_child]
+        context_bar_revealer: TemplateChild<gtk::Revealer>,
+        #[template_child]
+        context_bar_stack: TemplateChild<gtk::Stack>,
+        #[template_child]
+        brush_softness_scale: TemplateChild<gtk::Scale>,
+        #[template_child]
+        brush_softness_label: TemplateChild<gtk::Label>,
+        #[template_child]
+        shape_stroke_style_dropdown: TemplateChild<gtk::DropDown>,
+        #[template_child]
+        shape_fill_options_box: TemplateChild<gtk::Box>,
+        #[template_child]
+        shape_fill_mode_dropdown: TemplateChild<gtk::DropDown>,
+        #[template_child]
+        shape_fill_color: TemplateChild<gtk::ColorDialogButton>,
+        #[template_child]
+        shape_polygon_sides_spin: TemplateChild<gtk::SpinButton>,
+        #[template_child]
+        shape_insert_polygon_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        bucket_tolerance_scale: TemplateChild<gtk::Scale>,
+        #[template_child]
+        bucket_tolerance_label: TemplateChild<gtk::Label>,
+        #[template_child]
+        bucket_global_switch: TemplateChild<gtk::Switch>,
+        #[template_child]
+        redact_mode_dropdown: TemplateChild<gtk::DropDown>,
+        #[template_child]
+        callout_caption_entry: TemplateChild<gtk::Entry>,
+        #[template_child]
+        callout_apply_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        callout_cancel_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        crop_aspect_dropdown: TemplateChild<gtk::DropDown>,
+        #[template_child]
+        crop_straighten_scale: TemplateChild<gtk::Scale>,
+        #[template_child]
+        crop_straighten_label: TemplateChild<gtk::Label>,
+        #[template_child]
+        crop_auto_inscribe_switch: TemplateChild<gtk::Switch>,
+        #[template_child]
+        crop_cancel_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        crop_apply_btn: TemplateChild<gtk::Button>,
+
+        #[template_child]
+        text_align_left_btn: TemplateChild<gtk::ToggleButton>,
+        #[template_child]
+        text_align_center_btn: TemplateChild<gtk::ToggleButton>,
+        #[template_child]
+        text_align_right_btn: TemplateChild<gtk::ToggleButton>,
+        #[template_child]
+        text_underline_btn: TemplateChild<gtk::ToggleButton>,
+        #[template_child]
+        text_strikethrough_btn: TemplateChild<gtk::ToggleButton>,
+        #[template_child]
+        text_shadow_btn: TemplateChild<gtk::ToggleButton>,
+        #[template_child]
+        text_outline_btn: TemplateChild<gtk::ToggleButton>,
+        #[template_child]
+        text_outline_color: TemplateChild<gtk::ColorDialogButton>,
+        #[template_child]
+        text_pill_btn: TemplateChild<gtk::ToggleButton>,
+        #[template_child]
+        text_pill_color: TemplateChild<gtk::ColorDialogButton>,
 
         #[property(get, construct_only)]
         original_image: OnceCell<LpImage>,
@@ -419,6 +573,7 @@ mod imp {
         /// Whether a cancel confirmation dialog is currently open
         pub(super) cancel_in_flight: Cell<bool>,
 
+        pub(super) studio_panels: RefCell<Option<panels::StudioPanels>>,
         pub(super) recent_colors: RefCell<Vec<gdk::RGBA>>,
         pub(super) updating_color: Cell<bool>,
         last_alpha_pct: Cell<i32>,
@@ -427,6 +582,15 @@ mod imp {
         filter_seq: Cell<u64>,
         syncing_tool: Cell<bool>,
         syncing_text_controls: Cell<bool>,
+        syncing_studio_tabs: Cell<bool>,
+        syncing_context_controls: Cell<bool>,
+        syncing_export_controls: Cell<bool>,
+        export_jpeg_quality: Cell<i32>,
+        export_png_compression: Cell<i32>,
+        pub(super) loaded_dimensions: Cell<Option<(i32, i32)>>,
+        quarter_turns: Cell<u8>,
+        cached_icc_profile: RefCell<Option<Vec<u8>>>,
+        icc_profile_probed: Cell<bool>,
         pub(super) saved_file: RefCell<Option<gio::File>>,
         pub(super) save_cancellable: RefCell<Option<gio::Cancellable>>,
         load_cancellable: RefCell<Option<gio::Cancellable>>,
@@ -440,6 +604,7 @@ mod imp {
         type ParentType = adw::Bin;
 
         fn class_init(klass: &mut Self::Class) {
+            crate::widgets::LpWindow::ensure_type();
             Self::bind_template(klass);
 
             klass.install_action("edit.save-copy", None, |obj, _, _| {
@@ -519,6 +684,9 @@ mod imp {
             self.save.popdown();
             self.draw_filters.popdown();
             self.palette_menu_btn.popdown();
+            self.compare_menu_btn.popdown();
+            self.guides_menu_btn.popdown();
+            *self.studio_panels.borrow_mut() = None;
             if let Some(cancellable) = self.load_cancellable.take() {
                 cancellable.cancel();
             }
@@ -630,6 +798,14 @@ mod imp {
                         imp.palette_menu_btn.popdown();
                         return glib::Propagation::Stop;
                     }
+                    if imp.compare_menu_btn.is_active() {
+                        imp.compare_menu_btn.popdown();
+                        return glib::Propagation::Stop;
+                    }
+                    if imp.guides_menu_btn.is_active() {
+                        imp.guides_menu_btn.popdown();
+                        return glib::Propagation::Stop;
+                    }
                     if has_visible_dialog(window) {
                         return glib::Propagation::Proceed;
                     }
@@ -647,6 +823,17 @@ mod imp {
                     if imp.draw_canvas.is_text_editing() {
                         imp.draw_canvas.cancel_active_text();
                         imp.update_draw_buttons();
+                        return glib::Propagation::Stop;
+                    }
+                    if imp.draw_canvas.has_active_callout() {
+                        imp.draw_canvas.cancel_active_callout();
+                        imp.update_draw_buttons();
+                        return glib::Propagation::Stop;
+                    }
+                    if imp.draw_canvas.tool() == DrawTool::Crop
+                        && imp.draw_canvas.crop_rect().is_some()
+                    {
+                        imp.cancel_crop_mode();
                         return glib::Propagation::Stop;
                     }
                     if focus_is_text_input(window) {
@@ -687,12 +874,22 @@ mod imp {
                             return glib::Propagation::Proceed;
                         }
                         let imp = window.imp();
-                        if !imp.filter_busy.get()
-                            && !imp.is_saving.get()
-                            && imp.draw_canvas.is_text_editing()
-                        {
-                            imp.commit_text_editor();
-                            return glib::Propagation::Stop;
+                        if !imp.filter_busy.get() && !imp.is_saving.get() {
+                            if imp.draw_canvas.is_text_editing() {
+                                imp.commit_text_editor();
+                                return glib::Propagation::Stop;
+                            }
+                            if imp.draw_canvas.has_active_callout() {
+                                imp.draw_canvas.commit_active_callout();
+                                imp.update_draw_buttons();
+                                return glib::Propagation::Stop;
+                            }
+                            if imp.draw_canvas.tool() == DrawTool::Crop
+                                && imp.draw_canvas.crop_rect().is_some()
+                            {
+                                imp.apply_crop_mode();
+                                return glib::Propagation::Stop;
+                            }
                         }
                         glib::Propagation::Proceed
                     })),
@@ -838,6 +1035,7 @@ mod imp {
                 Box::new(move |window, _| {
                     let imp = window.imp();
                     if imp.draw_canvas.rotate_90(true) {
+                        imp.record_quarter_turn(true);
                         imp.update_draw_buttons();
                         imp.update_save_state(false);
                     }
@@ -851,6 +1049,7 @@ mod imp {
                 Box::new(move |window, _| {
                     let imp = window.imp();
                     if imp.draw_canvas.rotate_90(false) {
+                        imp.record_quarter_turn(false);
                         imp.update_draw_buttons();
                         imp.update_save_state(false);
                     }
@@ -889,16 +1088,20 @@ mod imp {
                 (gdk::Key::b, DrawTool::Brush),
                 (gdk::Key::e, DrawTool::Eraser),
                 (gdk::Key::h, DrawTool::Highlight),
+                (gdk::Key::k, DrawTool::Clone),
                 (gdk::Key::l, DrawTool::Line),
                 (gdk::Key::a, DrawTool::Arrow),
                 (gdk::Key::r, DrawTool::Rectangle),
                 (gdk::Key::d, DrawTool::RoundedRectangle),
                 (gdk::Key::o, DrawTool::Ellipse),
                 (gdk::Key::t, DrawTool::Text),
+                (gdk::Key::q, DrawTool::Callout),
                 (gdk::Key::f, DrawTool::Bucket),
+                (gdk::Key::x, DrawTool::Redact),
                 (gdk::Key::i, DrawTool::Picker),
                 (gdk::Key::s, DrawTool::Select),
                 (gdk::Key::m, DrawTool::Move),
+                (gdk::Key::c, DrawTool::Crop),
             ] {
                 bind(
                     key,
@@ -1067,7 +1270,7 @@ mod imp {
         }
 
         /// Reflect a tool change made from the keyboard in the sidebar.
-        fn sync_tool_buttons(&self, tool: DrawTool) {
+        pub(super) fn sync_tool_buttons(&self, tool: DrawTool) {
             for (button, candidate) in [
                 (&self.tool_select, DrawTool::Select),
                 (&self.tool_move, DrawTool::Move),
@@ -1075,14 +1278,18 @@ mod imp {
                 (&self.tool_brush, DrawTool::Brush),
                 (&self.tool_eraser, DrawTool::Eraser),
                 (&self.tool_highlight, DrawTool::Highlight),
+                (&self.tool_clone, DrawTool::Clone),
                 (&self.tool_line, DrawTool::Line),
                 (&self.tool_arrow, DrawTool::Arrow),
                 (&self.tool_rectangle, DrawTool::Rectangle),
                 (&self.tool_round_rect, DrawTool::RoundedRectangle),
                 (&self.tool_ellipse, DrawTool::Ellipse),
                 (&self.tool_text, DrawTool::Text),
+                (&self.tool_callout, DrawTool::Callout),
                 (&self.tool_bucket, DrawTool::Bucket),
+                (&self.tool_redact, DrawTool::Redact),
                 (&self.tool_picker, DrawTool::Picker),
+                (&self.tool_crop, DrawTool::Crop),
             ] {
                 if candidate == tool {
                     if !button.is_active() {
@@ -1166,6 +1373,10 @@ mod imp {
                 .iter()
                 .position(|candidate| candidate.eq_ignore_ascii_case(&family))
                 .unwrap_or(0) as u32;
+            let align = self.draw_canvas.text_align();
+            let (underline, strikethrough, drop_shadow) = self.draw_canvas.text_decorations();
+            let (outline_col, _) = self.draw_canvas.text_outline();
+            let (pill_col, _) = self.draw_canvas.text_pill_bg();
 
             self.syncing_text_controls.set(true);
             self.text_font_dropdown.set_selected(font_idx);
@@ -1173,6 +1384,22 @@ mod imp {
             self.text_bold_btn.set_active(bold);
             self.text_italic_btn.set_active(italic);
             self.text_wrap_btn.set_active(wrap);
+            match align {
+                TextAlign::Left => self.text_align_left_btn.set_active(true),
+                TextAlign::Center => self.text_align_center_btn.set_active(true),
+                TextAlign::Right => self.text_align_right_btn.set_active(true),
+            }
+            self.text_underline_btn.set_active(underline);
+            self.text_strikethrough_btn.set_active(strikethrough);
+            self.text_shadow_btn.set_active(drop_shadow);
+            self.text_outline_btn.set_active(outline_col.is_some());
+            if let Some(c) = outline_col {
+                self.text_outline_color.set_rgba(&c);
+            }
+            self.text_pill_btn.set_active(pill_col.is_some());
+            if let Some(c) = pill_col {
+                self.text_pill_color.set_rgba(&c);
+            }
             self.text_editor_view.set_wrap_mode(if wrap {
                 gtk::WrapMode::WordChar
             } else {
@@ -1192,6 +1419,30 @@ mod imp {
             let wrap = self.text_wrap_btn.is_active();
             self.draw_canvas
                 .set_active_text_style(family, font_size, bold, italic, wrap);
+
+            let align = if self.text_align_center_btn.is_active() {
+                TextAlign::Center
+            } else if self.text_align_right_btn.is_active() {
+                TextAlign::Right
+            } else {
+                TextAlign::Left
+            };
+            self.draw_canvas.set_text_align(align);
+            self.draw_canvas.set_text_decorations(
+                self.text_underline_btn.is_active(),
+                self.text_strikethrough_btn.is_active(),
+                self.text_shadow_btn.is_active(),
+            );
+            let outline = self
+                .text_outline_btn
+                .is_active()
+                .then(|| self.text_outline_color.rgba());
+            self.draw_canvas.set_text_outline(outline, 2.0);
+            let pill = self
+                .text_pill_btn
+                .is_active()
+                .then(|| self.text_pill_color.rgba());
+            self.draw_canvas.set_text_pill_bg(pill, 8.0);
         }
 
         fn commit_text_editor(&self) {
@@ -1281,6 +1532,44 @@ mod imp {
                 }
             ));
 
+            let text_color_dialog = gtk::ColorDialog::builder()
+                .with_alpha(true)
+                .title(gettext("Select Color"))
+                .build();
+            self.text_outline_color.set_dialog(&text_color_dialog);
+            self.text_outline_color
+                .set_rgba(&gdk::RGBA::new(0.0, 0.0, 0.0, 0.9));
+            self.text_pill_color.set_dialog(&text_color_dialog);
+            self.text_pill_color
+                .set_rgba(&gdk::RGBA::new(0.1, 0.1, 0.14, 0.82));
+
+            for btn in [
+                &self.text_align_left_btn,
+                &self.text_align_center_btn,
+                &self.text_align_right_btn,
+                &self.text_underline_btn,
+                &self.text_strikethrough_btn,
+                &self.text_shadow_btn,
+                &self.text_outline_btn,
+                &self.text_pill_btn,
+            ] {
+                btn.connect_toggled(glib::clone!(
+                    #[weak(rename_to = obj)]
+                    self.obj(),
+                    move |_| obj.imp().push_text_style()
+                ));
+            }
+            self.text_outline_color.connect_rgba_notify(glib::clone!(
+                #[weak(rename_to = obj)]
+                self.obj(),
+                move |_| obj.imp().push_text_style()
+            ));
+            self.text_pill_color.connect_rgba_notify(glib::clone!(
+                #[weak(rename_to = obj)]
+                self.obj(),
+                move |_| obj.imp().push_text_style()
+            ));
+
             self.text_apply_btn.connect_clicked(glib::clone!(
                 #[weak(rename_to = obj)]
                 self.obj(),
@@ -1352,14 +1641,18 @@ mod imp {
                 (self.tool_brush.clone(), DrawTool::Brush),
                 (self.tool_eraser.clone(), DrawTool::Eraser),
                 (self.tool_highlight.clone(), DrawTool::Highlight),
+                (self.tool_clone.clone(), DrawTool::Clone),
                 (self.tool_line.clone(), DrawTool::Line),
                 (self.tool_arrow.clone(), DrawTool::Arrow),
                 (self.tool_rectangle.clone(), DrawTool::Rectangle),
                 (self.tool_round_rect.clone(), DrawTool::RoundedRectangle),
                 (self.tool_ellipse.clone(), DrawTool::Ellipse),
                 (self.tool_text.clone(), DrawTool::Text),
+                (self.tool_callout.clone(), DrawTool::Callout),
                 (self.tool_bucket.clone(), DrawTool::Bucket),
+                (self.tool_redact.clone(), DrawTool::Redact),
                 (self.tool_picker.clone(), DrawTool::Picker),
+                (self.tool_crop.clone(), DrawTool::Crop),
             ];
 
             for (button, tool) in tools {
@@ -1394,6 +1687,8 @@ mod imp {
 
             self.setup_palette();
             self.setup_text_editor();
+            self.setup_context_bar();
+            self.setup_studio_controls();
             self.apply_color_selection(initial_color, false);
 
             let color_dialog = gtk::ColorDialog::builder()
@@ -1558,7 +1853,20 @@ mod imp {
             self.draw_fill.connect_toggled(glib::clone!(
                 #[weak(rename_to = obj)]
                 self.obj(),
-                move |button| obj.imp().draw_canvas.set_fill_shape(button.is_active())
+                move |button| {
+                    let imp = obj.imp();
+                    imp.draw_canvas.set_fill_shape(button.is_active());
+                    if !imp.syncing_context_controls.get() {
+                        imp.syncing_context_controls.set(true);
+                        let sel = match imp.draw_canvas.fill_mode() {
+                            FillMode::StrokeOnly => 0,
+                            FillMode::FillOnly => 1,
+                            FillMode::FillAndStroke => 2,
+                        };
+                        imp.shape_fill_mode_dropdown.set_selected(sel);
+                        imp.syncing_context_controls.set(false);
+                    }
+                }
             ));
             self.draw_undo.connect_clicked(glib::clone!(
                 #[weak(rename_to = obj)]
@@ -1616,6 +1924,7 @@ mod imp {
                 move |_| {
                     let imp = obj.imp();
                     if imp.draw_canvas.rotate_90(false) {
+                        imp.record_quarter_turn(false);
                         imp.update_draw_buttons();
                         imp.update_save_state(false);
                     }
@@ -1627,6 +1936,7 @@ mod imp {
                 move |_| {
                     let imp = obj.imp();
                     if imp.draw_canvas.rotate_90(true) {
+                        imp.record_quarter_turn(true);
                         imp.update_draw_buttons();
                         imp.update_save_state(false);
                     }
@@ -1695,8 +2005,46 @@ mod imp {
             let weak_obj = self.obj().downgrade();
             canvas.connect_local("changed", false, move |_| {
                 if let Some(obj) = weak_obj.upgrade() {
-                    obj.imp().update_draw_buttons();
-                    obj.imp().update_save_state(false);
+                    let imp = obj.imp();
+                    imp.update_draw_buttons();
+                    imp.update_save_state(false);
+                    if imp.studio_split_view.shows_sidebar()
+                        && imp.studio_stack.visible_child_name().as_deref() == Some("adjust")
+                        && let Some(panels) = imp.studio_panels.borrow().as_ref()
+                    {
+                        panels.refresh_histogram(&imp.draw_canvas);
+                    }
+                }
+                None
+            });
+
+            let weak_obj = self.obj().downgrade();
+            canvas.connect_local("layers-changed", false, move |_| {
+                if let Some(obj) = weak_obj.upgrade() {
+                    let imp = obj.imp();
+                    if let Some(panels) = imp.studio_panels.borrow().as_ref() {
+                        panels.refresh_layers(&imp.draw_canvas);
+                        panels.refresh_dimensions(&imp.draw_canvas);
+                        if imp.studio_split_view.shows_sidebar()
+                            && imp.studio_stack.visible_child_name().as_deref() == Some("adjust")
+                        {
+                            panels.refresh_histogram(&imp.draw_canvas);
+                        }
+                    }
+                    imp.update_draw_buttons();
+                }
+                None
+            });
+
+            let weak_obj = self.obj().downgrade();
+            canvas.connect_local("undo-redo-changed", false, move |_| {
+                if let Some(obj) = weak_obj.upgrade() {
+                    let imp = obj.imp();
+                    if let Some(panels) = imp.studio_panels.borrow().as_ref() {
+                        panels.sync_adjustments_from_canvas(&imp.draw_canvas);
+                        panels.refresh_dimensions(&imp.draw_canvas);
+                    }
+                    imp.update_draw_buttons();
                 }
                 None
             });
@@ -1856,6 +2204,514 @@ mod imp {
             }
         }
 
+        pub(super) fn record_quarter_turn(&self, clockwise: bool) {
+            let cur = self.quarter_turns.get();
+            let next = if clockwise { (cur + 1) % 4 } else { (cur + 3) % 4 };
+            self.quarter_turns.set(next);
+        }
+
+        pub(super) fn is_canvas_rotated_90_270(&self, cur_w: i32, cur_h: i32) -> bool {
+            if let Some((orig_w, orig_h)) = self.loaded_dimensions.get()
+                && orig_w != orig_h
+            {
+                if cur_w == orig_w && cur_h == orig_h {
+                    return false;
+                }
+                if cur_w == orig_h && cur_h == orig_w {
+                    return true;
+                }
+            }
+            self.quarter_turns.get() % 2 == 1
+        }
+
+        fn apply_crop_mode(&self) {
+            if let Err(err) = self.draw_canvas.apply_interactive_crop() {
+                self.obj().window_show_toast(
+                    &format!("{}: {err}", gettext("Crop failed")),
+                    adw::ToastPriority::Normal,
+                );
+            } else {
+                self.syncing_context_controls.set(true);
+                self.crop_straighten_scale.set_value(0.0);
+                self.crop_straighten_label.set_label("0.0°");
+                self.syncing_context_controls.set(false);
+                self.update_draw_buttons();
+                self.update_save_state(false);
+            }
+        }
+
+        fn cancel_crop_mode(&self) {
+            self.draw_canvas.cancel_interactive_crop();
+            self.syncing_context_controls.set(true);
+            self.crop_straighten_scale.set_value(0.0);
+            self.crop_straighten_label.set_label("0.0°");
+            self.syncing_context_controls.set(false);
+            self.update_draw_buttons();
+        }
+
+        fn setup_context_bar(&self) {
+            // Brush softness
+            self.brush_softness_scale
+                .set_value(self.draw_canvas.brush_softness() * 100.0);
+            self.brush_softness_label
+                .set_label(&format!("{:.0}%", self.draw_canvas.brush_softness() * 100.0));
+            self.brush_softness_scale.connect_value_changed(glib::clone!(
+                #[weak(rename_to = obj)]
+                self.obj(),
+                move |sc| {
+                    let imp = obj.imp();
+                    let val = sc.value().round().clamp(0.0, 100.0);
+                    imp.brush_softness_label.set_label(&format!("{val:.0}%"));
+                    if !imp.syncing_context_controls.get() {
+                        imp.draw_canvas.set_brush_softness(val / 100.0);
+                    }
+                }
+            ));
+
+            // Shapes: StrokeStyle, FillMode, Fill Color, Polygon sides
+            let stroke_model =
+                gtk::StringList::new(&[&gettext("Solid"), &gettext("Dashed"), &gettext("Dotted")]);
+            self.shape_stroke_style_dropdown.set_model(Some(&stroke_model));
+            self.shape_stroke_style_dropdown.connect_selected_notify(glib::clone!(
+                #[weak(rename_to = obj)]
+                self.obj(),
+                move |dd| {
+                    let style = match dd.selected() {
+                        1 => StrokeStyle::Dashed,
+                        2 => StrokeStyle::Dotted,
+                        _ => StrokeStyle::Solid,
+                    };
+                    obj.imp().draw_canvas.set_stroke_style(style);
+                }
+            ));
+
+            let fill_model = gtk::StringList::new(&[
+                &gettext("Stroke"),
+                &gettext("Fill"),
+                &gettext("Both"),
+            ]);
+            self.shape_fill_mode_dropdown.set_model(Some(&fill_model));
+            self.shape_fill_mode_dropdown.connect_selected_notify(glib::clone!(
+                #[weak(rename_to = obj)]
+                self.obj(),
+                move |dd| {
+                    let imp = obj.imp();
+                    if imp.syncing_context_controls.get() {
+                        return;
+                    }
+                    let mode = match dd.selected() {
+                        1 => FillMode::FillOnly,
+                        2 => FillMode::FillAndStroke,
+                        _ => FillMode::StrokeOnly,
+                    };
+                    imp.draw_canvas.set_fill_mode(mode);
+                    imp.syncing_context_controls.set(true);
+                    imp.draw_fill.set_active(mode != FillMode::StrokeOnly);
+                    imp.syncing_context_controls.set(false);
+                }
+            ));
+
+            let fill_dialog = gtk::ColorDialog::builder()
+                .with_alpha(true)
+                .title(gettext("Shape Fill Color"))
+                .build();
+            self.shape_fill_color.set_dialog(&fill_dialog);
+            self.shape_fill_color.set_rgba(&self.draw_canvas.fill_color());
+            self.shape_fill_color.connect_rgba_notify(glib::clone!(
+                #[weak(rename_to = obj)]
+                self.obj(),
+                move |btn| {
+                    obj.imp().draw_canvas.set_fill_color(btn.rgba());
+                }
+            ));
+
+            self.shape_polygon_sides_spin.connect_value_changed(glib::clone!(
+                #[weak(rename_to = obj)]
+                self.obj(),
+                move |sp| {
+                    obj.imp()
+                        .draw_canvas
+                        .set_polygon_sides(sp.value().round().clamp(3.0, 12.0) as u8);
+                }
+            ));
+
+            self.shape_insert_polygon_btn.connect_clicked(glib::clone!(
+                #[weak(rename_to = obj)]
+                self.obj(),
+                move |_| {
+                    let imp = obj.imp();
+                    let Some((w, h)) = imp.draw_canvas.canvas_dimensions() else {
+                        return;
+                    };
+                    let center = (w as f64 * 0.5, h as f64 * 0.5);
+                    let radius = (w.min(h) as f64 * 0.22).max(16.0);
+                    if imp.draw_canvas.paint_regular_polygon(center, radius, 0.0) {
+                        imp.update_draw_buttons();
+                        imp.update_save_state(false);
+                    }
+                }
+            ));
+
+            // Bucket tolerance & global
+            self.bucket_tolerance_scale
+                .set_value(self.draw_canvas.bucket_tolerance() as f64);
+            self.bucket_tolerance_label
+                .set_label(&self.draw_canvas.bucket_tolerance().to_string());
+            self.bucket_tolerance_scale.connect_value_changed(glib::clone!(
+                #[weak(rename_to = obj)]
+                self.obj(),
+                move |sc| {
+                    let imp = obj.imp();
+                    let val = sc.value().round().clamp(0.0, 100.0) as u8;
+                    imp.bucket_tolerance_label.set_label(&val.to_string());
+                    imp.draw_canvas.set_bucket_tolerance(val);
+                }
+            ));
+            self.bucket_global_switch.connect_active_notify(glib::clone!(
+                #[weak(rename_to = obj)]
+                self.obj(),
+                move |sw| {
+                    obj.imp().draw_canvas.set_bucket_global(sw.is_active());
+                }
+            ));
+
+            // Redact mode
+            let redact_model =
+                gtk::StringList::new(&[&gettext("Pixelate"), &gettext("Solid Black")]);
+            self.redact_mode_dropdown.set_model(Some(&redact_model));
+            self.redact_mode_dropdown.connect_selected_notify(glib::clone!(
+                #[weak(rename_to = obj)]
+                self.obj(),
+                move |dd| {
+                    let mode = if dd.selected() == 1 {
+                        RedactMode::SolidBlack
+                    } else {
+                        RedactMode::Pixelate
+                    };
+                    obj.imp().draw_canvas.set_redact_mode(mode);
+                }
+            ));
+
+            // Callout caption & apply/cancel
+            self.callout_caption_entry.connect_changed(glib::clone!(
+                #[weak(rename_to = obj)]
+                self.obj(),
+                move |entry| {
+                    obj.imp()
+                        .draw_canvas
+                        .set_active_callout_caption(&entry.text());
+                }
+            ));
+            self.callout_apply_btn.connect_clicked(glib::clone!(
+                #[weak(rename_to = obj)]
+                self.obj(),
+                move |_| {
+                    let imp = obj.imp();
+                    if imp.draw_canvas.commit_active_callout() {
+                        imp.callout_caption_entry.set_text("");
+                        imp.update_draw_buttons();
+                        imp.update_save_state(false);
+                    }
+                }
+            ));
+            self.callout_cancel_btn.connect_clicked(glib::clone!(
+                #[weak(rename_to = obj)]
+                self.obj(),
+                move |_| {
+                    let imp = obj.imp();
+                    imp.draw_canvas.cancel_active_callout();
+                    imp.callout_caption_entry.set_text("");
+                    imp.update_draw_buttons();
+                }
+            ));
+
+            // Interactive Crop bar
+            let aspect_names: Vec<String> = CROP_ASPECTS.iter().map(|(s, _)| gettext(*s)).collect();
+            let aspect_refs: Vec<&str> = aspect_names.iter().map(String::as_str).collect();
+            self.crop_aspect_dropdown
+                .set_model(Some(&gtk::StringList::new(&aspect_refs)));
+            self.crop_aspect_dropdown.connect_selected_notify(glib::clone!(
+                #[weak(rename_to = obj)]
+                self.obj(),
+                move |dd| {
+                    if let Some(&(_, aspect)) = CROP_ASPECTS.get(dd.selected() as usize) {
+                        obj.imp().draw_canvas.set_crop_aspect(aspect);
+                    }
+                }
+            ));
+            self.crop_straighten_scale.connect_value_changed(glib::clone!(
+                #[weak(rename_to = obj)]
+                self.obj(),
+                move |sc| {
+                    let imp = obj.imp();
+                    let deg = sc.value().clamp(-45.0, 45.0);
+                    imp.crop_straighten_label.set_label(&format!("{deg:+.1}°"));
+                    if !imp.syncing_context_controls.get() {
+                        imp.draw_canvas.set_straighten_deg(deg);
+                    }
+                }
+            ));
+            self.crop_auto_inscribe_switch.connect_active_notify(glib::clone!(
+                #[weak(rename_to = obj)]
+                self.obj(),
+                move |sw| {
+                    obj.imp().draw_canvas.set_crop_auto_inscribe(sw.is_active());
+                }
+            ));
+            self.crop_apply_btn.connect_clicked(glib::clone!(
+                #[weak(rename_to = obj)]
+                self.obj(),
+                move |_| obj.imp().apply_crop_mode()
+            ));
+            self.crop_cancel_btn.connect_clicked(glib::clone!(
+                #[weak(rename_to = obj)]
+                self.obj(),
+                move |_| obj.imp().cancel_crop_mode()
+            ));
+        }
+
+        fn setup_studio_controls(&self) {
+            // Build Studio Side Panels inside studio_stack
+            let panels = panels::StudioPanels::build(&self.obj(), &self.studio_stack, &self.draw_canvas);
+            *self.studio_panels.borrow_mut() = Some(panels);
+
+            let open_or_toggle_tab = |btn: &gtk::ToggleButton, page: &'static str, title: String| {
+                btn.connect_toggled(glib::clone!(
+                    #[weak(rename_to = obj)]
+                    self.obj(),
+                    move |button| {
+                        let imp = obj.imp();
+                        if imp.syncing_studio_tabs.get() {
+                            return;
+                        }
+                        if button.is_active() {
+                            imp.studio_stack.set_visible_child_name(page);
+                            imp.studio_sidebar_title.set_label(&title);
+                            imp.studio_split_view.set_show_sidebar(true);
+                            imp.refresh_visible_studio_panel();
+                        } else if imp.studio_split_view.shows_sidebar()
+                            && imp.studio_stack.visible_child_name().as_deref() == Some(page)
+                        {
+                            imp.studio_split_view.set_show_sidebar(false);
+                        }
+                        imp.sync_studio_tab_buttons();
+                    }
+                ));
+            };
+
+            open_or_toggle_tab(&self.studio_adjust_btn, "adjust", gettext("Adjustments"));
+            open_or_toggle_tab(&self.studio_layers_btn, "layers", gettext("Layers"));
+            open_or_toggle_tab(&self.studio_layout_btn, "layout", gettext("Layout Studio"));
+
+            self.studio_sidebar_toggle.connect_toggled(glib::clone!(
+                #[weak(rename_to = obj)]
+                self.obj(),
+                move |btn| {
+                    let imp = obj.imp();
+                    if imp.syncing_studio_tabs.get() {
+                        return;
+                    }
+                    let show = btn.is_active();
+                    imp.studio_split_view.set_show_sidebar(show);
+                    if show {
+                        imp.refresh_visible_studio_panel();
+                    }
+                    imp.sync_studio_tab_buttons();
+                }
+            ));
+
+            self.studio_sidebar_close_btn.connect_clicked(glib::clone!(
+                #[weak(rename_to = obj)]
+                self.obj(),
+                move |_| {
+                    let imp = obj.imp();
+                    imp.studio_split_view.set_show_sidebar(false);
+                    imp.sync_studio_tab_buttons();
+                }
+            ));
+
+            self.studio_split_view.connect_show_sidebar_notify(glib::clone!(
+                #[weak(rename_to = obj)]
+                self.obj(),
+                move |_| obj.imp().sync_studio_tab_buttons()
+            ));
+
+            // Compare mode menu
+            for (btn, mode) in [
+                (&self.compare_none_btn, CompareMode::None),
+                (&self.compare_vsplit_btn, CompareMode::VerticalSplit),
+                (&self.compare_hsplit_btn, CompareMode::HorizontalSplit),
+                (&self.compare_hold_btn, CompareMode::HoldOriginal),
+            ] {
+                btn.connect_toggled(glib::clone!(
+                    #[weak(rename_to = obj)]
+                    self.obj(),
+                    move |b| {
+                        if !b.is_active() {
+                            return;
+                        }
+                        let imp = obj.imp();
+                        imp.draw_canvas.set_compare_mode(mode);
+                        if mode == CompareMode::None {
+                            imp.compare_menu_btn.remove_css_class("accent");
+                        } else {
+                            imp.compare_menu_btn.add_css_class("accent");
+                        }
+                    }
+                ));
+            }
+
+            // Guides menu synced with `edit-grid-enabled` GSetting (when LpApplication exists)
+            let initial_grid = gio::Application::default()
+                .and_downcast::<crate::LpApplication>()
+                .is_some_and(|app| app.edit_grid_enabled());
+            if initial_grid {
+                self.guide_thirds_btn.set_active(true);
+                self.draw_canvas.set_guide_overlay(GuideOverlay::RuleOfThirds);
+                self.guides_menu_btn.add_css_class("accent");
+            }
+
+            for (btn, guide) in [
+                (&self.guide_none_btn, GuideOverlay::None),
+                (&self.guide_thirds_btn, GuideOverlay::RuleOfThirds),
+                (&self.guide_golden_btn, GuideOverlay::GoldenRatio),
+                (&self.guide_grid_btn, GuideOverlay::Grid),
+                (&self.guide_cross_btn, GuideOverlay::CenterCross),
+            ] {
+                btn.connect_toggled(glib::clone!(
+                    #[weak(rename_to = obj)]
+                    self.obj(),
+                    move |b| {
+                        if !b.is_active() {
+                            return;
+                        }
+                        let imp = obj.imp();
+                        imp.draw_canvas.set_guide_overlay(guide);
+                        let enabled = guide != GuideOverlay::None;
+                        if enabled {
+                            imp.guides_menu_btn.add_css_class("accent");
+                        } else {
+                            imp.guides_menu_btn.remove_css_class("accent");
+                        }
+                        if let Some(app) =
+                            gio::Application::default().and_downcast::<crate::LpApplication>()
+                        {
+                            app.set_edit_grid_enabled(enabled);
+                        }
+                    }
+                ));
+            }
+
+            self.guide_grid_spacing_spin.connect_value_changed(glib::clone!(
+                #[weak(rename_to = obj)]
+                self.obj(),
+                move |sp| {
+                    obj.imp()
+                        .draw_canvas
+                        .set_grid_spacing(sp.value().round() as i32);
+                }
+            ));
+
+            // Export Quality controls synced with GSettings (safe fallback when no app)
+            let (init_jpeg, init_png) = gio::Application::default()
+                .and_downcast::<crate::LpApplication>()
+                .map_or((92, 6), |app| {
+                    (
+                        app.export_jpeg_quality().clamp(10, 100),
+                        app.export_png_compression().clamp(0, 9),
+                    )
+                });
+            self.export_jpeg_quality.set(init_jpeg);
+            self.export_png_compression.set(init_png);
+            self.syncing_export_controls.set(true);
+            self.export_jpeg_quality_scale.set_value(init_jpeg as f64);
+            self.export_jpeg_quality_label
+                .set_label(&format!("{init_jpeg}%"));
+            self.export_png_compression_scale.set_value(init_png as f64);
+            self.export_png_compression_label
+                .set_label(&init_png.to_string());
+            self.syncing_export_controls.set(false);
+
+            self.export_jpeg_quality_scale.connect_value_changed(glib::clone!(
+                #[weak(rename_to = obj)]
+                self.obj(),
+                move |sc| {
+                    let imp = obj.imp();
+                    let val = sc.value().round().clamp(10.0, 100.0) as i32;
+                    imp.export_jpeg_quality.set(val);
+                    imp.export_jpeg_quality_label.set_label(&format!("{val}%"));
+                    if !imp.syncing_export_controls.get()
+                        && let Some(app) =
+                            gio::Application::default().and_downcast::<crate::LpApplication>()
+                    {
+                        app.set_export_jpeg_quality(val);
+                    }
+                }
+            ));
+
+            self.export_png_compression_scale.connect_value_changed(glib::clone!(
+                #[weak(rename_to = obj)]
+                self.obj(),
+                move |sc| {
+                    let imp = obj.imp();
+                    let val = sc.value().round().clamp(0.0, 9.0) as i32;
+                    imp.export_png_compression.set(val);
+                    imp.export_png_compression_label.set_label(&val.to_string());
+                    if !imp.syncing_export_controls.get()
+                        && let Some(app) =
+                            gio::Application::default().and_downcast::<crate::LpApplication>()
+                    {
+                        app.set_export_png_compression(val);
+                    }
+                }
+            ));
+        }
+
+        fn sync_studio_tab_buttons(&self) {
+            self.syncing_studio_tabs.set(true);
+            let shown = self.studio_split_view.shows_sidebar();
+            let page = self.studio_stack.visible_child_name();
+            self.studio_sidebar_toggle.set_active(shown);
+            self.studio_adjust_btn
+                .set_active(shown && page.as_deref() == Some("adjust"));
+            self.studio_layers_btn
+                .set_active(shown && page.as_deref() == Some("layers"));
+            self.studio_layout_btn
+                .set_active(shown && page.as_deref() == Some("layout"));
+            self.syncing_studio_tabs.set(false);
+        }
+
+        fn refresh_visible_studio_panel(&self) {
+            if let Some(panels) = self.studio_panels.borrow().as_ref() {
+                match self.studio_stack.visible_child_name().as_deref() {
+                    Some("layers") => panels.refresh_layers(&self.draw_canvas),
+                    Some("layout") => panels.refresh_dimensions(&self.draw_canvas),
+                    _ => panels.refresh_histogram(&self.draw_canvas),
+                }
+            }
+        }
+
+        async fn resolve_icc_profile_bytes(&self, cancellable: &gio::Cancellable) -> Option<Vec<u8>> {
+            if self.icc_profile_probed.get() {
+                return self.cached_icc_profile.borrow().clone();
+            }
+            self.icc_profile_probed.set(true);
+
+            let orig_file = self.obj().original_image().file()?;
+            let mut loader = glycin::Loader::new(orig_file);
+            loader.accepted_memory_formats(glycin::MemoryFormatSelection::B8g8r8a8Premultiplied);
+            loader.cancellable(cancellable.clone());
+            let Ok(mut image) = loader.load().await else {
+                return None;
+            };
+            let Ok(frame) = image.next_frame().await else {
+                return None;
+            };
+            let bytes = frame.details().color_icc_profile().map(|b| b.to_vec());
+            *self.cached_icc_profile.borrow_mut() = bytes.clone();
+            bytes
+        }
+
         /// The editor now always opens in drawing mode. Cropping is folded into
         /// the drawing canvas, so there is no mode switch left to drive.
         fn start_drawing(&self) {
@@ -1902,6 +2758,17 @@ mod imp {
                     if imp.load_cancellable.borrow().as_ref() == Some(&cancellable) {
                         let _ = imp.load_cancellable.take();
                         imp.draw_loading.set(false);
+                        imp.loaded_dimensions.set(imp.draw_canvas.canvas_dimensions());
+                        imp.quarter_turns.set(0);
+                        if let Some(panels) = imp.studio_panels.borrow().as_ref() {
+                            panels.refresh_layers(&imp.draw_canvas);
+                            panels.refresh_dimensions(&imp.draw_canvas);
+                            if imp.studio_split_view.shows_sidebar()
+                                && imp.studio_stack.visible_child_name().as_deref() == Some("adjust")
+                            {
+                                panels.refresh_histogram(&imp.draw_canvas);
+                            }
+                        }
                         imp.update_draw_buttons();
                     }
                 }
@@ -1921,17 +2788,53 @@ mod imp {
                 &self.tool_brush,
                 &self.tool_eraser,
                 &self.tool_highlight,
+                &self.tool_clone,
                 &self.tool_line,
                 &self.tool_arrow,
                 &self.tool_rectangle,
                 &self.tool_round_rect,
                 &self.tool_ellipse,
                 &self.tool_text,
+                &self.tool_callout,
                 &self.tool_bucket,
+                &self.tool_redact,
                 &self.tool_picker,
+                &self.tool_crop,
             ] {
                 button.set_sensitive(has_image && !busy);
             }
+
+            let context_page = match tool {
+                DrawTool::Brush => Some("brush"),
+                DrawTool::Line
+                | DrawTool::Arrow
+                | DrawTool::Rectangle
+                | DrawTool::RoundedRectangle
+                | DrawTool::Ellipse => Some("shape"),
+                DrawTool::Bucket => Some("bucket"),
+                DrawTool::Redact => Some("redact"),
+                DrawTool::Clone => Some("clone"),
+                DrawTool::Callout => Some("callout"),
+                DrawTool::Crop => Some("crop"),
+                _ => None,
+            };
+            if let Some(page) = context_page {
+                self.context_bar_stack.set_visible_child_name(page);
+                self.context_bar_revealer.set_reveal_child(has_image);
+                if page == "shape" {
+                    self.shape_fill_options_box.set_visible(matches!(
+                        tool,
+                        DrawTool::Rectangle | DrawTool::RoundedRectangle | DrawTool::Ellipse
+                    ));
+                }
+            } else {
+                self.context_bar_revealer.set_reveal_child(false);
+            }
+            if let Some(panels) = self.studio_panels.borrow().as_ref() {
+                panels.set_sensitive_busy(has_image, busy);
+            }
+            self.compare_menu_btn
+                .set_sensitive(has_image && !busy && self.draw_canvas.has_original_surface());
 
             self.draw_undo.set_sensitive(!busy && self.draw_canvas.can_undo());
             self.draw_redo.set_sensitive(!busy && self.draw_canvas.can_redo());
@@ -2080,10 +2983,43 @@ mod imp {
             };
             creator.cancellable(cancellable.clone());
 
+            let jpeg_quality = self.export_jpeg_quality.get().clamp(10, 100) as u8;
+            let png_comp_level = self.export_png_compression.get().clamp(0, 9);
+            let glycin_compression = ((png_comp_level * 100) / 9).clamp(0, 100) as u8;
+            let _ = creator.set_encoding_quality(jpeg_quality);
+            let _ = creator.set_encoding_compression(glycin_compression);
+
+            let icc_profile_bytes = self.resolve_icc_profile_bytes(&cancellable).await;
+            if cancellable.is_cancelled() {
+                tracing::debug!("Saving image canceled");
+                self.set_saving_status(None);
+                return false;
+            }
+
             let (pixel_density, key_value) = {
                 let orig_img = obj.original_image();
                 let metadata = orig_img.metadata();
-                let pixel_density = metadata.pixel_density();
+                let pixel_density = metadata.pixel_density().and_then(|pd| {
+                    let dpi = pd.dpi();
+                    let x = dpi.x().value();
+                    let y = dpi.y().value();
+                    if !x.is_finite() || !y.is_finite() || x <= 0.0 || y <= 0.0 {
+                        return None;
+                    }
+                    let oriented = if matches!(
+                        metadata.orientation().rotate(),
+                        Rotation::_90 | Rotation::_270
+                    ) {
+                        PixelDensity::new(pd.y(), pd.x())
+                    } else {
+                        pd
+                    };
+                    if self.is_canvas_rotated_90_270(width, height) {
+                        Some(PixelDensity::new(oriented.y(), oriented.x()))
+                    } else {
+                        Some(oriented)
+                    }
+                });
                 let mut kv = BTreeMap::new();
                 if let Some(v) = metadata.creator() {
                     kv.insert("Author".to_string(), v);
@@ -2132,6 +3068,9 @@ mod imp {
 
             if let Some(density) = pixel_density {
                 let _ = new_frame.set_pixel_density(Some(density));
+            }
+            if let Some(icc_bytes) = icc_profile_bytes {
+                let _ = new_frame.set_color_icc_profile(Some(icc_bytes));
             }
 
             let encoded = match creator.create().await {
@@ -2194,6 +3133,8 @@ mod imp {
             self.save.popdown();
             self.draw_filters.popdown();
             self.palette_menu_btn.popdown();
+            self.compare_menu_btn.popdown();
+            self.guides_menu_btn.popdown();
 
             if let Some(cancellable) = self.save_cancellable.replace(None) {
                 cancellable.cancel();
@@ -2639,7 +3580,7 @@ impl LpEditWindow {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -2675,5 +3616,112 @@ mod tests {
         assert_eq!(&rgb[0..3], &[40, 20, 10]);
         assert_eq!(&rgb[3..6], &[255, 255, 255]);
         assert_eq!(&rgb[6..9], &[255, 159, 191]);
+    }
+
+    #[test]
+    fn edit_css_has_no_forbidden_properties() {
+        let css = include_str!("../../data/resources/edit.css");
+        assert!(!css.contains("max-width"), "edit.css must not use max-width");
+        assert!(!css.contains("max-height"), "edit.css must not use max-height");
+    }
+
+    /// Runs live GTK4 CSS parsing and `LpEditWindow` widget/panel tests on the
+    /// single GTK main test thread (required because GTK4 aborts if initialized
+    /// on multiple worker threads under `cargo test`).
+    pub(crate) fn run_live_edit_window_tests() {
+        let css = include_str!("../../data/resources/edit.css");
+        let errors: std::rc::Rc<RefCell<Vec<String>>> = std::rc::Rc::new(RefCell::new(Vec::new()));
+        let errors_c = errors.clone();
+        let provider = gtk::CssProvider::new();
+        provider.connect_parsing_error(move |_, section, error| {
+            errors_c
+                .borrow_mut()
+                .push(format!("{:?}: {error}", section.start_location()));
+        });
+        provider.load_from_string(css);
+        assert!(errors.borrow().is_empty(), "CSS errors: {:?}", *errors.borrow());
+
+        crate::widgets::LpWindow::ensure_type();
+        let image = LpImage::new_still();
+        let edit_win = LpEditWindow::new(image);
+        let gtk_win = gtk::Window::new();
+        gtk_win.set_default_size(1100, 720);
+        gtk_win.set_child(Some(&edit_win));
+        gtk_win.present();
+
+        let imp = edit_win.imp();
+
+        let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 120, 80).unwrap();
+        assert!(imp.draw_canvas.load_surface(surf));
+        imp.loaded_dimensions.set(imp.draw_canvas.canvas_dimensions());
+        imp.update_draw_buttons();
+
+        let ctx = glib::MainContext::default();
+        while ctx.pending() {
+            ctx.iteration(false);
+        }
+
+        // Check tool toggles including Crop, Redact, Clone, Callout
+        for tool in [
+            DrawTool::Crop,
+            DrawTool::Redact,
+            DrawTool::Clone,
+            DrawTool::Callout,
+            DrawTool::Brush,
+            DrawTool::Bucket,
+            DrawTool::Rectangle,
+        ] {
+            imp.draw_canvas.set_tool(tool);
+            imp.sync_tool_buttons(tool);
+            assert_eq!(imp.draw_canvas.tool(), tool);
+        }
+
+        // Check studio sidebar tabs
+        imp.studio_layers_btn.set_active(true);
+        assert!(imp.studio_split_view.shows_sidebar());
+        assert_eq!(
+            imp.studio_stack.visible_child_name().as_deref(),
+            Some("layers")
+        );
+        imp.studio_layout_btn.set_active(true);
+        assert_eq!(
+            imp.studio_stack.visible_child_name().as_deref(),
+            Some("layout")
+        );
+        imp.studio_adjust_btn.set_active(true);
+        assert_eq!(
+            imp.studio_stack.visible_child_name().as_deref(),
+            Some("adjust")
+        );
+        imp.studio_sidebar_toggle.set_active(false);
+        assert!(!imp.studio_split_view.shows_sidebar());
+
+        // Check Compare & Guides
+        imp.compare_vsplit_btn.set_active(true);
+        assert_eq!(imp.draw_canvas.compare_mode(), CompareMode::VerticalSplit);
+        imp.guide_golden_btn.set_active(true);
+        assert_eq!(imp.draw_canvas.guide_overlay(), GuideOverlay::GoldenRatio);
+
+        // Check DPI swap helper on 90°/270° rotation
+        assert!(!imp.is_canvas_rotated_90_270(120, 80));
+        imp.record_quarter_turn(true);
+        assert!(imp.is_canvas_rotated_90_270(80, 120));
+        imp.record_quarter_turn(true);
+        assert!(!imp.is_canvas_rotated_90_270(120, 80));
+
+        // Check Layers & Resize via canvas APIs while panels are wired
+        assert!(imp.draw_canvas.add_empty_layer(Some("Overlay".to_string())));
+        assert_eq!(imp.draw_canvas.layer_count(), 2);
+        assert!(imp.draw_canvas.flatten_layers());
+        assert_eq!(imp.draw_canvas.layer_count(), 1);
+        assert!(imp.draw_canvas.resize_image(60, 40).is_ok());
+
+        while ctx.pending() {
+            ctx.iteration(false);
+        }
+        gtk_win.close();
+        while ctx.pending() {
+            ctx.iteration(false);
+        }
     }
 }

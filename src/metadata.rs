@@ -426,85 +426,101 @@ impl Metadata {
         self.metadata.software()
     }
 
+    fn valid_gps_coords(lat: f64, lon: f64) -> bool {
+        lat.is_finite()
+            && lon.is_finite()
+            && (-90.0..=90.0).contains(&lat)
+            && (-180.0..=180.0).contains(&lon)
+    }
+
     pub fn gps_location(&self) -> Option<gufo::common::geography::Location> {
-        self.metadata.gps_location().filter(|location| {
-            let lat = location.lat.0;
-            let lon = location.lon.0;
-            lat.is_finite()
-                && lon.is_finite()
-                && (-90.0..=90.0).contains(&lat)
-                && (-180.0..=180.0).contains(&lon)
-        })
+        self.metadata
+            .gps_location()
+            .filter(|location| Self::valid_gps_coords(location.lat.0, location.lon.0))
+    }
+
+    /// Returns validated `(latitude, longitude)` coordinates as a `Send`-safe tuple.
+    pub fn gps_location_coords(&self) -> Option<(f64, f64)> {
+        self.gps_location()
+            .map(|location| (location.lat.0, location.lon.0))
+    }
+
+    /// Formats GPS coordinates as localized degrees/minutes/seconds text.
+    pub fn format_gps_location(location: &gufo::common::geography::Location) -> String {
+        let (lat_ref, (lat_deg, lat_min, lat_sec)) = location.lat_ref_deg_min_sec();
+
+        let lat_ref = match lat_ref {
+            gufo::common::geography::LatRef::North => {
+                // Translators: short for "north" in GPS coordinate
+                gettext("N")
+            }
+            gufo::common::geography::LatRef::South => {
+                // Translators: short for "south" in GPS coordinate
+                gettext("S")
+            }
+        };
+
+        let (lon_ref, (lon_deg, lon_min, lon_sec)) = location.lon_ref_deg_min_sec();
+
+        let lon_ref = match lon_ref {
+            gufo::common::geography::LonRef::East => {
+                // Translators: short for "east" in GPS coordinate
+                gettext("E")
+            }
+            gufo::common::geography::LonRef::West => {
+                // Translators: short for "west" in GPS coordinate
+                gettext("W")
+            }
+        };
+
+        let lat = format!("{lat_deg}° {lat_min}′ {lat_sec:05.2}″ {lat_ref}");
+        let lon = format!("{lon_deg}° {lon_min}′ {lon_sec:05.2}″ {lon_ref}");
+        format!("{lat}\n{lon}")
     }
 
     pub fn gps_location_display(&self) -> Option<String> {
-        if let Some(location) = self.gps_location() {
-            let (lat_ref, (lat_deg, lat_min, lat_sec)) = location.lat_ref_deg_min_sec();
+        self.gps_location()
+            .as_ref()
+            .map(Self::format_gps_location)
+    }
 
-            let lat_ref = match lat_ref {
-                gufo::common::geography::LatRef::North => {
-                    // Translators: short for "north" in GPS coordinate
-                    gettext("N")
-                }
-                gufo::common::geography::LatRef::South => {
-                    // Translators: short for "south" in GPS coordinate
-                    gettext("S")
-                }
-            };
-
-            let (lon_ref, (lon_deg, lon_min, lon_sec)) = location.lon_ref_deg_min_sec();
-
-            let lon_ref = match lon_ref {
-                gufo::common::geography::LonRef::East => {
-                    // Translators: short for "east" in GPS coordinate
-                    gettext("E")
-                }
-                gufo::common::geography::LonRef::West => {
-                    // Translators: short for "west" in GPS coordinate
-                    gettext("W")
-                }
-            };
-
-            let lat = format!("{lat_deg}° {lat_min}′ {lat_sec:05.2}″ {lat_ref}");
-            let lon = format!("{lon_deg}° {lon_min}′ {lon_sec:05.2}″ {lon_ref}");
-            Some(format!("{lat}\n{lon}"))
-        } else {
-            None
+    /// Resolves `"City, Country"` for validated `(lat, lon)` coordinates, falling
+    /// back to formatted DMS coordinates.
+    ///
+    /// Thread safety: operates solely on `Send`-safe `f64` inputs without
+    /// accessing or mutating UI state, so callers can safely invoke it inside
+    /// `gio::spawn_blocking`.
+    pub fn gps_location_place_from_coords(lat: f64, lon: f64) -> Option<String> {
+        if !Self::valid_gps_coords(lat, lon) {
+            return None;
         }
+
+        if let Some(world) = libgweather::Location::world() {
+            let nearest_city = world.find_nearest_city(lat, lon);
+            let location_exact = libgweather::Location::new_detached("", None, lat, lon);
+
+            // do not use city if more than 15 km away
+            if nearest_city.distance(&location_exact) < 15.
+                && let (Some(city), Some(country)) =
+                    (nearest_city.city_name(), nearest_city.country_name())
+            {
+                return Some(format!("{city}, {country}"));
+            }
+        }
+
+        let location = gufo::common::geography::Location::new_from_coord(
+            gufo::common::geography::Coord(lat),
+            gufo::common::geography::Coord(lon),
+        );
+        Some(Self::format_gps_location(&location))
     }
 
     /// Outputs location as "City, County" if possible
     ///
     /// Falls back to coordinates
     pub fn gps_location_place(&self) -> Option<String> {
-        if let Some(location) = self.gps_location() {
-            let lat = location.lat.0;
-            let lon = location.lon.0;
-            if !lat.is_finite()
-                || !lon.is_finite()
-                || !(-90.0..=90.0).contains(&lat)
-                || !(-180.0..=180.0).contains(&lon)
-            {
-                return None;
-            }
-
-            if let Some(world) = libgweather::Location::world() {
-                let nearest_city = world.find_nearest_city(lat, lon);
-                let location_exact = libgweather::Location::new_detached("", None, lat, lon);
-
-                // do not use city if more than 15 km away
-                if nearest_city.distance(&location_exact) < 15.
-                    && let (Some(city), Some(country)) =
-                        (nearest_city.city_name(), nearest_city.country_name())
-                {
-                    return Some(format!("{city}, {country}"));
-                }
-            }
-
-            self.gps_location_display()
-        } else {
-            None
-        }
+        let (lat, lon) = self.gps_location_coords()?;
+        Self::gps_location_place_from_coords(lat, lon)
     }
 
     pub fn pixel_density(&self) -> Option<physical_dimension::PixelDensity> {
@@ -658,5 +674,12 @@ mod tests {
         let desc = meta.cicp_description().expect("HLG CICP description");
         assert!(desc.contains("HLG"), "got: {desc}");
         assert!(!desc.ends_with(", "), "trailing comma in: {desc}");
+    }
+
+    #[test]
+    fn gps_location_place_from_coords_rejects_invalid_coordinates() {
+        assert_eq!(Metadata::gps_location_place_from_coords(f64::NAN, 0.0), None);
+        assert_eq!(Metadata::gps_location_place_from_coords(91.0, 0.0), None);
+        assert_eq!(Metadata::gps_location_place_from_coords(0.0, -181.0), None);
     }
 }

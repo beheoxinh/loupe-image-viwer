@@ -19,6 +19,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use std::cell::{Cell, OnceCell, RefCell};
+use std::sync::Mutex;
 
 use adw::prelude::*;
 use adw::subclass::prelude::*;
@@ -35,6 +36,7 @@ use crate::util::{self};
 use crate::widgets::image::LpImage;
 
 const FALLBACK: &str = "–";
+static LIBGWEATHER_LOCK: Mutex<()> = Mutex::new(());
 
 mod imp {
     use super::*;
@@ -423,7 +425,9 @@ mod imp {
                 Self::update_row(&self.uri, Some(file.uri()));
             }
 
-            let has_gps = metadata.gps_location().is_some();
+            let gps_location = metadata.gps_location();
+            let gps_display = metadata.gps_location_display();
+            let has_gps = gps_location.is_some();
             obj.action_set_enabled("properties.copy-location", has_gps);
             obj.action_set_enabled("properties.open-location", has_gps);
 
@@ -455,7 +459,7 @@ mod imp {
             let cicp = metadata.cicp_description();
 
             let has_details = [
-                Self::update_row(&self.location, metadata.gps_location_place()),
+                Self::update_row(&self.location, gps_display.as_deref()),
                 Self::update_row(&self.originally_created, metadata.originally_created()),
                 Self::update_row(&self.creator, metadata.creator()),
                 Self::update_row(&self.rights, metadata.rights()),
@@ -473,6 +477,68 @@ mod imp {
             .iter()
             .any(|x| *x);
             self.details.set_visible(has_details);
+
+            if let Some(loc) = gps_location {
+                let lat = loc.lat.0;
+                let lon = loc.lon.0;
+                if lat.is_finite()
+                    && lon.is_finite()
+                    && (-90.0..=90.0).contains(&lat)
+                    && (-180.0..=180.0).contains(&lon)
+                {
+                    let image_weak = image.downgrade();
+                    let file_clone = file.clone();
+                    glib::spawn_future_local(glib::clone!(
+                        #[weak]
+                        obj,
+                        async move {
+                            let place = gio::spawn_blocking(move || {
+                                let _guard = LIBGWEATHER_LOCK
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                let world = libgweather::Location::world()?;
+                                let nearest_city = world.find_nearest_city(lat, lon);
+                                let location_exact =
+                                    libgweather::Location::new_detached("", None, lat, lon);
+
+                                // do not use city if more than 15 km away
+                                if nearest_city.distance(&location_exact) < 15.
+                                    && let (Some(city), Some(country)) =
+                                        (nearest_city.city_name(), nearest_city.country_name())
+                                {
+                                    Some(format!("{city}, {country}"))
+                                } else {
+                                    None
+                                }
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+
+                            let imp = obj.imp();
+                            if imp.folder_query_id.get() != query_id {
+                                return;
+                            }
+                            let Some(expected_image) = image_weak.upgrade() else {
+                                return;
+                            };
+                            let Some(current_image) = obj.image() else {
+                                return;
+                            };
+                            if current_image != expected_image
+                                || current_image.file().as_ref() != Some(&file_clone)
+                            {
+                                return;
+                            }
+
+                            if let Some(place) = place {
+                                Self::update_row(&imp.location, Some(place));
+                                imp.details.set_visible(true);
+                            }
+                        }
+                    ));
+                }
+            }
 
             // Hero card
             let filename = metadata
@@ -781,5 +847,5 @@ mod imp {
 glib::wrapper! {
     pub struct LpPropertiesView(ObjectSubclass<imp::LpPropertiesView>)
         @extends gtk::Widget, adw::Bin,
-        @implements gtk::Buildable, gtk::ConstraintTarget, gtk::Orientable, gtk::Accessible;
+        @implements gtk::Buildable, gtk::ConstraintTarget, gtk::Accessible;
 }

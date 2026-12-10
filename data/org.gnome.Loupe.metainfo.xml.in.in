@@ -12,7 +12,13 @@
   <project_group>GNOME</project_group>
   <summary>View and edit images</summary>
   <description>
-    <p>Explore images, view their metadata, and edit them by drawing, annotating, applying filters, cropping, rotating, or flipping.</p>
+    <p>Explore images, view their metadata, and edit them in an integrated Edit Studio.</p>
+    <ul>
+      <li>Draw, annotate, redact sensitive details, clone-stamp, and add speech callouts or styled text.</li>
+      <li>Work across multiple layers with blend modes, opacity controls, before/after comparison, and composition guides.</li>
+      <li>Fine-tune tone and color with a live histogram, adjustments, and built-in filter presets.</li>
+      <li>Crop and straighten, resize with Lanczos-3, add social-ready frames, or build multi-photo collages.</li>
+    </ul>
   </description>
   <url type="homepage">https://apps.gnome.org/Loupe/</url>
   <url type="bugtracker">https://gitlab.gnome.org/GNOME/loupe/-/work_items</url>

@@ -92,7 +92,15 @@ fn gdk_color_state(color_state: &glycin::ColorState) -> gdk::ColorState {
     }
 }
 
-fn frame_to_tiles(
+struct PreparedTile {
+    position: tiling::Coordinates,
+    width: i32,
+    height: i32,
+    stride: usize,
+    bytes: glib::Bytes,
+}
+
+async fn frame_to_tiles(
     frame: glycin::Frame,
     cancellable: &gio::Cancellable,
 ) -> Result<Vec<tiling::Tile>, glycin::Error> {
@@ -108,98 +116,134 @@ fn frame_to_tiles(
         }]);
     }
 
-    let gdk_format = glycin::gdk_memory_format(frame.memory_format());
-    let color_state = gdk_color_state(frame.color_state());
-    let bpp = memory_format_bytes(frame.memory_format());
+    let memory_format = frame.memory_format();
+    let frame_color_state = frame.color_state().clone();
+    let bpp = memory_format_bytes(memory_format);
     let src_stride = frame.stride() as usize;
     let src_bytes = frame.buf_bytes();
-    let zoom_level = tiling::zoom_to_level(1.);
+    drop(frame);
 
-    let cols = width.div_ceil(RASTER_TILE_SIZE) as usize;
-    let rows = height.div_ceil(RASTER_TILE_SIZE) as usize;
-    let mut tiles = Vec::with_capacity(cols.saturating_mul(rows));
+    let cancellable_ = cancellable.clone();
+    let prepared_tiles = gio::spawn_blocking(move || -> Result<Vec<PreparedTile>, glycin::Error> {
+        let cols = width.div_ceil(RASTER_TILE_SIZE) as usize;
+        let rows = height.div_ceil(RASTER_TILE_SIZE) as usize;
+        let mut prepared = Vec::with_capacity(cols.saturating_mul(rows));
 
-    let mut y = 0u32;
-    while y < height {
-        let tile_h = (height - y).min(RASTER_TILE_SIZE);
-        let mut x = 0u32;
-        while x < width {
-            if cancellable.is_cancelled() {
-                return Ok(Vec::new());
+        let mut y = 0u32;
+        while y < height {
+            let tile_h = (height - y).min(RASTER_TILE_SIZE);
+            if tile_h == 0 {
+                break;
             }
-
-            let tile_w = (width - x).min(RASTER_TILE_SIZE);
-            let Some(row_offset) = (y as usize).checked_mul(src_stride) else {
-                return Err(glycin::Error::other("Source row offset overflow"));
-            };
-            let Some(col_offset) = (x as usize).checked_mul(bpp) else {
-                return Err(glycin::Error::other("Source column offset overflow"));
-            };
-            let Some(start) = row_offset.checked_add(col_offset) else {
-                return Err(glycin::Error::other("Source offset overflow"));
-            };
-            let Some(slice_len) = (tile_h as usize).checked_mul(src_stride) else {
-                return Err(glycin::Error::other("Slice length overflow"));
-            };
-
-            let (tile_bytes, tile_stride) = match start.checked_add(slice_len) {
-                Some(end) if end <= src_bytes.len() => {
-                    (glib::Bytes::from_bytes(&src_bytes, start..end), src_stride)
+            let mut x = 0u32;
+            while x < width {
+                if cancellable_.is_cancelled() {
+                    return Ok(Vec::new());
                 }
-                _ => {
-                    let Some(tile_row_bytes) = (tile_w as usize).checked_mul(bpp) else {
-                        return Err(glycin::Error::other("Tile row size overflow"));
-                    };
-                    let Some(total_bytes) = tile_row_bytes.checked_mul(tile_h as usize) else {
-                        return Err(glycin::Error::other("Tile buffer size overflow"));
-                    };
-                    let mut tile_buf = vec![0u8; total_bytes];
-                    let src: &[u8] = src_bytes.as_ref();
 
-                    for row in 0..tile_h as usize {
-                        let Some(src_offset) = (y as usize + row)
-                            .checked_mul(src_stride)
-                            .and_then(|r| r.checked_add(col_offset))
-                        else {
-                            return Err(glycin::Error::other("Source offset overflow"));
-                        };
-                        let Some(src_end) = src_offset.checked_add(tile_row_bytes) else {
-                            return Err(glycin::Error::other("Source end offset overflow"));
-                        };
-                        let Some(row_slice) = src.get(src_offset..src_end) else {
-                            return Err(glycin::Error::other(
-                                "Frame buffer shorter than expected while slicing raster tile",
-                            ));
-                        };
-                        let dst_offset = row * tile_row_bytes;
-                        tile_buf[dst_offset..dst_offset + tile_row_bytes]
-                            .copy_from_slice(row_slice);
+                let tile_w = (width - x).min(RASTER_TILE_SIZE);
+                if tile_w == 0 {
+                    break;
+                }
+                let Some(row_offset) = (y as usize).checked_mul(src_stride) else {
+                    return Err(glycin::Error::other("Source row offset overflow"));
+                };
+                let Some(col_offset) = (x as usize).checked_mul(bpp) else {
+                    return Err(glycin::Error::other("Source column offset overflow"));
+                };
+                let Some(start) = row_offset.checked_add(col_offset) else {
+                    return Err(glycin::Error::other("Source offset overflow"));
+                };
+                let Some(tile_row_bytes) = (tile_w as usize).checked_mul(bpp) else {
+                    return Err(glycin::Error::other("Tile row size overflow"));
+                };
+                let Some(slice_len) = (tile_h as usize - 1)
+                    .checked_mul(src_stride)
+                    .and_then(|rows| rows.checked_add(tile_row_bytes))
+                else {
+                    return Err(glycin::Error::other("Slice length overflow"));
+                };
+
+                let (tile_bytes, tile_stride) = match start.checked_add(slice_len) {
+                    Some(end) if src_stride >= tile_row_bytes && end <= src_bytes.len() => {
+                        (glib::Bytes::from_bytes(&src_bytes, start..end), src_stride)
                     }
+                    _ => {
+                        let Some(total_bytes) = tile_row_bytes.checked_mul(tile_h as usize) else {
+                            return Err(glycin::Error::other("Tile buffer size overflow"));
+                        };
+                        let mut tile_buf = vec![0u8; total_bytes];
+                        let src: &[u8] = src_bytes.as_ref();
 
-                    (glib::Bytes::from_owned(tile_buf), tile_row_bytes)
-                }
-            };
+                        for row in 0..tile_h as usize {
+                            let Some(src_offset) = (y as usize + row)
+                                .checked_mul(src_stride)
+                                .and_then(|r| r.checked_add(col_offset))
+                            else {
+                                return Err(glycin::Error::other("Source offset overflow"));
+                            };
+                            let Some(src_end) = src_offset.checked_add(tile_row_bytes) else {
+                                return Err(glycin::Error::other("Source end offset overflow"));
+                            };
+                            let Some(row_slice) = src.get(src_offset..src_end) else {
+                                return Err(glycin::Error::other(
+                                    "Frame buffer shorter than expected while slicing raster tile",
+                                ));
+                            };
+                            let dst_offset = row * tile_row_bytes;
+                            tile_buf[dst_offset..dst_offset + tile_row_bytes]
+                                .copy_from_slice(row_slice);
+                        }
 
+                        (glib::Bytes::from_owned(tile_buf), tile_row_bytes)
+                    }
+                };
+
+                prepared.push(PreparedTile {
+                    position: (x, y),
+                    width: tile_w as i32,
+                    height: tile_h as i32,
+                    stride: tile_stride,
+                    bytes: tile_bytes,
+                });
+
+                x += tile_w;
+            }
+            y += tile_h;
+        }
+
+        Ok(prepared)
+    })
+    .await
+    .map_err(|_| glycin::Error::other("Raster tile preparation task panicked"))??;
+
+    if cancellable.is_cancelled() {
+        return Ok(Vec::new());
+    }
+
+    let gdk_format = glycin::gdk_memory_format(memory_format);
+    let color_state = gdk_color_state(&frame_color_state);
+    let zoom_level = tiling::zoom_to_level(1.);
+    let tiles = prepared_tiles
+        .into_iter()
+        .map(|prepared| {
             let texture = gdk::MemoryTextureBuilder::new()
-                .set_bytes(Some(&tile_bytes))
-                .set_width(tile_w as i32)
-                .set_height(tile_h as i32)
-                .set_stride(tile_stride)
+                .set_bytes(Some(&prepared.bytes))
+                .set_width(prepared.width)
+                .set_height(prepared.height)
+                .set_stride(prepared.stride)
                 .set_format(gdk_format)
                 .set_color_state(&color_state)
                 .build();
 
-            tiles.push(tiling::Tile {
-                position: (x, y),
+            tiling::Tile {
+                position: prepared.position,
                 zoom_level,
                 bleed: 0,
                 texture,
-            });
-
-            x += tile_w;
-        }
-        y += tile_h;
-    }
+            }
+        })
+        .collect();
 
     Ok(tiles)
 }
@@ -260,7 +304,7 @@ impl Glycin {
 
                 if still || frame.delay().is_none() {
                     drop(image);
-                    let frame_tiles = frame_to_tiles(frame, &cancellable_)?;
+                    let frame_tiles = frame_to_tiles(frame, &cancellable_).await?;
                     if cancellable_.is_cancelled() {
                         return Ok(());
                     }
@@ -275,7 +319,7 @@ impl Glycin {
                     .max(1);
                 let max_frames = (ANIMATION_BYTE_BUDGET / frame_bytes).clamp(2, FRAME_BUFFER);
 
-                let frame_tiles = frame_to_tiles(frame, &cancellable_)?;
+                let frame_tiles = frame_to_tiles(frame, &cancellable_).await?;
                 if cancellable_.is_cancelled() {
                     return Ok(());
                 }
@@ -327,7 +371,7 @@ impl Glycin {
 
                         let frame_dimensions = (frame.width(), frame.height());
                         let frame_delay = frame.delay().unwrap_or(delay);
-                        let frame_tiles = frame_to_tiles(frame, &cancellable_)?;
+                        let frame_tiles = frame_to_tiles(frame, &cancellable_).await?;
                         if cancellable_.is_cancelled() {
                             return Ok(());
                         }

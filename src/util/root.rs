@@ -22,17 +22,7 @@ use crate::widgets::LpWindow;
 pub trait ParentWindow: WidgetExt {
     #[track_caller]
     fn window(&self) -> LpWindow {
-        let result = self.root().and_downcast();
-
-        if result.is_none() {
-            tracing::error!(
-                "Couldn't find LpWindow for {self:?}. mapped={}. caller={}",
-                self.is_mapped(),
-                std::panic::Location::caller(),
-            );
-        }
-
-        result.unwrap()
+        self.try_window().unwrap()
     }
 
     #[track_caller]

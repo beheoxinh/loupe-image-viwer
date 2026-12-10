@@ -1,0 +1,7 @@
+<svg width="16" height="16">
+  <g fill="#474747">
+    <path d="M7 1h2v14H7z"/>
+    <path d="M2 2h4v12H2a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1z"/>
+    <path d="M10 2h4a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1h-4v-2h3V4h-3V2z"/>
+  </g>
+</svg>

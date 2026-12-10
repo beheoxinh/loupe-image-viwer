@@ -406,6 +406,14 @@ impl LpWindow {
 
     pub fn show_edit(&self) {
         if let Some(image) = self.image_view().current_image() {
+            if !image.editable() {
+                tracing::warn!("Attempted to open editor for non-editable image");
+                self.show_toast(
+                    &gettext("This image format cannot be edited"),
+                    adw::ToastPriority::High,
+                );
+                return;
+            }
             let edit_child = &*self.imp().edit_window_child;
 
             edit_child.set_child(Some(&LpEditWindow::new(image)));
@@ -413,6 +421,7 @@ impl LpWindow {
             self.set_fullscreened(false);
         } else {
             tracing::error!("Can't open image editor since no current image exists");
+            self.show_toast(&gettext("No image to edit"), adw::ToastPriority::High);
         }
     }
 

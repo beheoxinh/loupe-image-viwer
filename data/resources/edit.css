@@ -53,6 +53,124 @@
   opacity: 0.22;
 }
 
+/* Contextual tool options bar above canvas */
+.context-tool-bar {
+  background-color: var(--sidebar-bg-color, var(--headerbar-bg-color));
+  border-bottom: 1px solid var(--border-color, alpha(currentColor, 0.14));
+  min-height: 40px;
+}
+
+.context-tool-bar spinbutton,
+.context-tool-bar dropdown > button,
+.context-tool-bar button,
+.context-tool-bar entry {
+  min-height: 28px;
+}
+
+.context-tool-bar scale {
+  min-height: 24px;
+  padding: 0 2px;
+}
+
+.context-tool-bar colordialogbutton,
+.context-tool-bar colordialogbutton > button {
+  min-height: 26px;
+  min-width: 30px;
+  padding: 0;
+  border-radius: 7px;
+}
+
+/* Right Studio Inspector Sidebar */
+.studio-sidebar {
+  background-color: var(--sidebar-bg-color, var(--headerbar-bg-color));
+  min-width: 300px;
+}
+
+.studio-sidebar:dir(ltr) {
+  border-left: 1px solid var(--border-color, alpha(currentColor, 0.14));
+}
+
+.studio-sidebar:dir(rtl) {
+  border-right: 1px solid var(--border-color, alpha(currentColor, 0.14));
+}
+
+.studio-panel-header {
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border-color, alpha(currentColor, 0.12));
+}
+
+.studio-section-card {
+  border-radius: 10px;
+  background-color: var(--studio-card-bg, alpha(currentColor, 0.04));
+  border: 1px solid var(--studio-border, alpha(currentColor, 0.1));
+  padding: 10px;
+}
+
+.studio-histogram-box {
+  border-radius: 8px;
+  background-color: rgba(16, 16, 20, 0.9);
+  border: 1px solid alpha(currentColor, 0.16);
+}
+
+.studio-preset-btn {
+  min-height: 30px;
+  padding: 4px 8px;
+  border-radius: 8px;
+  font-size: 0.78rem;
+  font-weight: 600;
+}
+
+.studio-preset-btn:checked {
+  background-color: color-mix(in srgb, var(--accent-bg-color) 20%, transparent);
+  border-color: color-mix(in srgb, var(--accent-color) 60%, transparent);
+  color: var(--accent-color);
+}
+
+.studio-anchor-btn {
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0;
+  border-radius: 6px;
+}
+
+.studio-anchor-btn:checked {
+  background-color: color-mix(in srgb, var(--accent-bg-color) 22%, transparent);
+  border-color: color-mix(in srgb, var(--accent-color) 60%, transparent);
+  color: var(--accent-color);
+}
+
+.studio-template-btn {
+  min-width: 58px;
+  min-height: 46px;
+  padding: 4px;
+  border-radius: 8px;
+}
+
+.studio-template-btn:checked {
+  background-color: color-mix(in srgb, var(--accent-bg-color) 20%, transparent);
+  border-color: color-mix(in srgb, var(--accent-color) 60%, transparent);
+}
+
+.studio-layer-row {
+  padding: 6px 8px;
+  border-radius: 8px;
+}
+
+.studio-layer-list row:selected {
+  background-color: color-mix(in srgb, var(--accent-bg-color) 18%, transparent);
+  border-radius: 8px;
+}
+
+.studio-preview-box {
+  border-radius: 8px;
+  border: 1px solid var(--studio-border, alpha(currentColor, 0.14));
+  background-color: alpha(currentColor, 0.04);
+}
+
+.studio-active-indicator {
+  color: var(--accent-color);
+}
+
 /* Single-row bottom studio inspector bar */
 .bottom-studio-bar {
   background-color: var(--sidebar-bg-color, var(--headerbar-bg-color));
@@ -132,6 +250,14 @@ menubutton.bar-icon-btn > button image {
 .floating-text-bar button,
 .floating-text-bar spinbutton {
   min-height: 30px;
+}
+
+.floating-text-bar colordialogbutton,
+.floating-text-bar colordialogbutton > button {
+  min-height: 28px;
+  min-width: 28px;
+  padding: 0;
+  border-radius: 7px;
 }
 
 .floating-text-bar button:checked {

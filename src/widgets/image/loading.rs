@@ -135,13 +135,18 @@ impl imp::LpImage {
                 }
             }
             DecoderUpdate::Animated => {
-                self.has_animation.set(true);
+                if !self.has_animation.replace(true) {
+                    obj.notify_has_animation();
+                }
                 if self.still.get() {
                     // Only advance past an empty front frame if present
                     if self.frame_buffer.load().is_empty() {
                         self.frame_buffer.next_frame();
                     }
-                } else if obj.is_mapped() && !self.is_toplevel_minimized_or_suspended() {
+                } else if !self.animation_paused.get()
+                    && obj.is_mapped()
+                    && !self.is_toplevel_minimized_or_suspended()
+                {
                     self.stop_animation();
                     self.start_animation();
                     if let Some(decoder) = self.decoder.borrow().as_ref() {
@@ -171,6 +176,28 @@ impl imp::LpImage {
             })
     }
 
+    pub(super) fn set_animation_paused(&self, paused: bool) {
+        if self.animation_paused.replace(paused) == paused {
+            return;
+        }
+
+        let obj = self.obj();
+        if paused {
+            self.stop_animation();
+        } else if self.has_animation.get()
+            && !self.still.get()
+            && obj.is_mapped()
+            && !self.is_toplevel_minimized_or_suspended()
+        {
+            self.start_animation();
+            if let Some(decoder) = self.decoder.borrow().as_ref() {
+                decoder.fill_frame_buffer();
+            }
+        }
+
+        obj.notify_animation_paused();
+    }
+
     pub(super) fn start_animation(&self) {
         if self.tick_callback.borrow().is_some() {
             return;
@@ -198,8 +225,8 @@ impl imp::LpImage {
     fn tick_callback(&self, clock: &gdk::FrameClock) -> glib::ControlFlow {
         let obj = self.obj();
 
-        // Do not animate if not visible
-        if !obj.is_mapped() {
+        // Do not animate if not visible or paused
+        if !obj.is_mapped() || self.animation_paused.get() {
             self.last_animated_frame.set(None);
             return glib::ControlFlow::Continue;
         }
@@ -440,7 +467,12 @@ impl LpImage {
         imp.load_cancellable.replace(Some(cancellable.clone()));
 
         imp.stop_animation();
-        imp.has_animation.set(false);
+        if imp.has_animation.replace(false) {
+            self.notify_has_animation();
+        }
+        if imp.animation_paused.replace(false) {
+            self.notify_animation_paused();
+        }
         imp.decoder.take();
         imp.bg_guess_in_flight.set(false);
         imp.bg_guess_id.set(imp.bg_guess_id.get().wrapping_add(1));

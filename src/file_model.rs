@@ -32,12 +32,47 @@ use crate::deps::*;
 use crate::util;
 use crate::util::gettext::*;
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum SortOrder {
+    #[default]
+    Name,
+    Modified,
+    Size,
+    Type,
+}
+
+impl SortOrder {
+    pub fn from_key(key: &str) -> Self {
+        match key {
+            "modified" => Self::Modified,
+            "size" => Self::Size,
+            "type" => Self::Type,
+            _ => Self::Name,
+        }
+    }
+
+    pub fn as_key(&self) -> &'static str {
+        match self {
+            Self::Name => "name",
+            Self::Modified => "modified",
+            Self::Size => "size",
+            Self::Type => "type",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Entry {
     /// Determines the sort order of ancestor directories
     parent_sort: Rc<[glib::FilenameCollationKey]>,
     /// Collation key for this entry's display name
     name_key: glib::FilenameCollationKey,
+    /// Modification timestamp `(unix_seconds, microseconds)` for Modified sorting
+    modified: Option<(i64, i32)>,
+    /// File size in bytes for Size sorting
+    size: Option<u64>,
+    /// Lowercased MIME type or extension for Type sorting
+    type_key: String,
     file: gio::File,
 }
 
@@ -52,27 +87,101 @@ impl Entry {
         }
     }
 
-    async fn query_name_key(file: &gio::File) -> glib::FilenameCollationKey {
+    fn cmp_with(&self, other: &Self, order: SortOrder, descending: bool) -> std::cmp::Ordering {
+        let primary = match order {
+            SortOrder::Name => {
+                let ord = self.cmp_key(other);
+                return if descending { ord.reverse() } else { ord };
+            }
+            SortOrder::Modified => self.modified.cmp(&other.modified),
+            SortOrder::Size => self.size.cmp(&other.size),
+            SortOrder::Type => self.type_key.cmp(&other.type_key),
+        };
+        let primary = if descending {
+            primary.reverse()
+        } else {
+            primary
+        };
+        primary.then_with(|| self.cmp_key(other))
+    }
+
+    fn extract_modified(info: Option<&gio::FileInfo>) -> Option<(i64, i32)> {
+        info.and_then(|i| i.modification_date_time())
+            .map(|dt| (dt.to_unix(), dt.microsecond()))
+    }
+
+    fn extract_size(info: Option<&gio::FileInfo>) -> Option<u64> {
+        info.and_then(|i| {
+            i.has_attribute(gio::FILE_ATTRIBUTE_STANDARD_SIZE)
+                .then(|| u64::try_from(i.size()).ok())
+                .flatten()
+        })
+    }
+
+    fn extract_type_key(file: &gio::File, info: Option<&gio::FileInfo>) -> String {
+        if let Some(ct) =
+            info.and_then(|i| i.attribute_string(gio::FILE_ATTRIBUTE_STANDARD_FAST_CONTENT_TYPE))
+            && let Some(mime) = gio::content_type_get_mime_type(&ct)
+        {
+            return mime.to_ascii_lowercase();
+        }
+        if let Some(ct) =
+            info.and_then(|i| i.attribute_string(gio::FILE_ATTRIBUTE_STANDARD_FAST_CONTENT_TYPE))
+        {
+            return ct.to_ascii_lowercase();
+        }
+        file.basename()
+            .and_then(|p| {
+                p.extension()
+                    .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            })
+            .unwrap_or_default()
+    }
+
+    fn from_info(
+        file: gio::File,
+        info: Option<&gio::FileInfo>,
+        parent_sort: Rc<[glib::FilenameCollationKey]>,
+    ) -> Self {
+        let name_key = match info {
+            Some(info) => glib::FilenameCollationKey::from(info.display_name()),
+            None => glib::FilenameCollationKey::from(
+                file.basename()
+                    .as_deref()
+                    .and_then(|p| p.to_str())
+                    .unwrap_or(""),
+            ),
+        };
+        Self {
+            parent_sort,
+            name_key,
+            modified: Self::extract_modified(info),
+            size: Self::extract_size(info),
+            type_key: Self::extract_type_key(&file, info),
+            file,
+        }
+    }
+
+    async fn query_sort_info(file: &gio::File) -> Option<gio::FileInfo> {
+        let attrs = format!(
+            "{},{},{},{},{}",
+            gio::FILE_ATTRIBUTE_STANDARD_DISPLAY_NAME,
+            gio::FILE_ATTRIBUTE_STANDARD_SIZE,
+            gio::FILE_ATTRIBUTE_TIME_MODIFIED,
+            gio::FILE_ATTRIBUTE_TIME_MODIFIED_USEC,
+            gio::FILE_ATTRIBUTE_STANDARD_FAST_CONTENT_TYPE,
+        );
         match file
-            .query_info_future(
-                gio::FILE_ATTRIBUTE_STANDARD_DISPLAY_NAME,
-                gio::FileQueryInfoFlags::NONE,
-                glib::Priority::LOW,
-            )
+            .query_info_future(&attrs, gio::FileQueryInfoFlags::NONE, glib::Priority::LOW)
             .await
         {
-            Ok(info) => glib::FilenameCollationKey::from(info.display_name()),
+            Ok(info) => Some(info),
             Err(err) => {
                 tracing::error!(
                     "Failed to obtain information for sorting '{}': {err}",
                     file.uri()
                 );
-                glib::FilenameCollationKey::from(
-                    file.basename()
-                        .as_deref()
-                        .and_then(|p| p.to_str())
-                        .unwrap_or(""),
-                )
+                None
             }
         }
     }
@@ -150,10 +259,10 @@ impl Entry {
         collation_key_cache: &mut HashMap<glib::GString, Option<glib::FilenameCollationKey>>,
         parent_sort_cache: &mut HashMap<glib::GString, Rc<[glib::FilenameCollationKey]>>,
     ) -> Self {
-        let name_key = if let Some(info) = info {
-            glib::FilenameCollationKey::from(info.display_name())
+        let fetched_info = if info.is_some() {
+            info
         } else {
-            Self::query_name_key(&file).await
+            Self::query_sort_info(&file).await
         };
 
         let parent_sort = if let Some(parent) = file.parent() {
@@ -171,11 +280,7 @@ impl Entry {
             Rc::from([])
         };
 
-        Self {
-            parent_sort,
-            name_key,
-            file,
-        }
+        Self::from_info(file, fetched_info.as_ref(), parent_sort)
     }
 }
 
@@ -247,15 +352,35 @@ mod imp {
         pub(super) removed_uris: RefCell<HashSet<GString>>,
         pub(super) next_generation: Cell<u64>,
         pub(super) in_flight_generations: RefCell<HashMap<GString, u64>>,
+        pub(super) sort_order: Cell<SortOrder>,
+        pub(super) sort_descending: Cell<bool>,
     }
 
     #[glib::object_subclass]
     impl ObjectSubclass for LpFileModel {
         const NAME: &'static str = "LpFileModel";
         type Type = super::LpFileModel;
+        type Interfaces = (gio::ListModel,);
     }
 
     impl ObjectImpl for LpFileModel {
+        fn constructed(&self) {
+            self.parent_constructed();
+
+            if let Some(app) = gio::Application::default().and_downcast::<crate::LpApplication>() {
+                let settings = app.settings();
+                if settings
+                    .settings_schema()
+                    .is_some_and(|s| s.has_key("sort-order") && s.has_key("sort-descending"))
+                {
+                    let order = SortOrder::from_key(&settings.string("sort-order"));
+                    let descending = settings.boolean("sort-descending");
+                    self.sort_order.set(order);
+                    self.sort_descending.set(descending);
+                }
+            }
+        }
+
         fn dispose(&self) {
             self.obj().cancel();
         }
@@ -271,10 +396,28 @@ mod imp {
             SIGNALS.as_ref()
         }
     }
+
+    impl ListModelImpl for LpFileModel {
+        fn item_type(&self) -> glib::Type {
+            gio::File::static_type()
+        }
+
+        fn n_items(&self) -> u32 {
+            self.files.borrow().len() as u32
+        }
+
+        fn item(&self, position: u32) -> Option<glib::Object> {
+            self.files
+                .borrow()
+                .get_index(position as usize)
+                .map(|(_, entry)| entry.file.clone().upcast())
+        }
+    }
 }
 
 glib::wrapper! {
-    pub struct LpFileModel(ObjectSubclass<imp::LpFileModel>);
+    pub struct LpFileModel(ObjectSubclass<imp::LpFileModel>)
+        @implements gio::ListModel;
 }
 
 impl Default for LpFileModel {
@@ -361,11 +504,14 @@ impl LpFileModel {
         let enumerator = match gio::CancellableFuture::new(
             directory.enumerate_children_future(
                 &format!(
-                    "{},{},{},{}",
+                    "{},{},{},{},{},{},{}",
                     gio::FILE_ATTRIBUTE_STANDARD_NAME,
                     gio::FILE_ATTRIBUTE_STANDARD_FAST_CONTENT_TYPE,
                     gio::FILE_ATTRIBUTE_STANDARD_IS_HIDDEN,
                     gio::FILE_ATTRIBUTE_STANDARD_DISPLAY_NAME,
+                    gio::FILE_ATTRIBUTE_STANDARD_SIZE,
+                    gio::FILE_ATTRIBUTE_TIME_MODIFIED,
+                    gio::FILE_ATTRIBUTE_TIME_MODIFIED_USEC,
                 ),
                 gio::FileQueryInfoFlags::NONE,
                 glib::Priority::LOW,
@@ -430,11 +576,8 @@ impl LpFileModel {
                         // load the images. Usually by inspecting the magic bytes.
                         if Self::is_visible_image(&info) {
                             let file = directory.child(info.name());
-                            let entry = Entry {
-                                parent_sort: Rc::clone(&dir_parent_sort),
-                                name_key: glib::FilenameCollationKey::from(info.display_name()),
-                                file,
-                            };
+                            let entry =
+                                Entry::from_info(file, Some(&info), Rc::clone(&dir_parent_sort));
                             entries.push((entry.file.uri(), entry));
                         }
                     }
@@ -447,7 +590,7 @@ impl LpFileModel {
             return Ok(());
         }
 
-        {
+        let (old_len, new_len) = {
             // Here we use a nested scope so that the mutable borrow only lasts as long as
             // we need it
             let removed = imp.removed_uris.borrow();
@@ -457,6 +600,7 @@ impl LpFileModel {
             drop(removed);
 
             let mut files = imp.files.borrow_mut();
+            let old_len = files.len() as u32;
             let mut existing = std::mem::take(&mut *files);
             if !existing.is_empty() {
                 for (uri, _) in &entries {
@@ -468,11 +612,19 @@ impl LpFileModel {
                 entries.extend(existing);
             }
 
-            entries.sort_by(|(_, x), (_, y)| x.cmp_key(y));
+            let order = imp.sort_order.get();
+            let descending = imp.sort_descending.get();
+            entries.sort_by(|(_, x), (_, y)| x.cmp_with(y, order, descending));
 
             let mut new_files = IndexMap::with_capacity(entries.len());
             new_files.extend(entries);
+            let new_len = new_files.len() as u32;
             *files = new_files;
+            (old_len, new_len)
+        };
+
+        if old_len > 0 || new_len > 0 {
+            self.items_changed(0, old_len, new_len);
         }
 
         tracing::debug!(
@@ -565,31 +717,67 @@ impl LpFileModel {
         self.imp().files.borrow().last().map(|x| &x.1.file).cloned()
     }
 
+    pub fn sort_order(&self) -> (SortOrder, bool) {
+        let imp = self.imp();
+        (imp.sort_order.get(), imp.sort_descending.get())
+    }
+
+    pub fn set_sort_order(&self, order: SortOrder, descending: bool) {
+        let imp = self.imp();
+        imp.sort_order.set(order);
+        imp.sort_descending.set(descending);
+
+        let n_items = {
+            let mut files = imp.files.borrow_mut();
+            let len = files.len();
+            if len > 1 {
+                let mut entries: Vec<(GString, Entry)> = files.drain(..).collect();
+                entries.sort_by(|(_, a), (_, b)| a.cmp_with(b, order, descending));
+                files.extend(entries);
+            }
+            len as u32
+        };
+
+        if n_items > 0 {
+            self.items_changed(0, n_items, n_items);
+            self.emmit_changed(&FileEvent::Sorted);
+        }
+    }
+
     pub fn remove(&self, file: &gio::File) -> Option<gio::File> {
         let uri = file.uri();
         self.mark_removed(&uri);
-        self.imp()
-            .files
-            .borrow_mut()
-            .shift_remove(&uri)
-            .map(|x| x.file)
+        let removed = self.imp().files.borrow_mut().shift_remove_full(&uri);
+        if let Some((idx, _, entry)) = removed {
+            self.items_changed(idx as u32, 1, 0);
+            Some(entry.file)
+        } else {
+            None
+        }
     }
 
     /// Insert a single entry into an already-sorted `IndexMap`
-    fn insert_sorted(files: &mut IndexMap<GString, Entry>, uri: GString, entry: Entry) -> bool {
-        if let Some(existing) = files.get_mut(&uri) {
-            if existing.cmp_key(&entry) == std::cmp::Ordering::Equal {
+    fn insert_sorted(
+        files: &mut IndexMap<GString, Entry>,
+        uri: GString,
+        entry: Entry,
+        order: SortOrder,
+        descending: bool,
+    ) -> (bool, Option<u32>, u32) {
+        if let Some((old_idx, _, existing)) = files.get_full_mut(&uri) {
+            if existing.cmp_with(&entry, order, descending) == std::cmp::Ordering::Equal {
                 *existing = entry;
+                (false, Some(old_idx as u32), old_idx as u32)
             } else {
                 files.shift_remove(&uri);
-                let idx = files.partition_point(|_, x| x.cmp_key(&entry).is_lt());
+                let idx = files.partition_point(|_, x| x.cmp_with(&entry, order, descending).is_lt());
                 files.shift_insert(idx, uri, entry);
+                (false, Some(old_idx as u32), idx as u32)
             }
-            false
         } else {
-            let idx = files.partition_point(|_, x| x.cmp_key(&entry).is_lt());
+            let idx = files.partition_point(|_, x| x.cmp_with(&entry, order, descending).is_lt());
             files.shift_insert(idx, uri, entry);
-            true
+            (true, None, idx as u32)
         }
     }
 
@@ -619,6 +807,9 @@ impl LpFileModel {
                 gio::FILE_ATTRIBUTE_STANDARD_FAST_CONTENT_TYPE,
                 gio::FILE_ATTRIBUTE_STANDARD_IS_HIDDEN,
                 gio::FILE_ATTRIBUTE_STANDARD_DISPLAY_NAME,
+                gio::FILE_ATTRIBUTE_STANDARD_SIZE,
+                gio::FILE_ATTRIBUTE_TIME_MODIFIED,
+                gio::FILE_ATTRIBUTE_TIME_MODIFIED_USEC,
             ],
         )
         .await
@@ -692,16 +883,12 @@ impl LpFileModel {
         });
 
         let entry = if let Some(parent_sort) = cached_parent_sort {
-            let name_key = if let Some(info) = info {
-                glib::FilenameCollationKey::from(info.display_name())
+            let fetched_info = if info.is_some() {
+                info
             } else {
-                Entry::query_name_key(&file).await
+                Entry::query_sort_info(&file).await
             };
-            Entry {
-                parent_sort,
-                name_key,
-                file,
-            }
+            Entry::from_info(file, fetched_info.as_ref(), parent_sort)
         } else {
             Entry::new(file, info, &mut Default::default(), &mut Default::default()).await
         };
@@ -709,8 +896,22 @@ impl LpFileModel {
         if !self.is_current_generation(&uri, generation) {
             return false;
         }
-        let mut files = self.imp().files.borrow_mut();
-        Self::insert_sorted(&mut files, uri, entry)
+        let imp = self.imp();
+        let order = imp.sort_order.get();
+        let descending = imp.sort_descending.get();
+        let (inserted, old_idx, new_idx) = {
+            let mut files = imp.files.borrow_mut();
+            Self::insert_sorted(&mut files, uri, entry, order, descending)
+        };
+        match old_idx {
+            None => self.items_changed(new_idx, 0, 1),
+            Some(old) if old != new_idx => {
+                self.items_changed(old, 1, 0);
+                self.items_changed(new_idx, 0, 1);
+            }
+            Some(_) => {}
+        }
+        inserted
     }
 
     fn file_monitor_cb(
@@ -770,8 +971,9 @@ impl LpFileModel {
             | gio::FileMonitorEvent::Unmounted => {
                 tracing::debug!("File removed: {uri_a}");
                 self.mark_removed(&uri_a);
-                let removed = self.imp().files.borrow_mut().shift_remove(&uri_a).is_some();
-                if removed {
+                let removed = self.imp().files.borrow_mut().shift_remove_full(&uri_a);
+                if let Some((idx, _, _)) = removed {
+                    self.items_changed(idx as u32, 1, 0);
                     self.emmit_changed(&FileEvent::Removed(uri_a.to_string()));
                 }
             }
@@ -780,7 +982,11 @@ impl LpFileModel {
                     let uri_b = file_b.uri();
                     tracing::debug!("File moved from '{uri_a}' to '{uri_b}'");
                     self.mark_removed(&uri_a);
-                    let removed_a = self.imp().files.borrow_mut().shift_remove(&uri_a).is_some();
+                    let removed_a = self.imp().files.borrow_mut().shift_remove_full(&uri_a);
+                    if let Some((idx, _, _)) = &removed_a {
+                        self.items_changed(*idx as u32, 1, 0);
+                    }
+                    let removed_a = removed_a.is_some();
                     let gen_b = self.mark_added(&uri_b);
                     let _gen_guard = InFlightGenGuard::new(self, uri_b.clone(), gen_b);
 
@@ -834,6 +1040,7 @@ pub enum FileEvent {
     New(String),
     Removed(String),
     Moved(String, String),
+    Sorted,
 }
 
 #[cfg(test)]
@@ -844,6 +1051,26 @@ mod tests {
         Entry {
             parent_sort,
             name_key: glib::FilenameCollationKey::from(name),
+            modified: None,
+            size: None,
+            type_key: String::new(),
+            file: gio::File::for_path(format!("/tmp/{name}")),
+        }
+    }
+
+    fn make_rich_entry(
+        parent_sort: Rc<[glib::FilenameCollationKey]>,
+        name: &str,
+        modified: Option<(i64, i32)>,
+        size: Option<u64>,
+        type_key: &str,
+    ) -> Entry {
+        Entry {
+            parent_sort,
+            name_key: glib::FilenameCollationKey::from(name),
+            modified,
+            size,
+            type_key: type_key.to_string(),
             file: gio::File::for_path(format!("/tmp/{name}")),
         }
     }
@@ -1052,6 +1279,213 @@ mod tests {
                 assert!(Rc::ptr_eq(&inserted_entry.parent_sort, &cached_sort));
             }
             assert_eq!(model.imp().in_flight_generations.borrow().len(), 0);
+        });
+
+        let _ = std::fs::remove_dir_all(&dir_path);
+    }
+
+    fn ordered_names(model: &LpFileModel) -> Vec<String> {
+        model
+            .imp()
+            .files
+            .borrow()
+            .values()
+            .map(|e| {
+                e.file
+                    .basename()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn sort_order_keys_and_defaults() {
+        assert_eq!(SortOrder::default(), SortOrder::Name);
+        assert_eq!(SortOrder::Name.as_key(), "name");
+        assert_eq!(SortOrder::Modified.as_key(), "modified");
+        assert_eq!(SortOrder::Size.as_key(), "size");
+        assert_eq!(SortOrder::Type.as_key(), "type");
+
+        assert_eq!(SortOrder::from_key("name"), SortOrder::Name);
+        assert_eq!(SortOrder::from_key("modified"), SortOrder::Modified);
+        assert_eq!(SortOrder::from_key("size"), SortOrder::Size);
+        assert_eq!(SortOrder::from_key("type"), SortOrder::Type);
+        assert_eq!(SortOrder::from_key("unknown"), SortOrder::Name);
+
+        let model = LpFileModel::default();
+        assert_eq!(model.sort_order(), (SortOrder::Name, false));
+    }
+
+    #[test]
+    fn sort_order_name_modified_size_type_and_descending() {
+        let parent: Rc<[glib::FilenameCollationKey]> =
+            Rc::from([glib::FilenameCollationKey::from("/tmp")]);
+
+        let model = LpFileModel::default();
+        {
+            let mut files = model.imp().files.borrow_mut();
+            for entry in [
+                make_rich_entry(
+                    Rc::clone(&parent),
+                    "b_medium.png",
+                    Some((200, 0)),
+                    Some(500),
+                    "image/png",
+                ),
+                make_rich_entry(
+                    Rc::clone(&parent),
+                    "a_large.jpg",
+                    Some((100, 0)),
+                    Some(1000),
+                    "image/jpeg",
+                ),
+                make_rich_entry(
+                    Rc::clone(&parent),
+                    "c_small.png",
+                    Some((200, 0)),
+                    Some(100),
+                    "image/png",
+                ),
+                make_rich_entry(
+                    Rc::clone(&parent),
+                    "d_tiny.webp",
+                    Some((300, 0)),
+                    Some(50),
+                    "image/webp",
+                ),
+            ] {
+                files.insert(entry.file.uri(), entry);
+            }
+        }
+
+        let items_changed_calls = Rc::new(Cell::new(0u32));
+        let sorted_events = Rc::new(Cell::new(0u32));
+        model.connect_items_changed({
+            let calls = Rc::clone(&items_changed_calls);
+            move |_, pos, removed, added| {
+                assert_eq!(pos, 0);
+                assert_eq!(removed, 4);
+                assert_eq!(added, 4);
+                calls.set(calls.get() + 1);
+            }
+        });
+        model.connect_changed({
+            let events = Rc::clone(&sorted_events);
+            move |ev| {
+                if matches!(ev, FileEvent::Sorted) {
+                    events.set(events.get() + 1);
+                }
+            }
+        });
+
+        let tracked = gio::File::for_path("/tmp/b_medium.png");
+
+        // Name ascending
+        model.set_sort_order(SortOrder::Name, false);
+        assert_eq!(model.sort_order(), (SortOrder::Name, false));
+        assert_eq!(
+            ordered_names(&model),
+            vec!["a_large.jpg", "b_medium.png", "c_small.png", "d_tiny.webp"]
+        );
+        assert_eq!(model.index_of(&tracked), Some(1));
+
+        // Name descending
+        model.set_sort_order(SortOrder::Name, true);
+        assert_eq!(
+            ordered_names(&model),
+            vec!["d_tiny.webp", "c_small.png", "b_medium.png", "a_large.jpg"]
+        );
+        assert_eq!(model.index_of(&tracked), Some(2));
+
+        // Modified ascending (tie at 200 breaks naturally by Name ascending)
+        model.set_sort_order(SortOrder::Modified, false);
+        assert_eq!(
+            ordered_names(&model),
+            vec!["a_large.jpg", "b_medium.png", "c_small.png", "d_tiny.webp"]
+        );
+
+        // Modified descending (newest first, tie at 200 still breaks by Name ascending)
+        model.set_sort_order(SortOrder::Modified, true);
+        assert_eq!(
+            ordered_names(&model),
+            vec!["d_tiny.webp", "b_medium.png", "c_small.png", "a_large.jpg"]
+        );
+        assert_eq!(model.index_of(&tracked), Some(1));
+
+        // Size ascending
+        model.set_sort_order(SortOrder::Size, false);
+        assert_eq!(
+            ordered_names(&model),
+            vec!["d_tiny.webp", "c_small.png", "b_medium.png", "a_large.jpg"]
+        );
+        assert_eq!(model.index_of(&tracked), Some(2));
+
+        // Size descending
+        model.set_sort_order(SortOrder::Size, true);
+        assert_eq!(
+            ordered_names(&model),
+            vec!["a_large.jpg", "b_medium.png", "c_small.png", "d_tiny.webp"]
+        );
+
+        // Type ascending (image/jpeg, image/png [b before c], image/webp)
+        model.set_sort_order(SortOrder::Type, false);
+        assert_eq!(
+            ordered_names(&model),
+            vec!["a_large.jpg", "b_medium.png", "c_small.png", "d_tiny.webp"]
+        );
+
+        // Type descending (image/webp, image/png [b before c], image/jpeg)
+        model.set_sort_order(SortOrder::Type, true);
+        assert_eq!(
+            ordered_names(&model),
+            vec!["d_tiny.webp", "b_medium.png", "c_small.png", "a_large.jpg"]
+        );
+
+        // Verify ListModel interface & signal emission counts
+        assert_eq!(model.n_items(), 4);
+        assert_eq!(model.item_type(), gio::File::static_type());
+        assert_eq!(items_changed_calls.get(), 8);
+        assert_eq!(sorted_events.get(), 8);
+    }
+
+    #[test]
+    fn load_directory_respects_active_sort_order_and_real_metadata() {
+        let dir_path = std::env::temp_dir().join(format!(
+            "loupe_file_model_sort_real_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir_path);
+        std::fs::create_dir_all(&dir_path).unwrap();
+
+        std::fs::write(dir_path.join("alpha.png"), vec![0u8; 300]).unwrap();
+        std::fs::write(dir_path.join("beta.jpg"), vec![0u8; 50]).unwrap();
+        std::fs::write(dir_path.join("gamma.webp"), vec![0u8; 150]).unwrap();
+
+        let ctx = glib::MainContext::new();
+        ctx.block_on(async {
+            let dir = gio::File::for_path(&dir_path);
+            let model = LpFileModel::default();
+            model.set_sort_order(SortOrder::Size, true);
+            model.load_directory(dir).await.unwrap();
+
+            assert_eq!(
+                ordered_names(&model),
+                vec!["alpha.png", "gamma.webp", "beta.jpg"]
+            );
+
+            model.set_sort_order(SortOrder::Size, false);
+            assert_eq!(
+                ordered_names(&model),
+                vec!["beta.jpg", "gamma.webp", "alpha.png"]
+            );
+
+            model.set_sort_order(SortOrder::Type, false);
+            assert_eq!(
+                ordered_names(&model),
+                vec!["beta.jpg", "alpha.png", "gamma.webp"]
+            );
         });
 
         let _ = std::fs::remove_dir_all(&dir_path);

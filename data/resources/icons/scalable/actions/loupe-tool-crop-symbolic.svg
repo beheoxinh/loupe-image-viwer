@@ -1,0 +1,6 @@
+<svg width="16" height="16">
+  <g fill="#474747">
+    <path d="M3 1h2v10h10v2H3z"/>
+    <path d="M1 3h1v2H1zm5 0h7v7h-2V5H6zm5 11h2v1h-2z"/>
+  </g>
+</svg>

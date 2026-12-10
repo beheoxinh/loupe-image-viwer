@@ -15,31 +15,39 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use std::borrow::Cow;
 use std::fmt::{Display, Write};
 
 pub use gettextrs::gettext;
 
 fn freplace(s: String, args: impl IntoIterator<Item = impl Display>) -> String {
-    if !s.contains("{}") {
+    if !s.contains('{') {
         return s;
     }
 
+    let Some((mut before, mut rest)) = s.split_once("{}") else {
+        return s;
+    };
+
     let mut out = String::with_capacity(s.len());
-    let mut rest = s.as_str();
     let mut args = args.into_iter();
 
-    while let Some((before, after)) = rest.split_once("{}") {
+    loop {
         out.push_str(before);
         if let Some(arg) = args.next() {
             let _ = write!(out, "{arg}");
         } else {
             out.push_str("{}");
         }
-        rest = after;
-    }
 
-    out.push_str(rest);
-    out
+        if let Some((next_before, next_rest)) = rest.split_once("{}") {
+            before = next_before;
+            rest = next_rest;
+        } else {
+            out.push_str(rest);
+            return out;
+        }
+    }
 }
 
 pub fn gettext_f(format: &str, args: impl IntoIterator<Item = impl Display>) -> String {
@@ -49,18 +57,46 @@ pub fn gettext_f(format: &str, args: impl IntoIterator<Item = impl Display>) -> 
 
 pub fn ngettext(format: &str, format_plural: &str, n: u32) -> String {
     let s = gettextrs::ngettext(format, format_plural, n);
-    freplace(apply_unicode_escapes(&s).unwrap_or(s), [n])
+    freplace(apply_unicode_escapes_owned(s), [n])
 }
 
 /// Same as `gettext` but evaluates unicode escape sequences
 pub fn ugettext(msgid: &str) -> String {
     let msg = gettext(msgid);
-    apply_unicode_escapes(&msg).unwrap_or(msg)
+    apply_unicode_escapes_owned(msg)
 }
 
-enum State {
-    None,
-    UnicodeHex,
+fn apply_unicode_escapes_owned(s: String) -> String {
+    match apply_unicode_escapes_cow(&s) {
+        Some(Cow::Owned(new)) => new,
+        Some(Cow::Borrowed(_)) | None => s,
+    }
+}
+
+fn apply_unicode_escapes_cow(s: &str) -> Option<Cow<'_, str>> {
+    if !s.contains('\\') {
+        return Some(Cow::Borrowed(s));
+    }
+
+    let Some((mut before, mut after)) = s.split_once(r"\u{") else {
+        return Some(Cow::Borrowed(s));
+    };
+
+    let mut out = String::with_capacity(s.len());
+
+    loop {
+        out.push_str(before);
+        let (hex, rest) = after.split_once('}')?;
+        out.push(hex_to_char(hex)?);
+
+        if let Some((next_before, next_after)) = rest.split_once(r"\u{") {
+            before = next_before;
+            after = next_after;
+        } else {
+            out.push_str(rest);
+            return Some(Cow::Owned(out));
+        }
+    }
 }
 
 /// Replace unicode escape sequences with the actual `char`
@@ -71,38 +107,7 @@ enum State {
 ///    Some("abc \u{03a6} \u{2764} d".into())
 /// );
 pub fn apply_unicode_escapes(s: impl AsRef<str>) -> Option<String> {
-    let mut state = State::None;
-    let mut new = String::new();
-    let mut hex = String::new();
-    let mut char_iter = s.as_ref().chars();
-    while let Some(c) = char_iter.next() {
-        match state {
-            State::None if c == '\\' => {
-                let mut lookahead = char_iter.clone();
-                if lookahead.next() == Some('u') && lookahead.next() == Some('{') {
-                    char_iter = lookahead;
-                    state = State::UnicodeHex;
-                } else {
-                    new.push('\\');
-                }
-            }
-            State::None => new.push(c),
-            State::UnicodeHex => {
-                if c == '}' {
-                    new.push(hex_to_char(&hex)?);
-                    hex.clear();
-                    state = State::None;
-                } else {
-                    hex.push(c);
-                }
-            }
-        }
-    }
-
-    match state {
-        State::None => Some(new),
-        State::UnicodeHex => None,
-    }
+    apply_unicode_escapes_cow(s.as_ref()).map(Cow::into_owned)
 }
 
 /// Convert hex string to char
@@ -156,6 +161,30 @@ mod tests {
         assert_eq!(
             freplace("no placeholders".to_string(), ["unused"]),
             "no placeholders"
+        );
+        assert_eq!(
+            freplace("{single} {braces}".to_string(), ["unused"]),
+            "{single} {braces}"
+        );
+    }
+
+    #[test]
+    fn fast_paths_handle_no_backslash_and_escaped_backslash() {
+        assert_eq!(
+            apply_unicode_escapes("plain text without escapes"),
+            Some("plain text without escapes".to_string())
+        );
+        assert_eq!(
+            apply_unicode_escapes(r"\\u{03a6}"),
+            Some(r"\Φ".to_string())
+        );
+        assert_eq!(
+            apply_unicode_escapes_owned("no backslash".to_string()),
+            "no backslash"
+        );
+        assert_eq!(
+            apply_unicode_escapes_owned(r"\n kept".to_string()),
+            r"\n kept"
         );
     }
 }

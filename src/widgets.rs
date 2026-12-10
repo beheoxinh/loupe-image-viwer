@@ -34,7 +34,11 @@ mod sliding_view;
 mod window;
 
 pub use drag_overlay::LpDragOverlay;
-pub use draw::{DrawFilter, DrawTool, LpDrawCanvas};
+pub use draw::{
+    Adjustments, Anchor9, BlendMode, CanvasLayoutConfig, CellFitMode, CollageConfig, CompareMode,
+    CropAspect, DrawFilter, DrawTool, FillMode, FilterPreset, FrameBackdrop, GuideOverlay,
+    Histogram, LayerSummary, LayoutTemplate, LpDrawCanvas, RedactMode, StrokeStyle, TextAlign,
+};
 pub use edit_window::LpEditWindow;
 pub use error_details::LpErrorDetails;
 pub use image::LpImage;

@@ -1065,9 +1065,12 @@ impl LpPrint {
                 .context("Failed to render image for printing")?
         };
 
-        let (image_surface, surface_width, surface_height) = {
+        let (bytes, stride, surface_width, surface_height) = {
             let width = texture.width();
             let height = texture.height();
+            if !(1..=MAX_SURFACE_DIM).contains(&width) || !(1..=MAX_SURFACE_DIM).contains(&height) {
+                anyhow::bail!("Invalid rendered print surface dimensions: {width}x{height}");
+            }
             let mut downloader = gdk::TextureDownloader::new(&texture);
             downloader.set_format(gdk::MemoryFormat::B8g8r8a8Premultiplied);
 
@@ -1075,24 +1078,8 @@ impl LpPrint {
             drop(downloader);
             drop(texture);
 
-            let data = bytes.to_vec();
-            drop(bytes);
-
-            if !(1..=MAX_SURFACE_DIM).contains(&width) || !(1..=MAX_SURFACE_DIM).contains(&height) {
-                anyhow::bail!("Invalid rendered print surface dimensions: {width}x{height}");
-            }
             let stride = i32::try_from(stride).context("Invalid surface stride")?;
-
-            let surface = cairo::ImageSurface::create_for_data(
-                data,
-                cairo::Format::ARgb32,
-                width,
-                height,
-                stride,
-            )
-            .context("Failed to create Cairo image surface for printing")?;
-
-            (surface, width, height)
+            (bytes, stride, width, height)
         };
 
         let dpi = self.dpi();
@@ -1106,31 +1093,62 @@ impl LpPrint {
             anyhow::bail!("Invalid paper dimensions: {paper_width}x{paper_height}");
         }
 
-        let cairo_surface =
-            cairo::PdfSurface::for_stream(paper_width, paper_height, output_stream.into_write())?;
-
-        let cairo_context = cairo::Context::new(&cairo_surface)?;
-        cairo_context.scale(72.0 / dpi, 72.0 / dpi);
-
         let margin_left = self.effective_margin_left();
         let margin_top = self.effective_margin_top();
 
-        if (surface_width as f64 - user_width).abs() > 0.5
-            || (surface_height as f64 - user_height).abs() > 0.5
-        {
-            cairo_context.translate(margin_left, margin_top);
-            cairo_context.scale(
-                user_width / surface_width as f64,
-                user_height / surface_height as f64,
-            );
-            cairo_context.set_source_surface(&image_surface, 0.0, 0.0)?;
-        } else {
-            cairo_context.set_source_surface(&image_surface, margin_left, margin_top)?;
-        }
+        let pdf_bytes = gio::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
+            let data = bytes.to_vec();
+            drop(bytes);
 
-        cairo_context.paint()?;
-        drop(cairo_context);
-        cairo_surface.finish_output_stream().map_err(|x| x.error)?;
+            let image_surface = cairo::ImageSurface::create_for_data(
+                data,
+                cairo::Format::ARgb32,
+                surface_width,
+                surface_height,
+                stride,
+            )
+            .context("Failed to create Cairo image surface for printing")?;
+
+            let cairo_surface =
+                cairo::PdfSurface::for_stream(paper_width, paper_height, Vec::<u8>::new())?;
+
+            let cairo_context = cairo::Context::new(&cairo_surface)?;
+            cairo_context.scale(72.0 / dpi, 72.0 / dpi);
+
+            if (surface_width as f64 - user_width).abs() > 0.5
+                || (surface_height as f64 - user_height).abs() > 0.5
+            {
+                cairo_context.translate(margin_left, margin_top);
+                cairo_context.scale(
+                    user_width / surface_width as f64,
+                    user_height / surface_height as f64,
+                );
+                cairo_context.set_source_surface(&image_surface, 0.0, 0.0)?;
+            } else {
+                cairo_context.set_source_surface(&image_surface, margin_left, margin_top)?;
+            }
+
+            cairo_context.paint()?;
+            drop(cairo_context);
+            let stream = cairo_surface
+                .finish_output_stream()
+                .map_err(|x| x.error)?;
+            let pdf_bytes = *stream
+                .downcast::<Vec<u8>>()
+                .map_err(|_| anyhow::anyhow!("Unexpected Cairo PDF stream buffer"))?;
+
+            Ok(pdf_bytes)
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("Print rendering task failed"))??;
+
+        output_stream
+            .write_all_future(pdf_bytes, glib::Priority::DEFAULT)
+            .await
+            .map_err(|(_, err)| err)?;
+        output_stream
+            .close_future(glib::Priority::DEFAULT)
+            .await?;
 
         Ok(())
     }

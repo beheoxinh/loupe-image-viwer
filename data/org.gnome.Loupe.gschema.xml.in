@@ -31,5 +31,32 @@
       <default>false</default>
       <summary>Whether the window was maximized</summary>
     </key>
+    <key name="sort-order" type="s">
+      <default>'name'</default>
+      <summary>Image sort order</summary>
+      <description>Sorting criterion used when ordering images in the folder view (for example, name, date, or size).</description>
+    </key>
+    <key name="sort-descending" type="b">
+      <default>false</default>
+      <summary>Sort images in descending order</summary>
+      <description>Whether to reverse the active image sort order.</description>
+    </key>
+    <key name="export-jpeg-quality" type="i">
+      <range min="10" max="100"/>
+      <default>92</default>
+      <summary>JPEG export quality</summary>
+      <description>Compression quality percentage used when exporting images as JPEG.</description>
+    </key>
+    <key name="export-png-compression" type="i">
+      <range min="0" max="9"/>
+      <default>6</default>
+      <summary>PNG export compression level</summary>
+      <description>Zlib compression level (0 for no compression, 9 for maximum compression) used when exporting images as PNG.</description>
+    </key>
+    <key name="edit-grid-enabled" type="b">
+      <default>false</default>
+      <summary>Show alignment grid in editor</summary>
+      <description>Whether to display the rule-of-thirds/alignment grid overlay while editing images.</description>
+    </key>
   </schema>
 </schemalist>

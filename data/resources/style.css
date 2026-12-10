@@ -90,7 +90,7 @@
 }
 
 .fullscreen revealer:not(.raised) .fullscreen-osd {
-  color: rgba(255, 255, 255, 0.9);
+  color: inherit;
   background-color: var(--osd-background-color);
 }
 

@@ -18,16 +18,35 @@
 
 use super::*;
 
+static SRGB_LINEAR_LUT: LazyLock<[f32; 256]> = LazyLock::new(|| {
+    std::array::from_fn(|i| {
+        let v = i as f32 / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    })
+});
+
+#[inline]
 fn srgb_linear(v: f32) -> f32 {
-    if v <= 0.04045 {
-        v / 12.92
-    } else {
-        ((v + 0.055) / 1.055).powf(2.4)
-    }
+    let idx = ((v.clamp(0.0, 1.0) * 255.0).round() as usize).min(255);
+    SRGB_LINEAR_LUT[idx]
 }
 
 fn relative_luminance_rgb(r: f32, g: f32, b: f32) -> f32 {
     0.2126 * srgb_linear(r) + 0.7152 * srgb_linear(g) + 0.0722 * srgb_linear(b)
+}
+
+fn download_format(format: gdk::MemoryFormat) -> gdk::MemoryFormat {
+    match format {
+        gdk::MemoryFormat::R8g8b8a8
+        | gdk::MemoryFormat::R8g8b8a8Premultiplied
+        | gdk::MemoryFormat::B8g8r8a8
+        | gdk::MemoryFormat::B8g8r8a8Premultiplied => format,
+        _ => gdk::MemoryFormat::R8g8b8a8,
+    }
 }
 
 struct ContrastStats {
@@ -58,14 +77,27 @@ impl ContrastStats {
         }
     }
 
-    fn scan_rgba(
+    fn scan_pixels(
         &mut self,
         bytes: &[u8],
         width: usize,
         height: usize,
         row_stride: usize,
         step: usize,
+        format: gdk::MemoryFormat,
     ) {
+        let (is_bgra, is_premul) = match format {
+            gdk::MemoryFormat::R8g8b8a8 => (false, false),
+            gdk::MemoryFormat::R8g8b8a8Premultiplied => (false, true),
+            gdk::MemoryFormat::B8g8r8a8 => (true, false),
+            gdk::MemoryFormat::B8g8r8a8Premultiplied => (true, true),
+            other => {
+                tracing::warn!("Unexpected texture format for background guess: {other:?}");
+                (false, false)
+            }
+        };
+
+        let lut = &*SRGB_LINEAR_LUT;
         let step = step.max(1);
         for y in (0..height).step_by(step) {
             let Some(row_start) = y.checked_mul(row_stride) else {
@@ -79,10 +111,11 @@ impl ContrastStats {
             };
             for x in (0..width).step_by(step) {
                 let px = x * 4;
-                let r = row[px];
-                let g = row[px + 1];
-                let b = row[px + 2];
-                let a = row[px + 3];
+                let (r, g, b, a) = if is_bgra {
+                    (row[px + 2], row[px + 1], row[px], row[px + 3])
+                } else {
+                    (row[px], row[px + 1], row[px + 2], row[px + 3])
+                };
 
                 self.total_pixels += 1;
 
@@ -93,12 +126,26 @@ impl ContrastStats {
                 if a == 0 {
                     self.completely_transparent += 1;
                 } else {
-                    let alpha = a as f32 / 255.;
-                    let inv_alpha = 1. - alpha;
-                    let fg_r = (r as f32 / 255.) * alpha + self.bg_r * inv_alpha;
-                    let fg_g = (g as f32 / 255.) * alpha + self.bg_g * inv_alpha;
-                    let fg_b = (b as f32 / 255.) * alpha + self.bg_b * inv_alpha;
-                    let fg_lum = relative_luminance_rgb(fg_r, fg_g, fg_b);
+                    let fg_lum = if a == 255 {
+                        0.2126 * lut[r as usize] + 0.7152 * lut[g as usize] + 0.0722 * lut[b as usize]
+                    } else {
+                        let alpha = a as f32 / 255.;
+                        let inv_alpha = 1. - alpha;
+                        let (fg_r, fg_g, fg_b) = if is_premul {
+                            (
+                                (r as f32 / 255. + self.bg_r * inv_alpha).clamp(0., 1.),
+                                (g as f32 / 255. + self.bg_g * inv_alpha).clamp(0., 1.),
+                                (b as f32 / 255. + self.bg_b * inv_alpha).clamp(0., 1.),
+                            )
+                        } else {
+                            (
+                                (r as f32 / 255.) * alpha + self.bg_r * inv_alpha,
+                                (g as f32 / 255.) * alpha + self.bg_g * inv_alpha,
+                                (b as f32 / 255.) * alpha + self.bg_b * inv_alpha,
+                            )
+                        };
+                        relative_luminance_rgb(fg_r, fg_g, fg_b)
+                    };
 
                     let (l1, l2) = if self.bg_lum >= fg_lum {
                         (self.bg_lum, fg_lum)
@@ -263,10 +310,18 @@ impl imp::LpImage {
                     if w <= 0 || h <= 0 {
                         continue;
                     }
+                    let scan_format = download_format(tex.format());
                     let mut downloader = gdk::TextureDownloader::new(&tex);
-                    downloader.set_format(gdk::MemoryFormat::R8g8b8a8);
+                    downloader.set_format(scan_format);
                     let (bytes, row_stride) = downloader.download_bytes();
-                    stats.scan_rgba(bytes.as_ref(), w as usize, h as usize, row_stride, stride_px);
+                    stats.scan_pixels(
+                        bytes.as_ref(),
+                        w as usize,
+                        h as usize,
+                        row_stride,
+                        stride_px,
+                        scan_format,
+                    );
                 }
                 Some(stats.finish(default_color, alternate_color))
             });
@@ -293,20 +348,22 @@ impl imp::LpImage {
         if tex_width <= 0 || tex_height <= 0 {
             return None;
         }
+        let scan_format = download_format(texture.format());
         let mut downloader: gdk::TextureDownloader = gdk::TextureDownloader::new(&texture);
-        downloader.set_format(gdk::MemoryFormat::R8g8b8a8);
+        downloader.set_format(scan_format);
         let (bytes, stride) = downloader.download_bytes();
         drop(downloader);
         drop(texture);
 
         let handle = gio::spawn_blocking(move || {
             let mut stats = ContrastStats::new(default_color);
-            stats.scan_rgba(
+            stats.scan_pixels(
                 bytes.as_ref(),
                 tex_width as usize,
                 tex_height as usize,
                 stride,
                 1,
+                scan_format,
             );
             Some(stats.finish(default_color, alternate_color))
         });

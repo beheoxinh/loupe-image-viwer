@@ -42,6 +42,7 @@ use strum::IntoEnumIterator;
 use crate::application::LpApplication;
 use crate::config;
 use crate::deps::*;
+use crate::file_model::SortOrder;
 use crate::util::Direction;
 use crate::util::gettext::*;
 use crate::util::root::ParentWindow;
@@ -106,6 +107,10 @@ mod imp {
 
         #[property(get = Self::is_showing_image)]
         pub(super) is_showing_image: PhantomData<bool>,
+        #[property(get, set = Self::set_sort_order, explicit_notify)]
+        pub(super) sort_order: RefCell<String>,
+        #[property(get, set = Self::set_sort_descending, explicit_notify)]
+        pub(super) sort_descending: Cell<bool>,
 
         /// Motion controller for complete window
         pub(super) motion_controller: gtk::EventControllerMotion,
@@ -148,6 +153,28 @@ mod imp {
             self.parent_constructed();
 
             let obj = self.obj();
+
+            let (initial_sort_order, initial_sort_descending) =
+                if let Some(app) = gio::Application::default().and_downcast::<LpApplication>() {
+                    let settings = app.settings();
+                    if settings
+                        .settings_schema()
+                        .is_some_and(|s| s.has_key("sort-order") && s.has_key("sort-descending"))
+                    {
+                        (
+                            SortOrder::from_key(&settings.string("sort-order"))
+                                .as_key()
+                                .to_string(),
+                            settings.boolean("sort-descending"),
+                        )
+                    } else {
+                        (SortOrder::Name.as_key().to_string(), false)
+                    }
+                } else {
+                    (SortOrder::Name.as_key().to_string(), false)
+                };
+            *self.sort_order.borrow_mut() = initial_sort_order;
+            self.sort_descending.set(initial_sort_descending);
 
             Action::add_bindings(&obj);
 
@@ -304,7 +331,43 @@ mod imp {
             );
 
             current_image_signals.connect_closure(
-                "notify::error",
+                "notify::editable",
+                false,
+                glib::closure_local!(
+                    #[watch]
+                    obj,
+                    move |_: &LpImage, _: &glib::ParamSpec| {
+                        obj.update_image_actions_status();
+                    }
+                ),
+            );
+
+            current_image_signals.connect_closure(
+                "notify::has-animation",
+                false,
+                glib::closure_local!(
+                    #[watch]
+                    obj,
+                    move |_: &LpImage, _: &glib::ParamSpec| {
+                        obj.update_image_actions_status();
+                    }
+                ),
+            );
+
+            current_image_signals.connect_closure(
+                "notify::animation-paused",
+                false,
+                glib::closure_local!(
+                    #[watch]
+                    obj,
+                    move |_: &LpImage, _: &glib::ParamSpec| {
+                        obj.update_image_actions_status();
+                    }
+                ),
+            );
+
+            current_image_signals.connect_closure(
+                "notify::is-error",
                 false,
                 glib::closure_local!(
                     #[watch]
@@ -506,6 +569,25 @@ mod imp {
                     .current_page()
                     .is_some_and(|page| !page.image().is_error())
             })
+        }
+
+        fn set_sort_order(&self, key: String) {
+            let normalized = SortOrder::from_key(&key).as_key().to_string();
+            if *self.sort_order.borrow() == normalized {
+                return;
+            }
+            *self.sort_order.borrow_mut() = normalized;
+            self.obj().notify_sort_order();
+            self.obj().apply_sort_settings();
+        }
+
+        fn set_sort_descending(&self, descending: bool) {
+            if self.sort_descending.get() == descending {
+                return;
+            }
+            self.sort_descending.set(descending);
+            self.obj().notify_sort_descending();
+            self.obj().apply_sort_settings();
         }
     }
 }
@@ -725,6 +807,10 @@ impl LpImageWindow {
 
         let Some(file) = self.imp().image_view.current_file() else {
             tracing::error!("Could not load a path for the current image.");
+            self.window_show_toast(
+                &gettext("Could not open the image in the external editor"),
+                adw::ToastPriority::High,
+            );
             return;
         };
 
@@ -844,8 +930,118 @@ impl LpImageWindow {
         }
     }
 
+    fn apply_sort_settings(&self) {
+        let order = SortOrder::from_key(&self.imp().sort_order.borrow());
+        let descending = self.imp().sort_descending.get();
+        self.image_view().set_sort_order(order, descending);
+
+        if let Some(app) = gio::Application::default().and_downcast::<LpApplication>() {
+            let settings = app.settings();
+            if settings
+                .settings_schema()
+                .is_some_and(|s| s.has_key("sort-order") && s.has_key("sort-descending"))
+            {
+                if let Err(err) = settings.set_string("sort-order", order.as_key()) {
+                    tracing::warn!("Failed to save sort-order setting: {err}");
+                }
+                if let Err(err) = settings.set_boolean("sort-descending", descending) {
+                    tracing::warn!("Failed to save sort-descending setting: {err}");
+                }
+            }
+        }
+    }
+
+    async fn reload(&self) {
+        if let Some(current_page) = self.imp().image_view.current_page() {
+            current_page.image().reload().await;
+        } else {
+            tracing::error!("No current image to reload");
+            self.window_show_toast(&gettext("No image to reload"), adw::ToastPriority::High);
+        }
+    }
+
+    fn toggle_animation(&self) {
+        if let Some(image) = self.image_view().current_image()
+            && let Some(pspec) = image.find_property("animation-paused")
+            && pspec.flags().contains(glib::ParamFlags::WRITABLE)
+        {
+            let paused = image.property::<bool>("animation-paused");
+            image.set_property("animation-paused", !paused);
+        }
+    }
+
+    fn copy_path(&self) {
+        let Some(image) = self.image_view().current_image() else {
+            tracing::error!("No current image to copy path from");
+            self.window_show_toast(
+                &gettext("Could not copy file path"),
+                adw::ToastPriority::High,
+            );
+            return;
+        };
+        let path_str = image
+            .metadata()
+            .host_path()
+            .map(|p| p.display().to_string())
+            .or_else(|| {
+                image
+                    .file()
+                    .and_then(|f| f.path().map(|p| p.display().to_string()))
+            })
+            .or_else(|| image.file().map(|f| f.uri().to_string()));
+
+        if let Some(path_str) = path_str {
+            self.display().clipboard().set_text(&path_str);
+            self.window_show_toast(
+                &gettext("File path copied to clipboard"),
+                adw::ToastPriority::Normal,
+            );
+        } else {
+            tracing::error!("Current image has no file path or URI");
+            self.window_show_toast(
+                &gettext("Could not copy file path"),
+                adw::ToastPriority::High,
+            );
+        }
+    }
+
+    async fn open_folder(&self) {
+        let Some(file) = self.image_view().current_file() else {
+            tracing::error!("No current file to open containing folder");
+            self.window_show_toast(
+                &gettext("Could not open containing folder"),
+                adw::ToastPriority::High,
+            );
+            return;
+        };
+
+        let launcher = gtk::FileLauncher::new(Some(&file));
+        if let Err(err) = launcher
+            .open_containing_folder_future(self.try_window().as_ref())
+            .await
+            && !err.matches(gtk::DialogError::Dismissed)
+        {
+            tracing::error!("Could not open containing folder: {err}");
+            self.window_show_toast(
+                &gettext("Could not open containing folder"),
+                adw::ToastPriority::High,
+            );
+        }
+    }
+
     fn rotate_image(&self, angle: f64) {
-        self.imp().image_view.rotate_image(angle)
+        let Some(page) = self.imp().image_view.current_page() else {
+            tracing::error!("No current image to rotate");
+            self.window_show_toast(&gettext("Could not rotate image"), adw::ToastPriority::High);
+            return;
+        };
+        let image = page.image();
+        if !image.is_loaded() || image.is_error() {
+            tracing::error!("Cannot rotate unloaded or errored image");
+            self.window_show_toast(&gettext("Could not rotate image"), adw::ToastPriority::High);
+            return;
+        }
+        self.imp().image_view.rotate_image(angle);
     }
 
     async fn set_background(&self) {
@@ -891,6 +1087,10 @@ impl LpImageWindow {
 
         if let Err(e) = imp.image_view.copy() {
             tracing::error!("Failed to copy to clipboard: {}", e);
+            self.window_show_toast(
+                &gettext("Failed to copy image to clipboard"),
+                adw::ToastPriority::High,
+            );
         } else {
             self.window_show_toast(
                 &gettext("Image copied to clipboard"),
@@ -906,6 +1106,10 @@ impl LpImageWindow {
             image_view.current_file().and_then(|x| x.path()),
         ) else {
             tracing::error!("No file to trash");
+            self.window_show_toast(
+                &gettext("Failed to move image to trash"),
+                adw::ToastPriority::High,
+            );
             return;
         };
 
@@ -949,7 +1153,7 @@ impl LpImageWindow {
                     tracing::error!("Failed to delete file {path:?}: {err}");
                     self.window_show_toast(
                         &gettext("Failed to move image to trash"),
-                        adw::ToastPriority::Normal,
+                        adw::ToastPriority::High,
                     );
                 }
             }
@@ -961,6 +1165,7 @@ impl LpImageWindow {
         let image_view = self.image_view();
         let Some(path) = image_view.current_file().and_then(|x| x.path()) else {
             tracing::error!("No file to delete");
+            self.window_show_toast(&gettext("Failed to delete image"), adw::ToastPriority::High);
             return;
         };
 
@@ -995,7 +1200,7 @@ impl LpImageWindow {
                 tracing::error!("Failed to delete file {path:?}: {err}");
                 self.window_show_toast(
                     &gettext("Failed to delete image"),
-                    adw::ToastPriority::Normal,
+                    adw::ToastPriority::High,
                 );
             }
         }
@@ -1039,6 +1244,8 @@ impl LpImageWindow {
 
         self.action_set_enabled(&Action::Open, true);
         self.action_set_enabled(&Action::About, true);
+        self.action_set_enabled(&Action::SortOrder, true);
+        self.action_set_enabled(&Action::SortDescending, true);
 
         // Actions that are enabled if the image is shown
         const ACTIONS_SHOWN: &[Action] = &[
@@ -1125,6 +1332,36 @@ impl LpImageWindow {
             .is_some_and(|file| file.path().is_some());
         self.action_set_enabled(&Action::Trash, can_trash_or_delete);
         self.action_set_enabled(&Action::Delete, can_trash_or_delete);
+        self.action_set_enabled(&Action::CopyPath, enabled_current);
+        self.action_set_enabled(&Action::OpenFolder, can_trash_or_delete);
+
+        let current_image = self.imp().image_view.current_image();
+        let has_animation = enabled_shown
+            && current_image.as_ref().is_some_and(|img| {
+                img.find_property("has-animation")
+                    .is_some_and(|_| img.property::<bool>("has-animation"))
+            });
+        let animation_paused = has_animation
+            && current_image.as_ref().is_some_and(|img| {
+                img.find_property("animation-paused")
+                    .is_some_and(|_| img.property::<bool>("animation-paused"))
+            });
+        let can_toggle_animation = has_animation
+            && current_image.as_ref().is_some_and(|img| {
+                img.find_property("animation-paused")
+                    .is_some_and(|pspec| pspec.flags().contains(glib::ParamFlags::WRITABLE))
+            });
+
+        let anim_btn = self.image_view().animation_button();
+        anim_btn.set_visible(can_toggle_animation);
+        if animation_paused {
+            anim_btn.set_icon_name("media-playback-start-symbolic");
+            anim_btn.set_tooltip_text(Some(&gettext("Play Animation")));
+        } else {
+            anim_btn.set_icon_name("media-playback-pause-symbolic");
+            anim_btn.set_tooltip_text(Some(&gettext("Pause Animation")));
+        }
+        self.action_set_enabled(&Action::ToggleAnimation, can_toggle_animation);
 
         let is_fullscreen = self.try_window().is_some_and(|w| w.is_fullscreen());
         self.action_set_enabled(&Action::LeaveFullscreen, is_fullscreen);

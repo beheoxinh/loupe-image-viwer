@@ -279,6 +279,121 @@ impl TiledImage {
         }
     }
 
+    fn iter_layer_tiles<'a>(
+        layer_zoom_level: ZoomLevel,
+        layer: &'a TileLayer,
+        visible_area_100: Option<&'a graphene::Rect>,
+    ) -> impl Iterator<Item = &'a Tile> + 'a {
+        let layer_zoom = level_to_zoom(layer_zoom_level) as f32;
+        let layer_visible = visible_area_100.and_then(|area| {
+            if layer_zoom.is_finite() && layer_zoom > 0. {
+                Some(area.scale(layer_zoom, layer_zoom))
+            } else {
+                None
+            }
+        });
+        layer.tiles.values().rev().filter(move |tile| {
+            let Some(ref visible) = layer_visible else {
+                return visible_area_100.is_none();
+            };
+            tile.area_with_bleed().intersection(visible).is_some()
+        })
+    }
+
+    /// Returns `true` when the layer matching `zoom` exists and completely covers
+    /// the visible viewport (clamped to frame bounds).
+    pub fn exact_layer_covers(
+        &self,
+        zoom: f64,
+        visible_area_100: Option<&graphene::Rect>,
+    ) -> bool {
+        if !zoom.is_finite() || zoom <= 0. {
+            return false;
+        }
+        if let Some(area) = visible_area_100
+            && (!area.x().is_finite()
+                || !area.y().is_finite()
+                || !area.width().is_finite()
+                || !area.height().is_finite()
+                || area.width() <= 0.
+                || area.height() <= 0.)
+        {
+            return false;
+        }
+
+        let zoom_level = zoom_to_level(zoom);
+        let Some(layer) = self.tile_layers.get(&zoom_level) else {
+            return false;
+        };
+        if layer.tiles.is_empty() {
+            return false;
+        }
+
+        match layer.covering {
+            Covering::Tiling(tiling) => {
+                if !tiling.zoom.is_finite() || tiling.zoom <= 0. {
+                    return false;
+                }
+                let (scaled_w, scaled_h) = tiling.scaled_dimensions();
+                if scaled_w == 0 || scaled_h == 0 {
+                    return false;
+                }
+                let check_area = match visible_area_100 {
+                    Some(area) => area.scale(tiling.zoom as f32, tiling.zoom as f32),
+                    None => graphene::Rect::new(0., 0., scaled_w as f32, scaled_h as f32),
+                };
+
+                let mut any_tile = false;
+                let mut all_present = true;
+                tiling.for_each_relevant_tile(&check_area, |tile_instruction| {
+                    any_tile = true;
+                    if !layer.tiles.contains_key(&tile_instruction.coordinates) {
+                        all_present = false;
+                    }
+                });
+                any_tile && all_present
+            }
+            Covering::Simple => {
+                let layer_zoom = level_to_zoom(zoom_level) as f32;
+                if !layer_zoom.is_finite() || layer_zoom <= 0. {
+                    return false;
+                }
+
+                let frame_bounds = self.original_dimensions.and_then(|(w, h)| {
+                    if w == 0 || h == 0 {
+                        None
+                    } else {
+                        Some(graphene::Rect::new(
+                            0.,
+                            0.,
+                            w as f32 * layer_zoom,
+                            h as f32 * layer_zoom,
+                        ))
+                    }
+                });
+
+                let target = match (visible_area_100, frame_bounds) {
+                    (Some(area), Some(frame)) => {
+                        let Some(inter) = area.scale(layer_zoom, layer_zoom).intersection(&frame)
+                        else {
+                            return false;
+                        };
+                        inter
+                    }
+                    (Some(area), None) => area.scale(layer_zoom, layer_zoom),
+                    (None, Some(frame)) => frame,
+                    (None, None) => return false,
+                };
+
+                if target.width() <= 0. || target.height() <= 0. {
+                    return false;
+                }
+
+                rect_covered_by_tiles(&target, layer.tiles.values())
+            }
+        }
+    }
+
     fn iter_tiles_back_to_front<'a>(
         &'a self,
         zoom: f64,
@@ -289,20 +404,7 @@ impl TiledImage {
             .range(..zoom_level)
             .chain(self.tile_layers.range(zoom_level..).rev())
             .flat_map(move |(layer_zoom_level, layer)| {
-                let layer_zoom = level_to_zoom(*layer_zoom_level) as f32;
-                let layer_visible = visible_area_100.and_then(|area| {
-                    if layer_zoom.is_finite() && layer_zoom > 0. {
-                        Some(area.scale(layer_zoom, layer_zoom))
-                    } else {
-                        None
-                    }
-                });
-                layer.tiles.values().rev().filter(move |tile| {
-                    let Some(ref visible) = layer_visible else {
-                        return visible_area_100.is_none();
-                    };
-                    tile.area_with_bleed().intersection(visible).is_some()
-                })
+                Self::iter_layer_tiles(*layer_zoom_level, layer, visible_area_100)
             })
     }
 
@@ -327,10 +429,20 @@ impl TiledImage {
         // Scale from application pixels back to physical pixels
         snapshot.scale(1. / options.scaling as f32, 1. / options.scaling as f32);
         let mut rendered_count = 0usize;
-        // reverse to put least fitting tiles in the background
-        for tile in self.iter_tiles_back_to_front(zoom, visible_area_100) {
-            tile.add_to_snapshot(snapshot, zoom, options);
-            rendered_count += 1;
+        let zoom_level = zoom_to_level(zoom);
+        if self.exact_layer_covers(zoom, visible_area_100)
+            && let Some(exact_layer) = self.tile_layers.get(&zoom_level)
+        {
+            for tile in Self::iter_layer_tiles(zoom_level, exact_layer, visible_area_100) {
+                tile.add_to_snapshot(snapshot, zoom, options);
+                rendered_count += 1;
+            }
+        } else {
+            // reverse to put least fitting tiles in the background
+            for tile in self.iter_tiles_back_to_front(zoom, visible_area_100) {
+                tile.add_to_snapshot(snapshot, zoom, options);
+                rendered_count += 1;
+            }
         }
         // reset scale
         snapshot.scale(options.scaling as f32, options.scaling as f32);
@@ -756,6 +868,65 @@ pub fn level_to_zoom(zoom_level: u32) -> f64 {
 
 pub fn zoom_normalize(zoom: f64) -> f64 {
     level_to_zoom(zoom_to_level(zoom))
+}
+
+fn rect_covered_by_tiles<'a>(
+    target: &graphene::Rect,
+    tiles: impl Iterator<Item = &'a Tile>,
+) -> bool {
+    let mut uncovered = vec![*target];
+
+    for tile in tiles {
+        let tile_area = tile.area();
+        if tile_area.width() <= 0. || tile_area.height() <= 0. {
+            continue;
+        }
+
+        let mut next_uncovered = Vec::with_capacity(uncovered.len());
+        for rect in uncovered {
+            let Some(inter) = rect.intersection(&tile_area) else {
+                next_uncovered.push(rect);
+                continue;
+            };
+            if inter.width() <= 0. || inter.height() <= 0. {
+                next_uncovered.push(rect);
+                continue;
+            }
+
+            let rx0 = rect.x();
+            let ry0 = rect.y();
+            let rx1 = rx0 + rect.width();
+            let ry1 = ry0 + rect.height();
+
+            let ix0 = inter.x();
+            let iy0 = inter.y();
+            let ix1 = ix0 + inter.width();
+            let iy1 = iy0 + inter.height();
+
+            if iy0 > ry0 {
+                next_uncovered.push(graphene::Rect::new(rx0, ry0, rx1 - rx0, iy0 - ry0));
+            }
+            if iy1 < ry1 {
+                next_uncovered.push(graphene::Rect::new(rx0, iy1, rx1 - rx0, ry1 - iy1));
+            }
+            if ix0 > rx0 {
+                next_uncovered.push(graphene::Rect::new(rx0, iy0, ix0 - rx0, iy1 - iy0));
+            }
+            if ix1 < rx1 {
+                next_uncovered.push(graphene::Rect::new(ix1, iy0, rx1 - ix1, iy1 - iy0));
+            }
+        }
+
+        if next_uncovered.is_empty() {
+            return true;
+        }
+        if next_uncovered.len() > 256 {
+            return false;
+        }
+        uncovered = next_uncovered;
+    }
+
+    uncovered.is_empty()
 }
 
 trait RectExt {
@@ -1219,5 +1390,75 @@ mod tests {
         sfb.truncate_to_first_frame();
         assert_eq!(sfb.n_frames(), 1);
         assert!(sfb.load().images[0].contains(1.0, (0, 0)));
+    }
+
+    #[test]
+    fn exact_layer_covers_checks_tiling_and_simple_layers() {
+        let mut img = TiledImage {
+            original_dimensions: Some((200, 100)),
+            ..Default::default()
+        };
+
+        let tiling_1x = Tiling {
+            origin: (0, 0),
+            tile_width: 100,
+            tile_height: 100,
+            original_dimensions: (200, 100),
+            zoom: 1.0,
+            bleed: 0,
+        };
+        img.push_tile(tiling_1x, (0, 0), dummy_texture(100, 100));
+        img.push_tile(tiling_1x, (100, 0), dummy_texture(100, 100));
+
+        // 2x layer has only the left half (0..200, 0..200 in 2x == 0..100, 0..100 in 100%)
+        let tiling_2x = Tiling {
+            origin: (0, 0),
+            tile_width: 200,
+            tile_height: 200,
+            original_dimensions: (200, 100),
+            zoom: 2.0,
+            bleed: 0,
+        };
+        img.push_tile(tiling_2x, (0, 0), dummy_texture(200, 200));
+
+        // Viewport inside left half is covered by exact 2x layer
+        let left_viewport = graphene::Rect::new(10., 10., 80., 80.);
+        assert!(img.exact_layer_covers(2.0, Some(&left_viewport)));
+
+        // Viewport spanning across missing right tile is NOT covered -> fallback required
+        let span_viewport = graphene::Rect::new(50., 10., 100., 80.);
+        assert!(!img.exact_layer_covers(2.0, Some(&span_viewport)));
+
+        // Full frame (None) is NOT covered by 2x, but IS covered by 1x
+        assert!(!img.exact_layer_covers(2.0, None));
+        assert!(img.exact_layer_covers(1.0, None));
+
+        // Unloaded zoom level returns false
+        assert!(!img.exact_layer_covers(4.0, Some(&left_viewport)));
+
+        // Covering::Simple multi-tile raster layer clamped to frame bounds
+        let mut simple_img = TiledImage {
+            original_dimensions: Some((200, 100)),
+            ..Default::default()
+        };
+        simple_img.push(Tile {
+            position: (0, 0),
+            zoom_level: zoom_to_level(1.0),
+            bleed: 0,
+            texture: dummy_texture(100, 100),
+        });
+        assert!(simple_img.exact_layer_covers(1.0, Some(&left_viewport)));
+        assert!(!simple_img.exact_layer_covers(1.0, Some(&span_viewport)));
+
+        simple_img.push(Tile {
+            position: (100, 0),
+            zoom_level: zoom_to_level(1.0),
+            bleed: 0,
+            texture: dummy_texture(100, 100),
+        });
+        // Viewport extending past frame bounds (e.g. letterboxed window) still counts as covered
+        let oversized_viewport = graphene::Rect::new(-50., -50., 400., 300.);
+        assert!(simple_img.exact_layer_covers(1.0, Some(&oversized_viewport)));
+        assert!(simple_img.exact_layer_covers(1.0, None));
     }
 }

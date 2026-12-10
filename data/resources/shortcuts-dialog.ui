@@ -24,6 +24,12 @@
         </child>
         <child>
           <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">Copy File Path</property>
+            <property name="accelerator">&lt;Ctrl&gt;&lt;Shift&gt;C</property>
+          </object>
+        </child>
+        <child>
+          <object class="AdwShortcutsItem">
             <property name="title" translatable="yes" context="shortcut window">Print Image</property>
             <property name="accelerator">&lt;Ctrl&gt;P</property>
           </object>
@@ -335,7 +341,7 @@
         <child>
           <object class="AdwShortcutsItem">
             <property name="title" translatable="yes" context="shortcut window">Crop to Selection</property>
-            <property name="accelerator">&lt;Ctrl&gt;&lt;Shift&gt;X</property>
+            <property name="accelerator">&lt;Ctrl&gt;&lt;Shift&gt;X &lt;Ctrl&gt;Return</property>
           </object>
         </child>
         <child>
@@ -392,6 +398,18 @@
             <property name="accelerator">Escape</property>
           </object>
         </child>
+        <child>
+          <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">Apply Crop or Callout</property>
+            <property name="accelerator">Return &lt;Ctrl&gt;Return</property>
+          </object>
+        </child>
+        <child>
+          <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">Cancel Crop or Callout</property>
+            <property name="accelerator">Escape</property>
+          </object>
+        </child>
       </object>
     </child>
     <child>
@@ -441,6 +459,12 @@
         </child>
         <child>
           <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">Clone Stamp</property>
+            <property name="accelerator">K</property>
+          </object>
+        </child>
+        <child>
+          <object class="AdwShortcutsItem">
             <property name="title" translatable="yes" context="shortcut window">Line</property>
             <property name="accelerator">L</property>
           </object>
@@ -477,8 +501,26 @@
         </child>
         <child>
           <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">Speech Callout</property>
+            <property name="accelerator">Q</property>
+          </object>
+        </child>
+        <child>
+          <object class="AdwShortcutsItem">
             <property name="title" translatable="yes" context="shortcut window">Fill Area</property>
             <property name="accelerator">F</property>
+          </object>
+        </child>
+        <child>
+          <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">Redact / Pixelate</property>
+            <property name="accelerator">X</property>
+          </object>
+        </child>
+        <child>
+          <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">Crop &amp; Straighten</property>
+            <property name="accelerator">C</property>
           </object>
         </child>
       </object>

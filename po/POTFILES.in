@@ -23,8 +23,11 @@ src/widgets.rs
 src/widgets/drag_overlay.rs
 src/widgets/drag_overlay.ui
 src/widgets/draw.rs
+src/widgets/draw/filters.rs
+src/widgets/draw/layers.rs
 src/widgets/edit_window.rs
 src/widgets/edit_window.ui
+src/widgets/edit_window/panels.rs
 src/widgets/error_details.rs
 src/widgets/error_details.ui
 src/widgets/image.rs

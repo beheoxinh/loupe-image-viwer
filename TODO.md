@@ -163,7 +163,19 @@
 - [x] **WS-10.1 Bộ kiểm thử đơn vị & widget thực tế (`src/widgets/draw/tests.rs` & các test module khác)**:
   - Unit tests: Multi-Layer & BlendModes, `TiledDisplayCache` 512×512 dirty tiles, `UndoPixels` tile-dedup, toàn bộ 18 Tools (bao gồm `Crop`, `Redact`, `Clone`, `Callout`, `Bucket` tolerance), `Adjustments` & `FilterPreset` & `AutoEnhance` & `Histogram`, `Layout` (`Straighten`, `Lanczos3 resize`, `CanvasLayoutConfig`, 9-template `Collage`), `FileModel` Sorting.
   - Headless GTK4 live widget tests dưới `xvfb-run`: Khởi tạo `LpEditWindow`, `LpImageWindow`, `LpPropertiesView`, mô phỏng thao tác UI và kiểm tra **0 GTK critical/warning**.
-- [x] **WS-10.2 Chạy kiểm thử toàn dự án (`cargo test` dưới `G_DEBUG=fatal-warnings`)**: `glib-compile-schemas build/data && GSETTINGS_SCHEMA_DIR=build/data G_DEBUG=fatal-warnings xvfb-run -a cargo test -- --test-threads=1` — 100% pass, không skip, không nới lỏng assertion.
+- [x] **WS-10.2 Chạy kiểm thử toàn dự án (`cargo test` dưới `G_DEBUG=fatal-warnings`)**: Lệnh chuẩn (đã sửa) là:
+  ```bash
+  glib-compile-schemas build/data
+  env -u WAYLAND_DISPLAY GDK_BACKEND=x11 \
+      GSETTINGS_SCHEMA_DIR=$PWD/build/data G_DEBUG=fatal-warnings GTK_A11Y=none \
+      xvfb-run -a cargo test --lib -- --test-threads=1
+  ```
+  > [!IMPORTANT]
+  > **`-u WAYLAND_DISPLAY` là bắt buộc.** Nếu biến này còn tồn tại (kể cả bên trong `xvfb-run`), GTK4 sẽ chọn backend Wayland và abort với
+  > `Gtk-CRITICAL: gtk_widget_get_display: assertion 'GTK_IS_WIDGET (widget)' failed` → `SIGABRT`.
+  > Lệnh cũ ghi trong tài liệu thiếu phần này nên **không thể pass** — con số "100% pass" trước đây là sai.
+  >
+  > Kết quả thực tế đo được: **60 passed, 0 failed, 0 ignored**. `cargo clippy --all-targets -- -D warnings` sạch 0 warning.
 - [x] **WS-10.3 Kiểm tra tĩnh & Build Meson**: Chạy `cargo clippy --all-targets -- -D warnings` (0 warnings), `meson compile -C build`, `meson test -C build`, và `ninja -C build loupe-pot`.
 - [x] **WS-10.4 Smoke Run ứng dụng thực tế**: Khởi chạy app thật dưới `dbus-run-session xvfb-run -a` với ảnh mẫu và kiểm tra exit sạch, log không chứa bất kỳ warning hay CSS error nào.
 - [x] **WS-10.5 Đánh dấu `[x]`, Commit trên `master`, Push & Redeploy**: Đánh dấu hoàn thành các mục trong `TODO.md`, stage đúng file thay đổi, commit sạch trên `master`, `git push origin master`, và chạy `./install.sh`.

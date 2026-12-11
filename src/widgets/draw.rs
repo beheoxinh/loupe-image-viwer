@@ -2509,11 +2509,33 @@ impl LpDrawCanvas {
     pub fn set_live_adjustments(&self, adj: Adjustments, preview_only: bool) {
         let imp = self.imp();
         if preview_only {
+            let was_pending = !imp.adjustments.get().is_identity();
             imp.adjustments.set(adj);
-            if adj.is_identity() {
+            let is_pending = !adj.is_identity();
+            // The canvas pixels are not modified while previewing, but Save and the
+            // close-confirmation must react to a pending preview appearing or being
+            // dropped. Emit only on that transition: emitting for every slider tick
+            // would recompute the histogram far more often than needed.
+            let notify_transition = |canvas: &Self, now_pending: bool| {
+                if was_pending != now_pending {
+                    canvas.emit_by_name::<()>("changed", &[]);
+                }
+            };
+            // If the preview cannot be rendered we must not keep `adjustments` set:
+            // a pending-but-invisible adjustment would later be baked into the layer
+            // by the save path, applying an edit the user never saw.
+            let drop_preview = |canvas: &Self| {
+                imp.adjustments.set(Adjustments::default());
+                *imp.adjustment_proxy_dst.borrow_mut() = None;
+                *imp.adjustment_proxy_texture.borrow_mut() = None;
+                canvas.queue_draw();
+                notify_transition(canvas, false);
+            };
+            if !is_pending {
                 *imp.adjustment_proxy_dst.borrow_mut() = None;
                 *imp.adjustment_proxy_texture.borrow_mut() = None;
                 self.queue_draw();
+                notify_transition(self, false);
                 return;
             }
 
@@ -2522,14 +2544,17 @@ impl LpDrawCanvas {
                 || imp.adjustment_proxy_generation.get() != cur_gen;
             if need_src {
                 let Some(composited) = self.snapshot_active_or_composited_surface() else {
+                    drop_preview(self);
                     return;
                 };
                 let Some(proxy) = create_proxy_surface(&composited, 1280) else {
+                    drop_preview(self);
                     return;
                 };
                 let pw = proxy.width();
                 let ph = proxy.height();
                 let Ok(dst) = cairo::ImageSurface::create(cairo::Format::ARgb32, pw, ph) else {
+                    drop_preview(self);
                     return;
                 };
                 *imp.adjustment_proxy_src.borrow_mut() = Some(proxy);
@@ -2537,27 +2562,40 @@ impl LpDrawCanvas {
                 imp.adjustment_proxy_generation.set(cur_gen);
             }
 
-            let tex = {
+            // Build the proxy texture in an inner scope so every `RefCell` guard is
+            // released before any failure path touches `imp` again.
+            let texture_ready = {
                 let src_slot = imp.adjustment_proxy_src.borrow();
                 let mut dst_slot = imp.adjustment_proxy_dst.borrow_mut();
-                let (Some(src), Some(dst)) = (src_slot.as_ref(), dst_slot.as_mut()) else {
-                    return;
-                };
-                if dst.width() != src.width() || dst.height() != src.height() {
-                    let Ok(new_dst) = cairo::ImageSurface::create(
-                        cairo::Format::ARgb32,
-                        src.width(),
-                        src.height(),
-                    ) else {
-                        return;
-                    };
-                    *dst = new_dst;
+                let mut texture = None;
+                if let (Some(src), Some(dst)) = (src_slot.as_ref(), dst_slot.as_mut()) {
+                    if dst.width() != src.width() || dst.height() != src.height() {
+                        if let Ok(new_dst) = cairo::ImageSurface::create(
+                            cairo::Format::ARgb32,
+                            src.width(),
+                            src.height(),
+                        ) {
+                            *dst = new_dst;
+                            apply_adjustments_to_surface(src, dst, &adj);
+                            texture = build_memory_texture_from_surface(dst).map(Cast::upcast);
+                        }
+                    } else {
+                        apply_adjustments_to_surface(src, dst, &adj);
+                        texture = build_memory_texture_from_surface(dst).map(Cast::upcast);
+                    }
                 }
-                apply_adjustments_to_surface(src, dst, &adj);
-                build_memory_texture_from_surface(dst).map(Cast::upcast)
+                texture
             };
-            *imp.adjustment_proxy_texture.borrow_mut() = tex;
-            self.queue_draw();
+            match texture_ready {
+                Some(tex) => {
+                    *imp.adjustment_proxy_texture.borrow_mut() = Some(tex);
+                    self.queue_draw();
+                    notify_transition(self, true);
+                }
+                // The proxy could not be allocated or uploaded: drop the pending
+                // adjustment instead of leaving an invisible edit armed for save.
+                None => drop_preview(self),
+            }
             return;
         }
 
@@ -2618,10 +2656,15 @@ impl LpDrawCanvas {
 
     pub fn reset_live_adjustments(&self) {
         let imp = self.imp();
+        let had_pending = !imp.adjustments.get().is_identity();
         imp.adjustments.set(Adjustments::default());
         imp.filter_preset.set(FilterPreset::Original);
         imp.clear_adjustment_proxy();
         self.queue_draw();
+        if had_pending {
+            // Dropping a preview changes whether Save is meaningful.
+            self.emit_by_name::<()>("changed", &[]);
+        }
     }
 
     pub fn set_filter_preset(&self, preset: FilterPreset, preview_only: bool) {
@@ -2859,7 +2902,38 @@ impl LpDrawCanvas {
     }
 
     pub fn has_changes(&self) -> bool {
-        self.imp().changed.get()
+        self.imp().changed.get() || self.has_pending_live_adjustments()
+    }
+
+    /// Whether a preview-only live adjustment is currently applied but not yet
+    /// baked into a layer.
+    ///
+    /// The Adjust panel previews on every slider move and normally relies on the
+    /// explicit "Apply" button. Saving or closing while a preview is pending must
+    /// not silently drop it, so the save path calls
+    /// [`Self::commit_pending_live_adjustments`] first.
+    pub fn has_pending_live_adjustments(&self) -> bool {
+        !self.imp().adjustments.get().is_identity()
+    }
+
+    /// Bake a pending preview-only adjustment into the active layer.
+    ///
+    /// Returns `true` when the adjustment was committed. This produces a normal
+    /// undo step, so the user can still revert an adjustment that a save applied.
+    pub fn commit_pending_live_adjustments(&self) -> bool {
+        let adj = self.imp().adjustments.get();
+        if adj.is_identity() {
+            return false;
+        }
+        self.set_live_adjustments(adj, false);
+        if self.imp().adjustments.get().is_identity() {
+            return true;
+        }
+        // The active layer could not take the edit (locked or non-editable). Drop
+        // the preview rather than leaving the document permanently "unsaved".
+        tracing::warn!("Could not commit pending adjustments: active layer is not editable");
+        self.reset_live_adjustments();
+        false
     }
 
     pub fn mark_saved(&self) {
@@ -3249,13 +3323,27 @@ impl LpDrawCanvas {
     }
 
     /// Return a copy of the current composited pixels, its dimensions and stride.
+    ///
+    /// Any pending preview-only live adjustment is applied to the returned copy
+    /// without mutating the canvas, so what the user sees is what gets exported.
     pub fn surface_snapshot(&self) -> Option<(Vec<u8>, i32, i32, i32)> {
         self.commit_active_text();
         self.commit_active_callout();
         self.commit_floating_selection();
+        let pending_adj = self.imp().adjustments.get();
+        let has_pending = !pending_adj.is_identity();
         let mut slot = self.imp().layers.borrow_mut();
         let stack = slot.as_mut()?;
         if let Some(layer) = stack.composited_single_layer_mut() {
+            if has_pending {
+                let mut copy = clone_surface(&mut layer.surface)?;
+                apply_adjustments_inplace(&mut copy, &pending_adj);
+                copy.flush();
+                let width = copy.width();
+                let height = copy.height();
+                let stride = copy.stride();
+                return Some((copy.data().ok()?.to_vec(), width, height, stride));
+            }
             layer.surface.flush();
             let width = layer.surface.width();
             let height = layer.surface.height();
@@ -3264,6 +3352,9 @@ impl LpDrawCanvas {
             return Some((data, width, height, stride));
         }
         let mut composited = stack.composite_full()?;
+        if has_pending {
+            apply_adjustments_inplace(&mut composited, &pending_adj);
+        }
         composited.flush();
         let width = composited.width();
         let height = composited.height();

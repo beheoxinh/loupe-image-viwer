@@ -862,6 +862,9 @@ fn sharpen_strip_from_snapshot(
 /// True 3-pass separable horizontal + vertical box blur (Gaussian approximation) in
 /// `O(1)` time per pixel regardless of `radius`, operating directly on premultiplied
 /// `ARgb32` (`[B, G, R, A]`) pixel bytes.
+///
+/// Kept as the whole-surface entry point for callers that do not need to limit the
+/// written region; the internals live in `box_blur_3pass_region`.
 #[allow(dead_code)]
 pub(super) fn box_blur_3pass(
     data: &mut [u8],
@@ -873,7 +876,7 @@ pub(super) fn box_blur_3pass(
     box_blur_3pass_region(data, width, height, stride, (0, 0, width, height), radius);
 }
 
-/// Convenience wrapper running `box_blur_3pass` in place over a Cairo `ImageSurface`.
+/// Convenience wrapper running the above in place over a Cairo `ImageSurface`.
 #[allow(dead_code)]
 pub(super) fn blur_surface_3pass(surface: &mut cairo::ImageSurface, radius: usize) -> bool {
     if radius == 0 {
@@ -889,7 +892,14 @@ pub(super) fn blur_surface_3pass(surface: &mut cairo::ImageSurface, radius: usiz
     let Ok(mut data) = surface.data() else {
         return false;
     };
-    box_blur_3pass(&mut data, w as usize, h as usize, stride, radius);
+    box_blur_3pass_region(
+        &mut data,
+        w as usize,
+        h as usize,
+        stride,
+        (0, 0, w as usize, h as usize),
+        radius,
+    );
     drop(data);
     surface.mark_dirty();
     true

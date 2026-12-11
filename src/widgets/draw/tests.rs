@@ -477,6 +477,21 @@ fn live_draw_canvas_text_apply_and_all_tools_no_crash() {
     if gtk::init().is_err() || adw::init().is_err() {
         return;
     }
+    // Widget tests bypass `main`, so the bundled GResource (stylesheets, `.ui`
+    // files and the app's own symbolic icons) has to be registered here too.
+    // Without the icon resource path every `loupe-*-symbolic` image resolves to
+    // the `image-missing` placeholder, which reports `G_MININT` baselines and
+    // aborts the process under `G_DEBUG=fatal-warnings`.
+    crate::register_resources();
+    crate::register_icon_resource_path();
+    // The Edit Studio icons live inside the GResource, not in an installed icon
+    // theme. If that path is not registered they all degrade to the
+    // `image-missing` placeholder.
+    assert!(
+        gtk::IconTheme::for_display(&gdk::Display::default().expect("display"))
+            .has_icon("loupe-histogram-symbolic"),
+        "bundled symbolic icons must resolve from the GResource"
+    );
 
     let props_view = glib::Object::new::<crate::widgets::LpPropertiesView>();
     props_view.set_image(None::<&crate::widgets::LpImage>);
@@ -702,6 +717,7 @@ fn live_draw_canvas_text_apply_and_all_tools_no_crash() {
     run_live_studio_tools_and_rich_text_callout_redact_clone_select();
     run_live_studio_adjustments_layers_crop_resize_layout_collage();
     run_live_gtk4_widgets_fatal_warnings_clean();
+    run_pending_live_adjustments_export_check();
     run_live_move_hand_and_transform_tests();
     crate::widgets::edit_window::tests::run_live_edit_window_tests();
 }
@@ -2024,7 +2040,9 @@ fn run_live_studio_adjustments_layers_crop_resize_layout_collage() {
         ..Adjustments::default()
     };
     canvas.set_live_adjustments(adj, true);
-    assert!(!canvas.has_changes());
+    // A pending preview is an unsaved edit even though the layer bytes are
+    // untouched: Save and the close-confirmation must not silently drop it.
+    assert!(canvas.has_changes());
     assert!(canvas.imp().adjustment_proxy_texture.borrow().is_some());
     let snap = gtk::Snapshot::new();
     canvas.imp().snapshot(&snap);
@@ -2101,6 +2119,93 @@ fn run_live_studio_adjustments_layers_crop_resize_layout_collage() {
     canvas.undo();
     assert_eq!(canvas.canvas_dimensions(), Some((200, 150)));
     assert!(!canvas.has_changes());
+
+    window.close();
+    window.destroy();
+    flush_gtk_events();
+}
+
+/// A pending (preview-only) live adjustment must be visible to the save path.
+///
+/// The Adjust panel only ever calls `set_live_adjustments(adj, true)` while the
+/// user drags a slider and relies on an explicit "Apply" to bake it in. If the
+/// user saves, exports, or closes without pressing Apply, the preview must still
+/// be persisted: `has_changes()` has to report the pending edit so Save and the
+/// close-confirmation are enabled, and `surface_snapshot()` must return the
+/// adjusted pixels rather than the untouched layer.
+fn run_pending_live_adjustments_export_check() {
+    let window = gtk::Window::new();
+    window.set_default_size(320, 240);
+    let canvas = glib::Object::new::<LpDrawCanvas>();
+    window.set_child(Some(&canvas));
+    window.present();
+    flush_gtk_events();
+
+    assert!(canvas.load_surface(make_surface(40, 30, |_, _| [128, 128, 128, 255])));
+    canvas.allocate(320, 240, -1, None);
+    flush_gtk_events();
+    assert!(!canvas.has_changes());
+    assert!(!canvas.has_pending_live_adjustments());
+
+    // Preview-only, exactly what the Adjust panel does on every slider move.
+    let adj = Adjustments {
+        exposure: 0.9,
+        ..Adjustments::default()
+    };
+    canvas.set_live_adjustments(adj, true);
+    canvas.queue_draw();
+    flush_gtk_events();
+
+    assert!(
+        canvas.has_pending_live_adjustments(),
+        "preview-only adjustments must be tracked as a pending edit"
+    );
+    assert!(
+        canvas.has_changes(),
+        "a pending preview must enable Save / close confirmation"
+    );
+
+    // The exported pixels must already contain the adjustment, without the
+    // snapshot mutating the canvas itself.
+    let (data, _width, _height, stride) = canvas.surface_snapshot().expect("snapshot");
+    assert_eq!((_width, _height), (40, 30));
+    let off = 10 * stride as usize + 10 * 4;
+    let [b, g, r, a] = [data[off], data[off + 1], data[off + 2], data[off + 3]];
+    assert_eq!(a, 255);
+    assert!(
+        r > 150 && g > 150 && b > 150,
+        "exposure preview must brighten exported pixels, got {:?}",
+        [r, g, b, a]
+    );
+    assert!(
+        canvas.has_pending_live_adjustments(),
+        "exporting must not silently consume the pending preview"
+    );
+
+    // Saving bakes the preview into the layer as one undoable step.
+    assert!(canvas.commit_pending_live_adjustments());
+    assert!(!canvas.has_pending_live_adjustments());
+    assert!(canvas.has_changes());
+    let (data, _dims_w, _dims_h, stride) = canvas.surface_snapshot().expect("snapshot");
+    let off = 10 * stride as usize + 10 * 4;
+    assert!(
+        data[off + 2] > 150,
+        "committing must write the adjusted pixels into the layer"
+    );
+    canvas.undo();
+    assert!(canvas.has_pending_live_adjustments() || !canvas.has_changes());
+
+    // Discarding a preview clears the pending state without touching pixels.
+    canvas.reset_live_adjustments();
+    assert!(!canvas.has_pending_live_adjustments());
+    let (data, _width, _height, stride) = canvas.surface_snapshot().expect("snapshot");
+    assert_eq!((_width, _height), (40, 30));
+    let off = 10 * stride as usize + 10 * 4;
+    assert_eq!(
+        [data[off], data[off + 1], data[off + 2]],
+        [128, 128, 128],
+        "canvas pixels must stay untouched while only previewing"
+    );
 
     window.close();
     window.destroy();

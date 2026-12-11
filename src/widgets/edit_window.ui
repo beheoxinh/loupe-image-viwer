@@ -989,7 +989,7 @@
                                   </object>
                                 </child>
                                 <child>
-                                  <object class="GtkSwitch" id="bucket_global_switch">
+                                  <object class="GtkCheckButton" id="bucket_global_switch">
                                     <property name="valign">center</property>
                                     <property name="tooltip-text" translatable="yes">Fill all matching pixels across the layer</property>
                                   </object>
@@ -1139,7 +1139,7 @@
                                   </object>
                                 </child>
                                 <child>
-                                  <object class="GtkSwitch" id="crop_auto_inscribe_switch">
+                                  <object class="GtkCheckButton" id="crop_auto_inscribe_switch">
                                     <property name="active">true</property>
                                     <property name="valign">center</property>
                                     <property name="tooltip-text" translatable="yes">Automatically fit crop inside rotated image bounds</property>
@@ -1284,6 +1284,7 @@
                         <property name="child">
                           <object class="GtkBox" id="draw_toolbar_box">
                             <property name="orientation">vertical</property>
+                            <property name="accessible-role">group</property>
                             <property name="spacing">3</property>
                             <property name="halign">center</property>
                             <property name="margin-top">6</property>
@@ -1751,6 +1752,7 @@
                     <property name="sidebar">
                       <object class="GtkBox" id="studio_sidebar_box">
                         <property name="orientation">vertical</property>
+                        <property name="accessible-role">group</property>
                         <style>
                           <class name="studio-sidebar" />
                         </style>

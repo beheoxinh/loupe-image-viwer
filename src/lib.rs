@@ -74,6 +74,38 @@ use tracing_subscriber::util::*;
 static GRESOURCE_BYTES: &[u8] =
     gvdb_macros::include_gresource_from_dir!("/org/gnome/Loupe", "data/resources");
 
+/// Register the bundled GResource (stylesheets, `.ui` files, symbolic icons).
+///
+/// `main` used to do this inline, which meant every other entry point — notably
+/// the GTK widget tests — had no resources at all and silently fell back to
+/// `image-missing` for the app's own icons. Registration is idempotent, so both
+/// `main` and the test harness can call it.
+pub fn register_resources() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| match gio::Resource::from_data(&glib::Bytes::from_static(GRESOURCE_BYTES)) {
+        Ok(resource) => gio::resources_register(&resource),
+        Err(err) => tracing::error!("Failed to load bundled GResource: {err}"),
+    });
+}
+
+/// Make the symbolic icons bundled in `data/resources/icons` resolvable by
+/// `GtkIconTheme`.
+///
+/// The icons are compiled into the GResource instead of being installed into an
+/// icon theme directory, so without this every `loupe-*-symbolic` image falls
+/// back to the "image-missing" placeholder. That placeholder reports
+/// `G_MININT` baselines for its min/natural size, which GTK warns about and
+/// which aborts the process under `G_DEBUG=fatal-warnings`.
+///
+/// Must be called after GTK (and therefore a `gdk::Display`) is initialized.
+pub fn register_icon_resource_path() {
+    let Some(display) = gdk::Display::default() else {
+        tracing::warn!("No default GDK display; bundled icons will not resolve");
+        return;
+    };
+    gtk::IconTheme::for_display(&display).add_resource_path("/org/gnome/Loupe/icons");
+}
+
 pub fn main() -> glib::ExitCode {
     // Follow G_MESSAGES_DEBUG env variable
     let default_level =
@@ -111,9 +143,7 @@ pub fn main() -> glib::ExitCode {
 
     tracing::trace!("gettext initialized");
 
-    gio::resources_register(
-        &gio::Resource::from_data(&glib::Bytes::from_static(GRESOURCE_BYTES)).unwrap(),
-    );
+    register_resources();
 
     tracing::trace!("Gio resources registered");
 

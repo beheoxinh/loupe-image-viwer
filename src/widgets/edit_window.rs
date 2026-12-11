@@ -574,7 +574,7 @@ mod imp {
         #[template_child]
         bucket_tolerance_label: TemplateChild<gtk::Label>,
         #[template_child]
-        bucket_global_switch: TemplateChild<gtk::Switch>,
+        bucket_global_switch: TemplateChild<gtk::CheckButton>,
         #[template_child]
         redact_mode_dropdown: TemplateChild<gtk::DropDown>,
         #[template_child]
@@ -590,7 +590,7 @@ mod imp {
         #[template_child]
         crop_straighten_label: TemplateChild<gtk::Label>,
         #[template_child]
-        crop_auto_inscribe_switch: TemplateChild<gtk::Switch>,
+        crop_auto_inscribe_switch: TemplateChild<gtk::CheckButton>,
         #[template_child]
         crop_cancel_btn: TemplateChild<gtk::Button>,
         #[template_child]
@@ -3158,6 +3158,11 @@ mod imp {
 
         async fn save_draw(&self, new_file: &gio::File, cancellable: gio::Cancellable) -> bool {
             let obj = self.obj();
+
+            // A slider preview that was never confirmed with "Apply" is still what
+            // the user sees and expects to save. Bake it into the layer first so it
+            // becomes a regular undoable edit instead of being silently dropped.
+            self.draw_canvas.commit_pending_live_adjustments();
 
             let Some((data, width, height, stride)) = self.draw_canvas.surface_snapshot() else {
                 return false;

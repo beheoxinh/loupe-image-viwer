@@ -97,6 +97,10 @@ mod imp {
                     &provider,
                     gtk::STYLE_PROVIDER_PRIORITY_USER + 1,
                 );
+                // The symbolic icons ship inside the GResource rather than an icon
+                // theme directory, so the theme has to be pointed at them or every
+                // Edit Studio icon degrades to `image-missing`.
+                crate::register_icon_resource_path();
             } else {
                 tracing::warn!("No default GDK display found; skipping edit.css registration");
             }

@@ -327,6 +327,9 @@ pub(super) struct AdjustmentsPanel {
     root: gtk::ScrolledWindow,
     histogram: Rc<RefCell<Histogram>>,
     hist_da: gtk::DrawingArea,
+    /// Pending coalesced histogram refresh, so a slider drag recomputes the
+    /// histogram at most once per frame instead of once per value change.
+    hist_refresh_source: Rc<RefCell<Option<glib::SourceId>>>,
     sliders: Vec<(gtk::Scale, gtk::Label)>,
     preset_buttons: Vec<(FilterPreset, gtk::ToggleButton)>,
     auto_btn: gtk::Button,
@@ -501,6 +504,7 @@ impl AdjustmentsPanel {
             root,
             histogram,
             hist_da,
+            hist_refresh_source: Rc::new(RefCell::new(None)),
             sliders,
             preset_buttons,
             auto_btn,
@@ -514,6 +518,9 @@ impl AdjustmentsPanel {
     }
 
     fn refresh_histogram(&self, canvas: &LpDrawCanvas) {
+        if let Some(id) = self.hist_refresh_source.borrow_mut().take() {
+            id.remove();
+        }
         let hist = if canvas.has_image() {
             canvas.compute_histogram()
         } else {
@@ -521,6 +528,34 @@ impl AdjustmentsPanel {
         };
         *self.histogram.borrow_mut() = hist;
         self.hist_da.queue_draw();
+    }
+
+    /// Coalesce histogram recomputation to one per main-loop turn.
+    ///
+    /// `compute_histogram` walks the whole preview proxy, so calling it from every
+    /// `value-changed` notification during a slider drag burns the frame budget.
+    fn schedule_histogram_refresh(
+        histogram: &Rc<RefCell<Histogram>>,
+        hist_da: &gtk::DrawingArea,
+        slot: &Rc<RefCell<Option<glib::SourceId>>>,
+        canvas: &LpDrawCanvas,
+    ) {
+        if slot.borrow().is_some() {
+            return;
+        }
+        let slot_c = Rc::clone(slot);
+        let hist_c = Rc::clone(histogram);
+        let da_c = hist_da.clone();
+        let canvas_c = canvas.clone();
+        let source_id = glib::idle_add_local_once(move || {
+            *slot_c.borrow_mut() = None;
+            if !canvas_c.has_image() {
+                return;
+            }
+            *hist_c.borrow_mut() = canvas_c.compute_histogram();
+            da_c.queue_draw();
+        });
+        *slot.borrow_mut() = Some(source_id);
     }
 
     fn sync_from_canvas(&self, canvas: &LpDrawCanvas) {
@@ -551,6 +586,7 @@ impl AdjustmentsPanel {
         let hist_da = self.hist_da.clone();
         let syncing = Rc::clone(&self.syncing);
         let preset_btns = self.preset_buttons.clone();
+        let hist_slot = Rc::clone(&self.hist_refresh_source);
 
         for (idx, (scale, lbl)) in self.sliders.iter().enumerate() {
             let spec = &SLIDER_SPECS[idx];
@@ -558,7 +594,8 @@ impl AdjustmentsPanel {
             let sliders_c = sliders_clone.clone();
             let reset_c = reset_btn.clone();
             let apply_c = apply_btn.clone();
-            let hist_c = Rc::clone(&hist_rc);
+            let hist_slot_c = Rc::clone(&hist_slot);
+            let hist_rc_c = Rc::clone(&hist_rc);
             let hist_da_c = hist_da.clone();
             let syncing_c = Rc::clone(&syncing);
             let preset_btns_c = preset_btns.clone();
@@ -587,10 +624,7 @@ impl AdjustmentsPanel {
                 }
 
                 canvas_c.set_live_adjustments(adj, true);
-                if canvas_c.has_image() {
-                    *hist_c.borrow_mut() = canvas_c.compute_histogram();
-                    hist_da_c.queue_draw();
-                }
+                Self::schedule_histogram_refresh(&hist_rc_c, &hist_da_c, &hist_slot_c, &canvas_c);
             });
         }
 

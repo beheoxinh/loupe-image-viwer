@@ -42,6 +42,7 @@ pub enum DrawTool {
     Picker,
     Select,
     Move,
+    Hand,
     Crop,
     Redact,
     Clone,
@@ -126,7 +127,8 @@ pub(super) fn tool_cursor(tool: DrawTool) -> &'static str {
     match tool {
         DrawTool::Text => "text",
         DrawTool::Picker => "cell",
-        DrawTool::Move => "move",
+        DrawTool::Move => "default",
+        DrawTool::Hand => "grab",
         _ => "crosshair",
     }
 }

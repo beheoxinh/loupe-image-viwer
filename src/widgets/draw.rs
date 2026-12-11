@@ -160,6 +160,23 @@ mod imp {
         pub(super) stroke_undo: RefCell<TiledStrokeCapture>,
         /// Deferred Move lift `(x0, y0, w, h)` waiting for actual pointer motion.
         pub(super) pending_move: Cell<Option<(f64, f64, i32, i32)>>,
+        /// Layer Move tool active drag state: `(layer_idx, orig_ox, orig_oy, start_ix, start_iy)`.
+        #[allow(clippy::type_complexity)]
+        pub(super) layer_move_orig: Cell<Option<(usize, i32, i32, f64, f64)>>,
+        /// Layer Free-Transform resize drag state.
+        #[allow(clippy::type_complexity)]
+        pub(super) layer_resize_orig: RefCell<
+            Option<(usize, LayerStack, (f64, f64, f64, f64), SelectionHandle, cairo::ImageSurface)>,
+        >,
+        /// Active smart snap guide lines in canvas coordinates `(vertical_x, horizontal_y)`.
+        pub(super) smart_guides: Cell<(Option<f64>, Option<f64>)>,
+        /// Photoshop Move tool options.
+        pub(super) auto_select_layer: Cell<bool>,
+        pub(super) show_transform_controls: Cell<bool>,
+        /// Temporary Spacebar hand-pan override.
+        pub(super) space_pan_active: Cell<bool>,
+        /// Last integer canvas coordinate emitted by `"pointer-moved"`.
+        pub(super) last_pointer_img: Cell<(i32, i32)>,
         /// Floating selection lifted from the active layer for moving.
         pub(super) floating_selection: RefCell<Option<FloatingSelection>>,
         /// Original surface/bounds during floating selection 8-handle resize.
@@ -259,6 +276,13 @@ mod imp {
                 suppress_click: Cell::new(false),
                 stroke_undo: RefCell::new(TiledStrokeCapture::default()),
                 pending_move: Cell::new(None),
+                layer_move_orig: Cell::new(None),
+                layer_resize_orig: RefCell::new(None),
+                smart_guides: Cell::new((None, None)),
+                auto_select_layer: Cell::new(true),
+                show_transform_controls: Cell::new(true),
+                space_pan_active: Cell::new(false),
+                last_pointer_img: Cell::new((-1, -1)),
                 floating_selection: RefCell::new(None),
                 floating_resize_orig: RefCell::new(None),
                 selection_resize_orig: Cell::new(None),
@@ -415,17 +439,29 @@ mod imp {
             motion.connect_enter(glib::clone!(
                 #[weak(rename_to = canvas)]
                 obj,
-                move |_, x, y| canvas.imp().pointer_pos.set(Some((x, y)))
+                move |_, x, y| {
+                    let imp = canvas.imp();
+                    imp.pointer_pos.set(Some((x, y)));
+                    imp.update_pointer_motion(x, y);
+                }
             ));
             motion.connect_motion(glib::clone!(
                 #[weak(rename_to = canvas)]
                 obj,
-                move |_, x, y| canvas.imp().pointer_pos.set(Some((x, y)))
+                move |_, x, y| {
+                    let imp = canvas.imp();
+                    imp.pointer_pos.set(Some((x, y)));
+                    imp.update_pointer_motion(x, y);
+                }
             ));
             motion.connect_leave(glib::clone!(
                 #[weak(rename_to = canvas)]
                 obj,
-                move |_| canvas.imp().pointer_pos.set(None)
+                move |_| {
+                    let imp = canvas.imp();
+                    imp.pointer_pos.set(None);
+                    imp.clear_pointer_coords();
+                }
             ));
             obj.add_controller(motion);
 
@@ -477,7 +513,7 @@ mod imp {
                 obj,
                 #[upgrade_or]
                 glib::Propagation::Proceed,
-                move |_, keyval, _, _| {
+                move |_, keyval, _, state| {
                     let imp = canvas.imp();
                     match keyval {
                         gdk::Key::Return | gdk::Key::KP_Enter => {
@@ -501,6 +537,27 @@ mod imp {
                                 && imp.crop_state.borrow().is_some()
                             {
                                 canvas.cancel_interactive_crop();
+                                return glib::Propagation::Stop;
+                            }
+                        }
+                        gdk::Key::Left | gdk::Key::Right | gdk::Key::Up | gdk::Key::Down
+                            if imp.tool.get() == DrawTool::Move
+                                && imp.active_text.borrow().is_none()
+                                && imp.active_callout.borrow().is_none() =>
+                        {
+                            let step = if state.contains(gdk::ModifierType::SHIFT_MASK) {
+                                10
+                            } else {
+                                1
+                            };
+                            let (dx, dy) = match keyval {
+                                gdk::Key::Left => (-step, 0),
+                                gdk::Key::Right => (step, 0),
+                                gdk::Key::Up => (0, -step),
+                                gdk::Key::Down => (0, step),
+                                _ => (0, 0),
+                            };
+                            if canvas.nudge_active_layer(dx, dy) {
                                 return glib::Propagation::Stop;
                             }
                         }
@@ -553,6 +610,10 @@ mod imp {
                         .build(),
                     glib::subclass::Signal::builder("layers-changed").build(),
                     glib::subclass::Signal::builder("undo-redo-changed").build(),
+                    glib::subclass::Signal::builder("pointer-moved")
+                        .param_types([i32::static_type(), i32::static_type()])
+                        .build(),
+                    glib::subclass::Signal::builder("layer-locked-blocked").build(),
                 ]
             });
             &SIGNALS
@@ -566,6 +627,8 @@ mod imp {
 
         fn size_allocate(&self, width: i32, height: i32, baseline: i32) {
             self.parent_size_allocate(width, height, baseline);
+            let clamped = self.clamp_pan(self.pan.get(), self.zoom.get());
+            self.pan.set(clamped);
         }
 
         fn snapshot(&self, snapshot: &gtk::Snapshot) {
@@ -1075,6 +1138,9 @@ impl LpDrawCanvas {
         imp.history.borrow_mut().reset();
         imp.selection.borrow_mut().take();
         imp.pending_move.set(None);
+        imp.layer_move_orig.set(None);
+        *imp.layer_resize_orig.borrow_mut() = None;
+        imp.smart_guides.set((None, None));
         imp.floating_selection.borrow_mut().take();
         *imp.floating_resize_orig.borrow_mut() = None;
         imp.selection_resize_orig.set(None);
@@ -1813,8 +1879,166 @@ impl LpDrawCanvas {
         if tool == DrawTool::Crop {
             self.imp().ensure_crop_state();
         }
-        self.set_cursor_from_name(Some(tool_cursor(tool)));
+        let cursor = if self.imp().space_pan_active.get() {
+            "grab"
+        } else {
+            tool_cursor(tool)
+        };
+        self.set_cursor_from_name(Some(cursor));
         self.queue_draw();
+    }
+
+    pub fn set_space_pan(&self, active: bool) {
+        let imp = self.imp();
+        if imp.space_pan_active.get() == active {
+            return;
+        }
+        imp.space_pan_active.set(active);
+        if active {
+            self.set_cursor_from_name(Some("grab"));
+        } else {
+            if imp.is_panning.get() && imp.tool.get() != DrawTool::Hand {
+                imp.is_panning.set(false);
+            }
+            self.set_cursor_from_name(Some(tool_cursor(imp.tool.get())));
+        }
+    }
+
+    pub fn set_auto_select_layer(&self, enabled: bool) {
+        self.imp().auto_select_layer.set(enabled);
+    }
+
+    pub fn auto_select_layer(&self) -> bool {
+        self.imp().auto_select_layer.get()
+    }
+
+    pub fn set_show_transform_controls(&self, show: bool) {
+        self.imp().show_transform_controls.set(show);
+        self.queue_draw();
+    }
+
+    pub fn show_transform_controls(&self) -> bool {
+        self.imp().show_transform_controls.get()
+    }
+
+    pub fn active_layer_bounds(&self) -> Option<(i32, i32, i32, i32)> {
+        self.imp().layers.borrow().as_ref().and_then(|s| {
+            s.active_layer().map(|l| {
+                (
+                    l.offset_x,
+                    l.offset_y,
+                    l.surface.width(),
+                    l.surface.height(),
+                )
+            })
+        })
+    }
+
+    pub fn layer_thumbnail(&self, index: usize, max_dim: i32) -> Option<cairo::ImageSurface> {
+        self.imp()
+            .layers
+            .borrow_mut()
+            .as_mut()
+            .and_then(|stack| stack.render_layer_thumbnail(index, max_dim))
+    }
+
+    pub fn nudge_active_layer(&self, dx: i32, dy: i32) -> bool {
+        if dx == 0 && dy == 0 {
+            return false;
+        }
+        let imp = self.imp();
+        let move_info = {
+            let mut slot = imp.layers.borrow_mut();
+            let Some(stack) = slot.as_mut() else {
+                return false;
+            };
+            let idx = stack.active_index;
+            let Some(layer) = stack.layers.get_mut(idx) else {
+                return false;
+            };
+            if layer.locked {
+                drop(slot);
+                self.emit_by_name::<()>("layer-locked-blocked", &[]);
+                return false;
+            }
+            let prev = (layer.offset_x, layer.offset_y);
+            layer.offset_x = layer.offset_x.saturating_add(dx);
+            layer.offset_y = layer.offset_y.saturating_add(dy);
+            Some((idx, prev))
+        };
+        if let Some((layer_index, prev_offset)) = move_info {
+            imp.history.borrow_mut().push_action(
+                UndoAction::MoveLayer {
+                    layer_index,
+                    offset: prev_offset,
+                },
+                None,
+            );
+            imp.invalidate_display_all();
+            imp.mark_changed();
+            self.emit_by_name::<()>("layers-changed", &[]);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Align active layer to canvas edges/center: `-1` = start, `0` = center, `1` = end.
+    pub fn align_active_layer(&self, horiz: Option<i8>, vert: Option<i8>) -> bool {
+        let imp = self.imp();
+        let move_info = {
+            let mut slot = imp.layers.borrow_mut();
+            let Some(stack) = slot.as_mut() else {
+                return false;
+            };
+            let cw = stack.width;
+            let ch = stack.height;
+            let idx = stack.active_index;
+            let Some(layer) = stack.layers.get_mut(idx) else {
+                return false;
+            };
+            if layer.locked {
+                drop(slot);
+                self.emit_by_name::<()>("layer-locked-blocked", &[]);
+                return false;
+            }
+            let lw = layer.surface.width();
+            let lh = layer.surface.height();
+            let prev = (layer.offset_x, layer.offset_y);
+            let next_x = match horiz {
+                Some(h) if h < 0 => 0,
+                Some(0) => (cw - lw) / 2,
+                Some(_) => cw - lw,
+                None => prev.0,
+            };
+            let next_y = match vert {
+                Some(v) if v < 0 => 0,
+                Some(0) => (ch - lh) / 2,
+                Some(_) => ch - lh,
+                None => prev.1,
+            };
+            if (next_x, next_y) == prev {
+                return false;
+            }
+            layer.offset_x = next_x;
+            layer.offset_y = next_y;
+            Some((idx, prev))
+        };
+        if let Some((layer_index, prev_offset)) = move_info {
+            imp.history.borrow_mut().push_action(
+                UndoAction::MoveLayer {
+                    layer_index,
+                    offset: prev_offset,
+                },
+                None,
+            );
+            imp.invalidate_display_all();
+            imp.mark_changed();
+            self.emit_by_name::<()>("layers-changed", &[]);
+            true
+        } else {
+            false
+        }
     }
 
     /// Bake any floating selection into the active layer surface.
@@ -2671,6 +2895,26 @@ impl LpDrawCanvas {
 
     pub fn zoom_reset(&self) {
         self.imp().zoom_reset();
+    }
+
+    pub fn set_zoom(&self, zoom: f64) {
+        let w = self.width() as f64 / 2.;
+        let h = self.height() as f64 / 2.;
+        self.imp().set_zoom_at(zoom, w, h);
+    }
+
+    pub fn zoom_actual_pixels(&self) {
+        let imp = self.imp();
+        let Some((image_width, image_height)) = imp.image_size() else {
+            return;
+        };
+        let widget_width = self.width() as f64;
+        let widget_height = self.height() as f64;
+        if image_width < 1. || image_height < 1. || widget_width < 1. || widget_height < 1. {
+            return;
+        }
+        let base_scale = (widget_width / image_width).min(widget_height / image_height);
+        self.set_zoom(1.0 / base_scale);
     }
 
     pub fn undo(&self) {
@@ -3541,6 +3785,87 @@ impl imp::LpDrawCanvas {
         }
     }
 
+    fn update_pointer_motion(&self, x: f64, y: f64) {
+        let img_coords = if let Some((scale, ox, oy)) = self.fit()
+            && let Some((iw, ih)) = self.image_size()
+        {
+            let ix = ((x - ox) / scale).floor() as i32;
+            let iy = ((y - oy) / scale).floor() as i32;
+            if ix >= 0 && iy >= 0 && (ix as f64) < iw && (iy as f64) < ih {
+                (ix, iy)
+            } else {
+                (-1, -1)
+            }
+        } else {
+            (-1, -1)
+        };
+        if self.last_pointer_img.get() != img_coords {
+            self.last_pointer_img.set(img_coords);
+            self.obj()
+                .emit_by_name::<()>("pointer-moved", &[&img_coords.0, &img_coords.1]);
+        }
+
+        if self.tool.get() == DrawTool::Move
+            && !self.space_pan_active.get()
+            && self.layer_move_orig.get().is_none()
+            && self.layer_resize_orig.borrow().is_none()
+            && self.floating_resize_orig.borrow().is_none()
+            && self.floating_selection.borrow().is_none()
+            && let Some((scale, ox, oy)) = self.fit()
+            && let Some(rect) = self.active_layer_transform_box_rect()
+        {
+            let raw_ix = (x - ox) / scale;
+            let raw_iy = (y - oy) / scale;
+            let cursor = match hit_test_selection_handle(rect, (raw_ix, raw_iy), scale) {
+                Some(h) if h != SelectionHandle::Move => h.cursor_name(),
+                Some(_) => "grab",
+                None => tool_cursor(DrawTool::Move),
+            };
+            self.obj().set_cursor_from_name(Some(cursor));
+        }
+    }
+
+    fn clear_pointer_coords(&self) {
+        if self.last_pointer_img.get() != (-1, -1) {
+            self.last_pointer_img.set((-1, -1));
+            self.obj().emit_by_name::<()>("pointer-moved", &[&-1i32, &-1i32]);
+        }
+    }
+
+    fn active_layer_transform_box_rect(&self) -> Option<(f64, f64, f64, f64)> {
+        if self.tool.get() != DrawTool::Move
+            || self.selection.borrow().is_some()
+            || !self.show_transform_controls.get()
+            || self.floating_selection.borrow().is_some()
+        {
+            return None;
+        }
+        let slot = self.layers.borrow();
+        let stack = slot.as_ref()?;
+        let active = stack.active_layer()?;
+        if !active.visible || active.locked {
+            return None;
+        }
+        let lw = active.surface.width();
+        let lh = active.surface.height();
+        let show = self.layer_move_orig.get().is_some()
+            || self.layer_resize_orig.borrow().is_some()
+            || stack.layers.len() > 1
+            || active.offset_x != 0
+            || active.offset_y != 0
+            || lw != stack.width
+            || lh != stack.height;
+        if !show {
+            return None;
+        }
+        Some((
+            active.offset_x as f64,
+            active.offset_y as f64,
+            (active.offset_x + lw) as f64,
+            (active.offset_y + lh) as f64,
+        ))
+    }
+
     pub(super) fn bump_generation(&self) {
         self.surface_generation
             .set(self.surface_generation.get().wrapping_add(1));
@@ -3796,6 +4121,18 @@ impl imp::LpDrawCanvas {
         if let Some((sx, sy)) = self.active_clone_reticle_pos() {
             let r = (self.line_width.get() * 0.5).max(8.0) + 12.0 / scale.max(1e-3);
             union_rect((sx - r, sy - r, sx + r, sy + r));
+        }
+        if let Some(rect) = self.active_layer_transform_box_rect() {
+            union_rect((
+                rect.0 - handle_pad,
+                rect.1 - handle_pad,
+                rect.2 + handle_pad,
+                rect.3 + handle_pad,
+            ));
+        }
+        let (gx, gy) = self.smart_guides.get();
+        if gx.is_some() || gy.is_some() {
+            union_rect((0.0, 0.0, image_width, image_height));
         }
 
         let (ix0, iy0, ix1, iy1) = overlay_img_rect?;
@@ -4075,12 +4412,64 @@ impl imp::LpDrawCanvas {
         if let Some((sx, sy)) = self.active_clone_reticle_pos() {
             draw_clone_reticle(cr, (sx, sy), self.line_width.get() * 0.5, scale);
         }
+
+        if let Some((lx0, ly0, lx1, ly1)) = self.active_layer_transform_box_rect() {
+            let _ = cr.save();
+            cr.rectangle(lx0, ly0, lx1 - lx0, ly1 - ly0);
+            cr.set_source_rgba(0.15, 0.50, 0.92, 0.95);
+            cr.set_line_width(1.5 / scale.max(1e-3));
+            let _ = cr.stroke();
+            let hs = 3.5 / scale.max(1e-3);
+            let mx = (lx0 + lx1) * 0.5;
+            let my = (ly0 + ly1) * 0.5;
+            for (hx, hy) in [
+                (lx0, ly0),
+                (mx, ly0),
+                (lx1, ly0),
+                (lx1, my),
+                (lx1, ly1),
+                (mx, ly1),
+                (lx0, ly1),
+                (lx0, my),
+            ] {
+                cr.rectangle(hx - hs, hy - hs, hs * 2.0, hs * 2.0);
+                cr.set_source_rgba(1.0, 1.0, 1.0, 1.0);
+                let _ = cr.fill_preserve();
+                cr.set_source_rgba(0.15, 0.50, 0.92, 0.95);
+                cr.set_line_width(1.2 / scale.max(1e-3));
+                let _ = cr.stroke();
+            }
+            let _ = cr.restore();
+        }
+
+        let (gx, gy) = self.smart_guides.get();
+        if (gx.is_some() || gy.is_some())
+            && let Some((iw, ih)) = self.image_size()
+        {
+            let _ = cr.save();
+            cr.set_source_rgba(1.0, 0.18, 0.67, 0.95);
+            cr.set_line_width(1.0 / scale.max(1e-3));
+            if let Some(x) = gx {
+                cr.move_to(x, 0.0);
+                cr.line_to(x, ih);
+                let _ = cr.stroke();
+            }
+            if let Some(y) = gy {
+                cr.move_to(0.0, y);
+                cr.line_to(iw, y);
+                let _ = cr.stroke();
+            }
+            let _ = cr.restore();
+        }
     }
 
     /// Abort any in-progress drag or preview without leaving partial state.
     pub(super) fn abort_active_drawing(&self) {
         let had_preview = self.preview.borrow_mut().take().is_some();
         self.pending_move.set(None);
+        self.layer_move_orig.set(None);
+        *self.layer_resize_orig.borrow_mut() = None;
+        self.smart_guides.set((None, None));
         self.is_panning.set(false);
         self.compare_dragging.set(false);
         self.selection_resize_orig.set(None);
@@ -4175,6 +4564,30 @@ impl imp::LpDrawCanvas {
                 float.surface = orig_surf;
             }
             *self.selection.borrow_mut() = Some(orig_rect);
+            self.obj().set_cursor_from_name(Some(tool_cursor(self.tool.get())));
+            self.suppress_click.set(false);
+            self.obj().queue_draw();
+            return;
+        }
+
+        if let Some((layer_idx, orig_ox, orig_oy, _, _)) = self.layer_move_orig.take() {
+            if let Some(stack) = self.layers.borrow_mut().as_mut()
+                && let Some(layer) = stack.layers.get_mut(layer_idx)
+            {
+                layer.offset_x = orig_ox;
+                layer.offset_y = orig_oy;
+            }
+            self.smart_guides.set((None, None));
+            self.invalidate_display_all();
+            self.obj().set_cursor_from_name(Some(tool_cursor(self.tool.get())));
+            self.suppress_click.set(false);
+            self.obj().queue_draw();
+            return;
+        }
+        if let Some((_, pre_stack, _, _, _)) = self.layer_resize_orig.borrow_mut().take() {
+            *self.layers.borrow_mut() = Some(pre_stack);
+            self.smart_guides.set((None, None));
+            self.invalidate_display_all();
             self.obj().set_cursor_from_name(Some(tool_cursor(self.tool.get())));
             self.suppress_click.set(false);
             self.obj().queue_draw();
@@ -4401,7 +4814,7 @@ impl imp::LpDrawCanvas {
             .map(|stack| (stack.width as f64, stack.height as f64))
     }
 
-    fn fit(&self) -> Option<(f64, f64, f64)> {
+    pub(super) fn fit(&self) -> Option<(f64, f64, f64)> {
         let (image_width, image_height) = self.image_size()?;
         let widget_width = self.obj().width() as f64;
         let widget_height = self.obj().height() as f64;
@@ -4435,11 +4848,16 @@ impl imp::LpDrawCanvas {
         let disp_w = image_width * scale;
         let disp_h = image_height * scale;
 
-        let margin_x = 32.0_f64.min(disp_w * 0.5).min(widget_width * 0.5);
-        let margin_y = 32.0_f64.min(disp_h * 0.5).min(widget_height * 0.5);
-
-        let max_pan_x = ((widget_width + disp_w) / 2. - margin_x).max(0.0);
-        let max_pan_y = ((widget_height + disp_h) / 2. - margin_y).max(0.0);
+        let max_pan_x = if disp_w <= widget_width + 0.5 {
+            0.0
+        } else {
+            (disp_w - widget_width) * 0.5 + 48.0
+        };
+        let max_pan_y = if disp_h <= widget_height + 0.5 {
+            0.0
+        } else {
+            (disp_h - widget_height) * 0.5 + 48.0
+        };
 
         (
             pan.0.clamp(-max_pan_x, max_pan_x),
@@ -4609,6 +5027,9 @@ impl imp::LpDrawCanvas {
         if self.suppress_click.take() {
             return;
         }
+        if self.space_pan_active.get() {
+            return;
+        }
 
         let tool = self.tool.get();
         let Some((image_x, image_y)) = self.widget_to_image(x, y) else {
@@ -4706,6 +5127,7 @@ impl imp::LpDrawCanvas {
                 }
             }
             DrawTool::Move
+            | DrawTool::Hand
             | DrawTool::Line
             | DrawTool::Arrow
             | DrawTool::Rectangle
@@ -4775,6 +5197,14 @@ impl imp::LpDrawCanvas {
         if self.active_text.borrow().is_none() {
             self.obj().grab_focus();
         }
+        if self.space_pan_active.get() || self.tool.get() == DrawTool::Hand {
+            if self.image_size().is_some() {
+                self.pan_drag_start.set(self.pan.get());
+                self.is_panning.set(true);
+                self.obj().set_cursor_from_name(Some("grabbing"));
+            }
+            return;
+        }
         let tool = self.tool.get();
         let active_text = self.active_text.borrow().clone();
         if let Some(at) = active_text
@@ -4805,21 +5235,23 @@ impl imp::LpDrawCanvas {
                 return;
             }
         }
-        let image_pt = self.widget_to_image(x, y).or_else(|| {
-            if (tool.is_shape()
-                || matches!(tool, DrawTool::Redact | DrawTool::Crop | DrawTool::Callout))
-                && self.fit().is_some()
-            {
-                self.clamped_image_point(x, y)
-            } else {
-                None
-            }
-        });
+        let image_pt = if tool == DrawTool::Move {
+            self.fit().and_then(|(s, ox, oy)| {
+                self.image_size().map(|_| ((x - ox) / s, (y - oy) / s))
+            })
+        } else {
+            self.widget_to_image(x, y).or_else(|| {
+                if (tool.is_shape()
+                    || matches!(tool, DrawTool::Redact | DrawTool::Crop | DrawTool::Callout))
+                    && self.fit().is_some()
+                {
+                    self.clamped_image_point(x, y)
+                } else {
+                    None
+                }
+            })
+        };
         let Some((image_x, image_y)) = image_pt else {
-            if tool == DrawTool::Move && self.image_size().is_some() {
-                self.pan_drag_start.set(self.pan.get());
-                self.is_panning.set(true);
-            }
             return;
         };
 
@@ -4966,9 +5398,74 @@ impl imp::LpDrawCanvas {
                     return;
                 }
             }
-            if self.image_size().is_some() {
-                self.pan_drag_start.set(self.pan.get());
-                self.is_panning.set(true);
+
+            // Free-transform 8-handle resize if transform box is shown
+            if let Some(rect) = self.active_layer_transform_box_rect()
+                && let Some((scale, _, _)) = self.fit()
+                && let Some(handle) = hit_test_selection_handle(rect, (image_x, image_y), scale)
+                && handle != SelectionHandle::Move
+            {
+                let captured = {
+                    let mut slot = self.layers.borrow_mut();
+                    slot.as_mut().and_then(|stack| {
+                        let idx = stack.active_index;
+                        let pre_stack = stack.clone_stack()?;
+                        let layer = stack.layers.get_mut(idx)?;
+                        if layer.locked {
+                            return None;
+                        }
+                        let orig_surf = clone_surface(&mut layer.surface)?;
+                        Some((idx, pre_stack, orig_surf))
+                    })
+                };
+                if let Some((idx, pre_stack, orig_surf)) = captured {
+                    *self.layer_resize_orig.borrow_mut() =
+                        Some((idx, pre_stack, rect, handle, orig_surf));
+                    self.obj().set_cursor_from_name(Some(handle.cursor_name()));
+                    return;
+                }
+            }
+
+            // Photoshop Auto-Select layer under cursor (only when visible & unlocked)
+            let mut auto_selected = false;
+            if self.auto_select_layer.get()
+                && let Some((iw, ih)) = self.image_size()
+                && image_x >= 0.0
+                && image_y >= 0.0
+                && image_x < iw
+                && image_y < ih
+            {
+                let mut slot = self.layers.borrow_mut();
+                if let Some(stack) = slot.as_mut()
+                    && let Some(hit_idx) = stack.hit_test_layer(image_x, image_y)
+                    && hit_idx != stack.active_index
+                {
+                    stack.select_layer(hit_idx);
+                    auto_selected = true;
+                }
+            }
+            if auto_selected {
+                self.obj().emit_by_name::<()>("layers-changed", &[]);
+            }
+
+            let layer_drag = {
+                let slot = self.layers.borrow();
+                slot.as_ref().and_then(|stack| {
+                    let idx = stack.active_index;
+                    stack
+                        .layers
+                        .get(idx)
+                        .map(|l| (idx, l.offset_x, l.offset_y, l.locked))
+                })
+            };
+            if let Some((idx, ox, oy, locked)) = layer_drag {
+                if locked {
+                    self.obj().emit_by_name::<()>("layer-locked-blocked", &[]);
+                } else {
+                    self.layer_move_orig
+                        .set(Some((idx, ox, oy, image_x, image_y)));
+                    self.obj().set_cursor_from_name(Some("grabbing"));
+                }
             }
             return;
         }
@@ -5077,7 +5574,13 @@ impl imp::LpDrawCanvas {
                 }));
                 self.obj().queue_draw();
             }
-            DrawTool::Bucket | DrawTool::Picker | DrawTool::Text | DrawTool::Move | DrawTool::Crop | DrawTool::Callout => {}
+            DrawTool::Bucket
+            | DrawTool::Picker
+            | DrawTool::Text
+            | DrawTool::Move
+            | DrawTool::Hand
+            | DrawTool::Crop
+            | DrawTool::Callout => {}
         }
     }
 
@@ -5095,6 +5598,14 @@ impl imp::LpDrawCanvas {
                 self.compare_split.set(split);
                 self.obj().queue_draw();
             }
+            return;
+        }
+        if self.is_panning.get() {
+            let start = self.pan_drag_start.get();
+            let new_pan =
+                self.clamp_pan((start.0 + offset_x, start.1 + offset_y), self.zoom.get());
+            self.pan.set(new_pan);
+            self.obj().queue_draw();
             return;
         }
         if let Some((start_x, start_y)) = self.text_drag_start.get() {
@@ -5241,14 +5752,137 @@ impl imp::LpDrawCanvas {
                 self.selection.replace(Some(new_sel));
                 self.obj().queue_draw();
                 return;
-            } else if self.is_panning.get() {
-                let start = self.pan_drag_start.get();
-                let new_pan =
-                    self.clamp_pan((start.0 + offset_x, start.1 + offset_y), self.zoom.get());
-                self.pan.set(new_pan);
+            }
+            drop(float_slot);
+
+            if let Some((layer_idx, _, orig_rect, handle, ref orig_surf)) =
+                *self.layer_resize_orig.borrow()
+            {
+                let scale = self.fit().map(|(s, _, _)| s).unwrap_or(1.0);
+                let mut new_rect = resize_selection_bounds(
+                    orig_rect,
+                    handle,
+                    offset_x / scale,
+                    offset_y / scale,
+                );
+                if shift
+                    && matches!(
+                        handle,
+                        SelectionHandle::TopLeft
+                            | SelectionHandle::TopRight
+                            | SelectionHandle::BottomLeft
+                            | SelectionHandle::BottomRight
+                    )
+                {
+                    let orig_w = (orig_rect.2 - orig_rect.0).max(1.0);
+                    let orig_h = (orig_rect.3 - orig_rect.1).max(1.0);
+                    let aspect = orig_w / orig_h;
+                    let cur_w = (new_rect.2 - new_rect.0).max(1.0);
+                    let cur_h = (new_rect.3 - new_rect.1).max(1.0);
+                    let (adj_w, adj_h) = if cur_w / cur_h > aspect {
+                        (cur_w, (cur_w / aspect).max(1.0))
+                    } else {
+                        ((cur_h * aspect).max(1.0), cur_h)
+                    };
+                    match handle {
+                        SelectionHandle::TopLeft => {
+                            new_rect.0 = orig_rect.2 - adj_w;
+                            new_rect.1 = orig_rect.3 - adj_h;
+                        }
+                        SelectionHandle::TopRight => {
+                            new_rect.2 = orig_rect.0 + adj_w;
+                            new_rect.1 = orig_rect.3 - adj_h;
+                        }
+                        SelectionHandle::BottomLeft => {
+                            new_rect.0 = orig_rect.2 - adj_w;
+                            new_rect.3 = orig_rect.1 + adj_h;
+                        }
+                        SelectionHandle::BottomRight => {
+                            new_rect.2 = orig_rect.0 + adj_w;
+                            new_rect.3 = orig_rect.1 + adj_h;
+                        }
+                        _ => {}
+                    }
+                }
+                let nx = new_rect.0.round() as i32;
+                let ny = new_rect.1.round() as i32;
+                let tw = (new_rect.2 - new_rect.0)
+                    .round()
+                    .clamp(1.0, MAX_CANVAS_SIDE as f64) as i32;
+                let th = (new_rect.3 - new_rect.1)
+                    .round()
+                    .clamp(1.0, MAX_CANVAS_SIDE as f64) as i32;
+                if let Some(scaled) = scale_surface_to_bounds(orig_surf, tw, th)
+                    && let Some(stack) = self.layers.borrow_mut().as_mut()
+                    && let Some(layer) = stack.layers.get_mut(layer_idx)
+                {
+                    layer.surface = scaled;
+                    layer.offset_x = nx;
+                    layer.offset_y = ny;
+                }
+                self.invalidate_display_all();
                 self.obj().queue_draw();
                 return;
             }
+
+            if let Some((layer_idx, orig_ox, orig_oy, _, _)) = self.layer_move_orig.get() {
+                let scale = self.fit().map(|(s, _, _)| s).unwrap_or(1.0);
+                let mut dx = offset_x / scale;
+                let mut dy = offset_y / scale;
+                if shift {
+                    if dx.abs() >= dy.abs() {
+                        dy = 0.0;
+                    } else {
+                        dx = 0.0;
+                    }
+                }
+                let mut nx = orig_ox + dx.round() as i32;
+                let mut ny = orig_oy + dy.round() as i32;
+                let mut guide_x = None;
+                let mut guide_y = None;
+
+                if let Some(stack) = self.layers.borrow_mut().as_mut()
+                    && stack.layers.get(layer_idx).is_some()
+                {
+                    let cw = stack.width;
+                    let ch = stack.height;
+                    let lw = stack.layers[layer_idx].surface.width();
+                    let lh = stack.layers[layer_idx].surface.height();
+                    let snap = (6.0 / scale.max(1e-3)).round().clamp(2.0, 12.0) as i32;
+
+                    let cx_layer = nx + lw / 2;
+                    let cy_layer = ny + lh / 2;
+                    if (cx_layer - cw / 2).abs() <= snap {
+                        nx = (cw - lw) / 2;
+                        guide_x = Some(cw as f64 * 0.5);
+                    } else if nx.abs() <= snap {
+                        nx = 0;
+                        guide_x = Some(0.0);
+                    } else if ((nx + lw) - cw).abs() <= snap {
+                        nx = cw - lw;
+                        guide_x = Some(cw as f64);
+                    }
+
+                    if (cy_layer - ch / 2).abs() <= snap {
+                        ny = (ch - lh) / 2;
+                        guide_y = Some(ch as f64 * 0.5);
+                    } else if ny.abs() <= snap {
+                        ny = 0;
+                        guide_y = Some(0.0);
+                    } else if ((ny + lh) - ch).abs() <= snap {
+                        ny = ch - lh;
+                        guide_y = Some(ch as f64);
+                    }
+
+                    stack.layers[layer_idx].offset_x = nx;
+                    stack.layers[layer_idx].offset_y = ny;
+                }
+                self.smart_guides.set((guide_x, guide_y));
+                self.invalidate_display_all();
+                self.obj().queue_draw();
+                return;
+            }
+            return;
         }
 
         let current_preview = *self.preview.borrow();
@@ -5304,6 +5938,16 @@ impl imp::LpDrawCanvas {
 
     pub(super) fn handle_drag_end(&self, offset_x: f64, offset_y: f64, shift: bool) {
         if self.compare_dragging.take() {
+            self.suppress_click.set(true);
+            return;
+        }
+        if self.is_panning.take() {
+            let cursor = if self.space_pan_active.get() {
+                "grab"
+            } else {
+                tool_cursor(self.tool.get())
+            };
+            self.obj().set_cursor_from_name(Some(cursor));
             self.suppress_click.set(true);
             return;
         }
@@ -5364,10 +6008,72 @@ impl imp::LpDrawCanvas {
             self.pending_move.set(None);
             if self.finalize_floating_selection(true) {
                 self.suppress_click.set(true);
+                return;
             }
-            if self.is_panning.get() {
-                self.is_panning.set(false);
+            if let Some((layer_idx, pre_stack, orig_rect, _, orig_surf)) =
+                self.layer_resize_orig.borrow_mut().take()
+            {
+                let mut resized_final = false;
+                let mut tw = orig_surf.width();
+                let mut th = orig_surf.height();
+                if let Some(stack) = self.layers.borrow().as_ref()
+                    && let Some(layer) = stack.layers.get(layer_idx)
+                {
+                    tw = layer.surface.width();
+                    th = layer.surface.height();
+                }
+                if tw != orig_surf.width() || th != orig_surf.height() {
+                    if let Ok(hq) = resize_image_lanczos3(&orig_surf, tw, th)
+                        && let Some(stack) = self.layers.borrow_mut().as_mut()
+                        && let Some(layer) = stack.layers.get_mut(layer_idx)
+                    {
+                        layer.surface = hq;
+                    }
+                    resized_final = true;
+                } else if (orig_rect.2 - orig_rect.0).round() as i32 == tw
+                    && (orig_rect.3 - orig_rect.1).round() as i32 == th
+                {
+                    resized_final = false;
+                }
+                if resized_final {
+                    self.history
+                        .borrow_mut()
+                        .push_action(UndoAction::UndoLayerStack(pre_stack), None);
+                    self.invalidate_display_all();
+                    self.mark_changed();
+                    self.obj().emit_by_name::<()>("layers-changed", &[]);
+                } else {
+                    *self.layers.borrow_mut() = Some(pre_stack);
+                    self.invalidate_display_all();
+                    self.obj().queue_draw();
+                }
+                self.obj().set_cursor_from_name(Some(tool_cursor(DrawTool::Move)));
                 self.suppress_click.set(true);
+                return;
+            }
+            if let Some((layer_idx, orig_ox, orig_oy, _, _)) = self.layer_move_orig.take() {
+                self.smart_guides.set((None, None));
+                self.obj().set_cursor_from_name(Some(tool_cursor(DrawTool::Move)));
+                self.suppress_click.set(true);
+                let moved = self
+                    .layers
+                    .borrow()
+                    .as_ref()
+                    .and_then(|s| s.layers.get(layer_idx))
+                    .is_some_and(|l| (l.offset_x, l.offset_y) != (orig_ox, orig_oy));
+                if moved {
+                    self.history.borrow_mut().push_action(
+                        UndoAction::MoveLayer {
+                            layer_index: layer_idx,
+                            offset: (orig_ox, orig_oy),
+                        },
+                        None,
+                    );
+                    self.mark_changed();
+                    self.obj().emit_by_name::<()>("layers-changed", &[]);
+                } else {
+                    self.obj().queue_draw();
+                }
             }
             return;
         }

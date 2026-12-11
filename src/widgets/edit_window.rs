@@ -86,16 +86,44 @@ fn focus_is_text_input(window: &super::LpEditWindow) -> bool {
 }
 
 fn tool_uses_line_width(tool: DrawTool) -> bool {
-    !matches!(
+    matches!(
         tool,
-        DrawTool::Select
-            | DrawTool::Move
-            | DrawTool::Picker
-            | DrawTool::Bucket
-            | DrawTool::Pencil
-            | DrawTool::Crop
-            | DrawTool::Redact
+        DrawTool::Pencil
+            | DrawTool::Brush
+            | DrawTool::Eraser
+            | DrawTool::Highlight
+            | DrawTool::Clone
+            | DrawTool::Line
+            | DrawTool::Arrow
+            | DrawTool::Rectangle
+            | DrawTool::RoundedRectangle
+            | DrawTool::Ellipse
+            | DrawTool::Callout
     )
+}
+
+fn tool_badge_info(tool: DrawTool) -> (&'static str, String) {
+    match tool {
+        DrawTool::Move => ("loupe-tool-move-symbolic", gettext("Move")),
+        DrawTool::Select => ("edit-select-all-symbolic", gettext("Marquee")),
+        DrawTool::Crop => ("loupe-tool-crop-symbolic", gettext("Crop")),
+        DrawTool::Hand => ("loupe-tool-hand-symbolic", gettext("Hand")),
+        DrawTool::Brush => ("loupe-tool-brush-symbolic", gettext("Brush")),
+        DrawTool::Pencil => ("loupe-tool-pencil-symbolic", gettext("Pencil")),
+        DrawTool::Eraser => ("loupe-tool-eraser-symbolic", gettext("Eraser")),
+        DrawTool::Highlight => ("loupe-tool-highlight-symbolic", gettext("Highlighter")),
+        DrawTool::Clone => ("loupe-tool-clone-symbolic", gettext("Clone Stamp")),
+        DrawTool::Bucket => ("loupe-tool-paint-symbolic", gettext("Bucket")),
+        DrawTool::Line => ("loupe-tool-line-symbolic", gettext("Line")),
+        DrawTool::Arrow => ("loupe-tool-arrow-symbolic", gettext("Arrow")),
+        DrawTool::Rectangle => ("loupe-tool-rectangle-symbolic", gettext("Rectangle")),
+        DrawTool::RoundedRectangle => ("loupe-tool-round-rect-symbolic", gettext("Rounded")),
+        DrawTool::Ellipse => ("loupe-tool-oval-symbolic", gettext("Ellipse")),
+        DrawTool::Redact => ("loupe-tool-redact-symbolic", gettext("Redact")),
+        DrawTool::Text => ("loupe-tool-text-symbolic", gettext("Text")),
+        DrawTool::Callout => ("loupe-tool-callout-symbolic", gettext("Callout")),
+        DrawTool::Picker => ("color-select-symbolic", gettext("Eyedropper")),
+    }
 }
 
 const CROP_ASPECTS: [(&str, CropAspect); 8] = [
@@ -313,13 +341,51 @@ mod imp {
         shortcut_controller: TemplateChild<gtk::ShortcutController>,
 
         #[template_child]
-        inspector_toggle: TemplateChild<gtk::ToggleButton>,
-        #[template_child]
-        bottom_bar_revealer: TemplateChild<gtk::Revealer>,
-        #[template_child]
-        draw_toolbar: TemplateChild<gtk::ScrolledWindow>,
+        draw_toolbar: TemplateChild<gtk::Box>,
         #[template_child]
         pub(super) draw_canvas: TemplateChild<LpDrawCanvas>,
+        #[template_child]
+        active_tool_icon: TemplateChild<gtk::Image>,
+        #[template_child]
+        active_tool_label: TemplateChild<gtk::Label>,
+        #[template_child]
+        options_stroke_box: TemplateChild<gtk::Box>,
+        #[template_child]
+        pub(super) tool_hand: TemplateChild<gtk::ToggleButton>,
+        #[template_child]
+        pub(super) move_auto_select_btn: TemplateChild<gtk::ToggleButton>,
+        #[template_child]
+        pub(super) move_transform_btn: TemplateChild<gtk::ToggleButton>,
+        #[template_child]
+        pub(super) align_left_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub(super) align_hcenter_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub(super) align_right_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub(super) align_top_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub(super) align_vcenter_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub(super) align_bottom_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        move_layer_pos_label: TemplateChild<gtk::Label>,
+        #[template_child]
+        pub(super) hand_fit_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub(super) hand_100_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub(super) hand_200_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub(super) select_all_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub(super) select_none_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        picker_hex_label: TemplateChild<gtk::Label>,
+        #[template_child]
+        cursor_pos_label: TemplateChild<gtk::Label>,
+        #[template_child]
+        active_layer_label: TemplateChild<gtk::Label>,
         #[template_child]
         text_editor_revealer: TemplateChild<gtk::Revealer>,
         #[template_child]
@@ -481,14 +547,10 @@ mod imp {
         #[template_child]
         pub(super) studio_split_view: TemplateChild<adw::OverlaySplitView>,
         #[template_child]
-        studio_sidebar_title: TemplateChild<gtk::Label>,
-        #[template_child]
         studio_sidebar_close_btn: TemplateChild<gtk::Button>,
         #[template_child]
         pub(super) studio_stack: TemplateChild<gtk::Stack>,
 
-        #[template_child]
-        context_bar_revealer: TemplateChild<gtk::Revealer>,
         #[template_child]
         context_bar_stack: TemplateChild<gtk::Stack>,
         #[template_child]
@@ -681,6 +743,7 @@ mod imp {
         }
 
         fn dispose(&self) {
+            self.draw_canvas.set_space_pan(false);
             self.save.popdown();
             self.draw_filters.popdown();
             self.palette_menu_btn.popdown();
@@ -995,6 +1058,16 @@ mod imp {
                 }),
             );
 
+            bind(
+                gdk::Key::d,
+                gdk::ModifierType::CONTROL_MASK,
+                Box::new(move |window, _| {
+                    window.imp().draw_canvas.clear_selection();
+                    window.imp().update_draw_buttons();
+                    glib::Propagation::Stop
+                }),
+            );
+
             for key in [gdk::Key::Delete, gdk::Key::KP_Delete, gdk::Key::BackSpace] {
                 bind(
                     key,
@@ -1085,10 +1158,14 @@ mod imp {
             );
 
             for (key, tool) in [
+                (gdk::Key::v, DrawTool::Move),
+                (gdk::Key::m, DrawTool::Select),
+                (gdk::Key::s, DrawTool::Select),
+                (gdk::Key::h, DrawTool::Hand),
                 (gdk::Key::p, DrawTool::Pencil),
                 (gdk::Key::b, DrawTool::Brush),
                 (gdk::Key::e, DrawTool::Eraser),
-                (gdk::Key::h, DrawTool::Highlight),
+                (gdk::Key::u, DrawTool::Highlight),
                 (gdk::Key::k, DrawTool::Clone),
                 (gdk::Key::l, DrawTool::Line),
                 (gdk::Key::a, DrawTool::Arrow),
@@ -1097,11 +1174,10 @@ mod imp {
                 (gdk::Key::o, DrawTool::Ellipse),
                 (gdk::Key::t, DrawTool::Text),
                 (gdk::Key::q, DrawTool::Callout),
+                (gdk::Key::g, DrawTool::Bucket),
                 (gdk::Key::f, DrawTool::Bucket),
                 (gdk::Key::x, DrawTool::Redact),
                 (gdk::Key::i, DrawTool::Picker),
-                (gdk::Key::s, DrawTool::Select),
-                (gdk::Key::m, DrawTool::Move),
                 (gdk::Key::c, DrawTool::Crop),
             ] {
                 bind(
@@ -1120,6 +1196,36 @@ mod imp {
                     )),
                 );
             }
+
+            // Hold Spacebar for temporary Hand pan from any tool (Photoshop convention)
+            let space_ctrl = gtk::EventControllerKey::new();
+            space_ctrl.set_propagation_phase(gtk::PropagationPhase::Capture);
+            space_ctrl.connect_key_pressed(glib::clone!(
+                #[weak(rename_to = window)]
+                self.obj(),
+                #[upgrade_or]
+                glib::Propagation::Proceed,
+                move |_, key, _, _| {
+                    if key == gdk::Key::space && !focus_is_text_input(&window) {
+                        let imp = window.imp();
+                        if !imp.filter_busy.get() && !imp.is_saving.get() {
+                            imp.draw_canvas.set_space_pan(true);
+                            return glib::Propagation::Stop;
+                        }
+                    }
+                    glib::Propagation::Proceed
+                }
+            ));
+            space_ctrl.connect_key_released(glib::clone!(
+                #[weak(rename_to = window)]
+                self.obj(),
+                move |_, key, _, _| {
+                    if key == gdk::Key::space {
+                        window.imp().draw_canvas.set_space_pan(false);
+                    }
+                }
+            ));
+            self.obj().add_controller(space_ctrl);
 
             for key in [gdk::Key::plus, gdk::Key::equal, gdk::Key::KP_Add] {
                 bind(
@@ -1179,7 +1285,9 @@ mod imp {
             let r = (color.red() * 255.0).round().clamp(0.0, 255.0) as u8;
             let g = (color.green() * 255.0).round().clamp(0.0, 255.0) as u8;
             let b = (color.blue() * 255.0).round().clamp(0.0, 255.0) as u8;
-            self.color_hex_label.set_label(&format!("#{r:02X}{g:02X}{b:02X}"));
+            let hex = format!("#{r:02X}{g:02X}{b:02X}");
+            self.color_hex_label.set_label(&hex);
+            self.picker_hex_label.set_label(&hex);
 
             let alpha_pct = (color.alpha() * 100.0).round().clamp(0.0, 100.0) as i32;
             self.last_alpha_pct.set(alpha_pct);
@@ -1275,6 +1383,7 @@ mod imp {
             for (button, candidate) in [
                 (&self.tool_select, DrawTool::Select),
                 (&self.tool_move, DrawTool::Move),
+                (&self.tool_hand, DrawTool::Hand),
                 (&self.tool_pencil, DrawTool::Pencil),
                 (&self.tool_brush, DrawTool::Brush),
                 (&self.tool_eraser, DrawTool::Eraser),
@@ -1636,8 +1745,10 @@ mod imp {
 
         fn setup_draw(&self) {
             let tools = [
-                (self.tool_select.clone(), DrawTool::Select),
                 (self.tool_move.clone(), DrawTool::Move),
+                (self.tool_select.clone(), DrawTool::Select),
+                (self.tool_crop.clone(), DrawTool::Crop),
+                (self.tool_hand.clone(), DrawTool::Hand),
                 (self.tool_pencil.clone(), DrawTool::Pencil),
                 (self.tool_brush.clone(), DrawTool::Brush),
                 (self.tool_eraser.clone(), DrawTool::Eraser),
@@ -1653,12 +1764,11 @@ mod imp {
                 (self.tool_bucket.clone(), DrawTool::Bucket),
                 (self.tool_redact.clone(), DrawTool::Redact),
                 (self.tool_picker.clone(), DrawTool::Picker),
-                (self.tool_crop.clone(), DrawTool::Crop),
             ];
 
             for (button, tool) in tools {
-                if button.as_ptr() != self.tool_pencil.as_ptr() {
-                    button.set_group(Some(&*self.tool_pencil));
+                if button.as_ptr() != self.tool_move.as_ptr() {
+                    button.set_group(Some(&*self.tool_move));
                 }
                 button.connect_toggled(glib::clone!(
                     #[weak(rename_to = obj)]
@@ -1671,6 +1781,9 @@ mod imp {
                         if button.is_active() {
                             imp.draw_canvas.set_tool(tool);
                             imp.update_draw_buttons();
+                            if !focus_is_text_input(&obj) {
+                                imp.draw_canvas.grab_focus();
+                            }
                         }
                     }
                 ));
@@ -1681,7 +1794,7 @@ mod imp {
 
             let canvas = &self.draw_canvas;
             let initial_color = self.draw_color.rgba();
-            canvas.set_tool(DrawTool::Pencil);
+            canvas.set_tool(DrawTool::Move);
             canvas.set_color(initial_color);
             canvas.set_line_width(self.draw_width.value());
             canvas.set_fill_shape(self.draw_fill.is_active());
@@ -2010,10 +2123,13 @@ mod imp {
                     imp.update_draw_buttons();
                     imp.update_save_state(false);
                     if imp.studio_split_view.shows_sidebar()
-                        && imp.studio_stack.visible_child_name().as_deref() == Some("adjust")
                         && let Some(panels) = imp.studio_panels.borrow().as_ref()
                     {
-                        panels.refresh_histogram(&imp.draw_canvas);
+                        match imp.studio_stack.visible_child_name().as_deref() {
+                            Some("adjust") => panels.refresh_histogram(&imp.draw_canvas),
+                            Some("layers") => panels.schedule_refresh_layers(&obj, &imp.draw_canvas),
+                            _ => {}
+                        }
                     }
                 }
                 None
@@ -2070,6 +2186,32 @@ mod imp {
                         .and_then(|value| value.get::<bool>().ok())
                         .unwrap_or_else(|| obj.imp().draw_canvas.is_text_editing());
                     obj.imp().handle_text_editing_changed(editing);
+                }
+                None
+            });
+
+            let weak_obj = self.obj().downgrade();
+            canvas.connect_local("pointer-moved", false, move |values| {
+                if let Some(obj) = weak_obj.upgrade() {
+                    let x = values.get(1).and_then(|v| v.get::<i32>().ok()).unwrap_or(-1);
+                    let y = values.get(2).and_then(|v| v.get::<i32>().ok()).unwrap_or(-1);
+                    let label = if x >= 0 && y >= 0 {
+                        format!("X {x}  Y {y}")
+                    } else {
+                        "X —  Y —".to_string()
+                    };
+                    obj.imp().cursor_pos_label.set_label(&label);
+                }
+                None
+            });
+
+            let weak_obj = self.obj().downgrade();
+            canvas.connect_local("layer-locked-blocked", false, move |_| {
+                if let Some(obj) = weak_obj.upgrade() {
+                    obj.window_show_toast(
+                        &gettext("Active layer is locked"),
+                        adw::ToastPriority::Normal,
+                    );
                 }
                 None
             });
@@ -2251,6 +2393,89 @@ mod imp {
         }
 
         fn setup_context_bar(&self) {
+            // Move options & layer alignment
+            self.move_auto_select_btn
+                .set_active(self.draw_canvas.auto_select_layer());
+            self.move_auto_select_btn.connect_toggled(glib::clone!(
+                #[weak(rename_to = obj)]
+                self.obj(),
+                move |btn| {
+                    obj.imp()
+                        .draw_canvas
+                        .set_auto_select_layer(btn.is_active());
+                }
+            ));
+
+            self.move_transform_btn
+                .set_active(self.draw_canvas.show_transform_controls());
+            self.move_transform_btn.connect_toggled(glib::clone!(
+                #[weak(rename_to = obj)]
+                self.obj(),
+                move |btn| {
+                    obj.imp()
+                        .draw_canvas
+                        .set_show_transform_controls(btn.is_active());
+                }
+            ));
+
+            for (btn, hx, vy) in [
+                (&self.align_left_btn, Some(-1), None),
+                (&self.align_hcenter_btn, Some(0), None),
+                (&self.align_right_btn, Some(1), None),
+                (&self.align_top_btn, None, Some(-1)),
+                (&self.align_vcenter_btn, None, Some(0)),
+                (&self.align_bottom_btn, None, Some(1)),
+            ] {
+                btn.connect_clicked(glib::clone!(
+                    #[weak(rename_to = obj)]
+                    self.obj(),
+                    move |_| {
+                        let imp = obj.imp();
+                        if imp.draw_canvas.align_active_layer(hx, vy) {
+                            imp.update_draw_buttons();
+                            imp.update_save_state(false);
+                        }
+                    }
+                ));
+            }
+
+            // Hand zoom presets
+            self.hand_fit_btn.connect_clicked(glib::clone!(
+                #[weak(rename_to = obj)]
+                self.obj(),
+                move |_| obj.imp().draw_canvas.zoom_reset()
+            ));
+            self.hand_100_btn.connect_clicked(glib::clone!(
+                #[weak(rename_to = obj)]
+                self.obj(),
+                move |_| obj.imp().draw_canvas.zoom_actual_pixels()
+            ));
+            self.hand_200_btn.connect_clicked(glib::clone!(
+                #[weak(rename_to = obj)]
+                self.obj(),
+                move |_| obj.imp().draw_canvas.set_zoom(2.0)
+            ));
+
+            // Select options
+            self.select_all_btn.connect_clicked(glib::clone!(
+                #[weak(rename_to = obj)]
+                self.obj(),
+                move |_| {
+                    let imp = obj.imp();
+                    imp.draw_canvas.select_all();
+                    imp.update_draw_buttons();
+                }
+            ));
+            self.select_none_btn.connect_clicked(glib::clone!(
+                #[weak(rename_to = obj)]
+                self.obj(),
+                move |_| {
+                    let imp = obj.imp();
+                    imp.draw_canvas.clear_selection();
+                    imp.update_draw_buttons();
+                }
+            ));
+
             // Brush softness
             self.brush_softness_scale
                 .set_value(self.draw_canvas.brush_softness() * 100.0);
@@ -2476,7 +2701,7 @@ mod imp {
             let panels = panels::StudioPanels::build(&self.obj(), &self.studio_stack, &self.draw_canvas);
             *self.studio_panels.borrow_mut() = Some(panels);
 
-            let open_or_toggle_tab = |btn: &gtk::ToggleButton, page: &'static str, title: String| {
+            let select_tab = |btn: &gtk::ToggleButton, page: &'static str| {
                 btn.connect_toggled(glib::clone!(
                     #[weak(rename_to = obj)]
                     self.obj(),
@@ -2487,22 +2712,17 @@ mod imp {
                         }
                         if button.is_active() {
                             imp.studio_stack.set_visible_child_name(page);
-                            imp.studio_sidebar_title.set_label(&title);
                             imp.studio_split_view.set_show_sidebar(true);
                             imp.refresh_visible_studio_panel();
-                        } else if imp.studio_split_view.shows_sidebar()
-                            && imp.studio_stack.visible_child_name().as_deref() == Some(page)
-                        {
-                            imp.studio_split_view.set_show_sidebar(false);
+                            imp.sync_studio_tab_buttons();
                         }
-                        imp.sync_studio_tab_buttons();
                     }
                 ));
             };
 
-            open_or_toggle_tab(&self.studio_adjust_btn, "adjust", gettext("Adjustments"));
-            open_or_toggle_tab(&self.studio_layers_btn, "layers", gettext("Layers"));
-            open_or_toggle_tab(&self.studio_layout_btn, "layout", gettext("Layout Studio"));
+            select_tab(&self.studio_layers_btn, "layers");
+            select_tab(&self.studio_adjust_btn, "adjust");
+            select_tab(&self.studio_layout_btn, "layout");
 
             self.studio_sidebar_toggle.connect_toggled(glib::clone!(
                 #[weak(rename_to = obj)]
@@ -2673,12 +2893,12 @@ mod imp {
             let shown = self.studio_split_view.shows_sidebar();
             let page = self.studio_stack.visible_child_name();
             self.studio_sidebar_toggle.set_active(shown);
-            self.studio_adjust_btn
-                .set_active(shown && page.as_deref() == Some("adjust"));
             self.studio_layers_btn
-                .set_active(shown && page.as_deref() == Some("layers"));
+                .set_active(page.as_deref().is_none_or(|p| p == "layers"));
+            self.studio_adjust_btn
+                .set_active(page.as_deref() == Some("adjust"));
             self.studio_layout_btn
-                .set_active(shown && page.as_deref() == Some("layout"));
+                .set_active(page.as_deref() == Some("layout"));
             self.syncing_studio_tabs.set(false);
         }
 
@@ -2785,6 +3005,7 @@ mod imp {
             for button in [
                 &self.tool_select,
                 &self.tool_move,
+                &self.tool_hand,
                 &self.tool_pencil,
                 &self.tool_brush,
                 &self.tool_eraser,
@@ -2805,32 +3026,60 @@ mod imp {
                 button.set_sensitive(has_image && !busy);
             }
 
+            let (badge_icon, badge_name) = tool_badge_info(tool);
+            self.active_tool_icon.set_icon_name(Some(badge_icon));
+            self.active_tool_label.set_label(&badge_name);
+
             let context_page = match tool {
-                DrawTool::Brush => Some("brush"),
+                DrawTool::Move => "move",
+                DrawTool::Hand => "hand",
+                DrawTool::Select => "select",
+                DrawTool::Brush => "brush",
                 DrawTool::Line
                 | DrawTool::Arrow
                 | DrawTool::Rectangle
                 | DrawTool::RoundedRectangle
-                | DrawTool::Ellipse => Some("shape"),
-                DrawTool::Bucket => Some("bucket"),
-                DrawTool::Redact => Some("redact"),
-                DrawTool::Clone => Some("clone"),
-                DrawTool::Callout => Some("callout"),
-                DrawTool::Crop => Some("crop"),
-                _ => None,
+                | DrawTool::Ellipse => "shape",
+                DrawTool::Bucket => "bucket",
+                DrawTool::Redact => "redact",
+                DrawTool::Clone => "clone",
+                DrawTool::Callout => "callout",
+                DrawTool::Crop => "crop",
+                DrawTool::Text => "text",
+                DrawTool::Picker => "picker",
+                _ => "empty",
             };
-            if let Some(page) = context_page {
-                self.context_bar_stack.set_visible_child_name(page);
-                self.context_bar_revealer.set_reveal_child(has_image);
-                if page == "shape" {
-                    self.shape_fill_options_box.set_visible(matches!(
-                        tool,
-                        DrawTool::Rectangle | DrawTool::RoundedRectangle | DrawTool::Ellipse
-                    ));
-                }
-            } else {
-                self.context_bar_revealer.set_reveal_child(false);
+            self.context_bar_stack.set_visible_child_name(context_page);
+            if context_page == "shape" {
+                self.shape_fill_options_box.set_visible(matches!(
+                    tool,
+                    DrawTool::Rectangle | DrawTool::RoundedRectangle | DrawTool::Ellipse
+                ));
             }
+            if let Some((lx, ly, lw, lh)) = self.draw_canvas.active_layer_bounds() {
+                self.move_layer_pos_label
+                    .set_label(&format!("X {lx}  Y {ly}  {lw}×{lh}"));
+            } else {
+                self.move_layer_pos_label.set_label("—");
+            }
+            self.move_auto_select_btn.set_sensitive(has_image && !busy);
+            self.move_transform_btn.set_sensitive(has_image && !busy);
+            for btn in [
+                &self.align_left_btn,
+                &self.align_hcenter_btn,
+                &self.align_right_btn,
+                &self.align_top_btn,
+                &self.align_vcenter_btn,
+                &self.align_bottom_btn,
+                &self.hand_fit_btn,
+                &self.hand_100_btn,
+                &self.hand_200_btn,
+                &self.select_all_btn,
+            ] {
+                btn.set_sensitive(has_image && !busy);
+            }
+            self.select_none_btn
+                .set_sensitive(has_image && !busy && has_selection);
             if let Some(panels) = self.studio_panels.borrow().as_ref() {
                 panels.set_sensitive_busy(has_image, busy);
             }
@@ -2871,6 +3120,9 @@ mod imp {
                 tool,
                 DrawTool::Rectangle | DrawTool::RoundedRectangle | DrawTool::Ellipse
             );
+            self.options_stroke_box.set_visible(
+                uses_width || fillable || matches!(tool, DrawTool::Bucket | DrawTool::Text),
+            );
             self.draw_fill.set_visible(fillable);
             self.draw_fill.set_sensitive(!busy && has_image && fillable);
             self.zoom_out_btn.set_sensitive(has_image && !busy);
@@ -2886,6 +3138,14 @@ mod imp {
                 "—".to_string()
             };
             self.canvas_info_label.set_label(&canvas_info);
+
+            let layer_name = self
+                .draw_canvas
+                .active_layer_index()
+                .and_then(|idx| self.draw_canvas.layer_summaries().into_iter().nth(idx))
+                .map(|summary| summary.name)
+                .unwrap_or_else(|| "—".to_string());
+            self.active_layer_label.set_label(&layer_name);
 
             self.filter_scope_label.set_label(&if has_selection {
                 gettext("Selection")
@@ -3673,10 +3933,18 @@ pub(crate) mod tests {
         };
         pump();
 
-        // Check all 18 tool toggles directly via widget buttons
+        assert!(imp.tool_move.is_active());
+        assert!(imp.studio_split_view.shows_sidebar());
+        assert_eq!(
+            imp.studio_stack.visible_child_name().as_deref(),
+            Some("layers")
+        );
+
+        // Check all 19 tool toggles directly via widget buttons
         for tool_btn in [
-            &*imp.tool_select,
             &*imp.tool_move,
+            &*imp.tool_select,
+            &*imp.tool_hand,
             &*imp.tool_pencil,
             &*imp.tool_brush,
             &*imp.tool_eraser,
@@ -3697,6 +3965,64 @@ pub(crate) mod tests {
             tool_btn.set_active(true);
             pump();
         }
+
+        // Photoshop Move options + 6 Align buttons with smaller layer
+        let overlay_surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 40, 30).unwrap();
+        assert!(imp.draw_canvas.paste_surface_as_layer(
+            overlay_surf,
+            Some("Move Target".into()),
+            10,
+            10,
+        ));
+        pump();
+        imp.tool_move.set_active(true);
+        pump();
+        imp.move_auto_select_btn.set_active(false);
+        pump();
+        imp.move_auto_select_btn.set_active(true);
+        pump();
+        imp.move_transform_btn.set_active(false);
+        pump();
+        imp.move_transform_btn.set_active(true);
+        pump();
+        for align_btn in [
+            &*imp.align_left_btn,
+            &*imp.align_hcenter_btn,
+            &*imp.align_right_btn,
+            &*imp.align_top_btn,
+            &*imp.align_vcenter_btn,
+            &*imp.align_bottom_btn,
+        ] {
+            align_btn.emit_clicked();
+            pump();
+        }
+        assert_eq!(
+            imp.draw_canvas.active_layer_bounds(),
+            Some((120 - 40, 80 - 30, 40, 30))
+        );
+        assert!(imp.draw_canvas.remove_active_layer());
+        pump();
+
+        // Hand zoom presets
+        imp.tool_hand.set_active(true);
+        pump();
+        imp.hand_200_btn.emit_clicked();
+        pump();
+        imp.hand_100_btn.emit_clicked();
+        pump();
+        imp.hand_fit_btn.emit_clicked();
+        pump();
+
+        // Marquee Select All / Deselect
+        imp.tool_select.set_active(true);
+        pump();
+        imp.select_all_btn.emit_clicked();
+        pump();
+        assert!(imp.draw_canvas.has_selection());
+        imp.select_none_btn.emit_clicked();
+        pump();
+        assert!(!imp.draw_canvas.has_selection());
+
         imp.tool_brush.set_active(true);
         pump();
 

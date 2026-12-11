@@ -410,6 +410,24 @@
             <property name="accelerator">Escape</property>
           </object>
         </child>
+        <child>
+          <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">Deselect Selection</property>
+            <property name="accelerator">&lt;Ctrl&gt;d</property>
+          </object>
+        </child>
+        <child>
+          <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">Hold to Pan Canvas</property>
+            <property name="accelerator">space</property>
+          </object>
+        </child>
+        <child>
+          <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">Nudge Active Layer or Selection (1 px / 10 px)</property>
+            <property name="accelerator">Up Down Left Right &lt;Shift&gt;Up</property>
+          </object>
+        </child>
       </object>
     </child>
     <child>
@@ -417,14 +435,20 @@
         <property name="title" translatable="yes" context="shortcut window">Drawing Tools</property>
         <child>
           <object class="AdwShortcutsItem">
-            <property name="title" translatable="yes" context="shortcut window">Select Area</property>
-            <property name="accelerator">S</property>
+            <property name="title" translatable="yes" context="shortcut window">Move Layer or Selection</property>
+            <property name="accelerator">V</property>
           </object>
         </child>
         <child>
           <object class="AdwShortcutsItem">
-            <property name="title" translatable="yes" context="shortcut window">Move Selection</property>
-            <property name="accelerator">M</property>
+            <property name="title" translatable="yes" context="shortcut window">Select Area</property>
+            <property name="accelerator">M S</property>
+          </object>
+        </child>
+        <child>
+          <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">Hand Pan</property>
+            <property name="accelerator">H</property>
           </object>
         </child>
         <child>
@@ -454,7 +478,7 @@
         <child>
           <object class="AdwShortcutsItem">
             <property name="title" translatable="yes" context="shortcut window">Highlighter</property>
-            <property name="accelerator">H</property>
+            <property name="accelerator">U</property>
           </object>
         </child>
         <child>
@@ -508,7 +532,7 @@
         <child>
           <object class="AdwShortcutsItem">
             <property name="title" translatable="yes" context="shortcut window">Fill Area</property>
-            <property name="accelerator">F</property>
+            <property name="accelerator">G F</property>
           </object>
         </child>
         <child>

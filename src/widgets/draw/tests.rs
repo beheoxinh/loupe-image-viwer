@@ -702,6 +702,7 @@ fn live_draw_canvas_text_apply_and_all_tools_no_crash() {
     run_live_studio_tools_and_rich_text_callout_redact_clone_select();
     run_live_studio_adjustments_layers_crop_resize_layout_collage();
     run_live_gtk4_widgets_fatal_warnings_clean();
+    run_live_move_hand_and_transform_tests();
     crate::widgets::edit_window::tests::run_live_edit_window_tests();
 }
 
@@ -2184,5 +2185,230 @@ fn run_live_gtk4_widgets_fatal_warnings_clean() {
     flush_gtk_events();
     host.close();
     host.destroy();
+    flush_gtk_events();
+}
+
+#[test]
+fn layer_stack_hit_test_and_thumbnail_and_move_undo() {
+    let base = make_surface(100, 80, |_, _| [40, 80, 120, 255]);
+    let mut stack = LayerStack::from_surface(base, "Background");
+    let top_surf = make_surface(40, 30, |x, y| {
+        if (4..20).contains(&x) && (4..20).contains(&y) {
+            [255, 0, 0, 255]
+        } else {
+            [0, 0, 0, 0]
+        }
+    });
+    assert!(stack.add_empty_layer(Some("Patch".into())).is_some());
+    stack.layers[1].surface = top_surf;
+    stack.layers[1].offset_x = 20;
+    stack.layers[1].offset_y = 15;
+
+    // Opaque pixel in top layer (canvas 28,22 -> layer-local 8,7)
+    assert_eq!(stack.hit_test_layer(28.0, 22.0), Some(1));
+    // Transparent corner in top layer falls through to background layer
+    assert_eq!(stack.hit_test_layer(21.0, 16.0), Some(0));
+    // Outside top layer falls through to background layer
+    assert_eq!(stack.hit_test_layer(5.0, 5.0), Some(0));
+
+    stack.layers[1].visible = false;
+    assert_eq!(stack.hit_test_layer(28.0, 22.0), Some(0));
+    stack.layers[1].visible = true;
+    stack.layers[1].locked = true;
+    assert_eq!(stack.hit_test_layer(28.0, 22.0), Some(0));
+    stack.layers[1].locked = false;
+
+    let thumb = stack
+        .render_layer_thumbnail(1, 36)
+        .expect("thumbnail should render");
+    assert!(thumb.width() > 0 && thumb.width() <= 36);
+    assert!(thumb.height() > 0 && thumb.height() <= 36);
+
+    let act = UndoAction::MoveLayer {
+        layer_index: 1,
+        offset: (20, 15),
+    };
+    assert_eq!(act.byte_len(), 0);
+
+    stack.layers[1].offset_x = 45;
+    stack.layers[1].offset_y = 32;
+    let mut history = UndoHistory::default();
+    history.reset();
+    history.push_action(act, None);
+
+    let mut slot = Some(stack);
+    let mut adj = Adjustments::default();
+    let mut preset = FilterPreset::Original;
+    assert!(matches!(
+        history.undo_layers(&mut slot, &mut adj, &mut preset),
+        LayerUndoOutcome::Applied {
+            layers_changed: true,
+            ..
+        }
+    ));
+    let s = slot.as_ref().unwrap();
+    assert_eq!((s.layers[1].offset_x, s.layers[1].offset_y), (20, 15));
+
+    assert!(matches!(
+        history.redo_layers(&mut slot, &mut adj, &mut preset),
+        LayerUndoOutcome::Applied {
+            layers_changed: true,
+            ..
+        }
+    ));
+    let s = slot.as_ref().unwrap();
+    assert_eq!((s.layers[1].offset_x, s.layers[1].offset_y), (45, 32));
+}
+
+fn run_live_move_hand_and_transform_tests() {
+    let window = gtk::Window::new();
+    window.set_default_size(640, 480);
+    let canvas = glib::Object::new::<LpDrawCanvas>();
+    window.set_child(Some(&canvas));
+
+    let base = make_surface(120, 80, |_, _| [60, 100, 140, 255]);
+    assert!(canvas.load_surface(base));
+    window.present();
+    flush_gtk_events();
+
+    assert_eq!(canvas.imp().pan.get(), (0.0, 0.0));
+
+    // 1. Hand pan stays centered at (0, 0) when image fits viewport
+    canvas.set_tool(DrawTool::Hand);
+    canvas.imp().handle_drag_begin(200.0, 200.0);
+    canvas.imp().handle_drag_update(120.0, 80.0, false);
+    canvas.imp().handle_drag_end(120.0, 80.0, false);
+    assert_eq!(canvas.imp().pan.get(), (0.0, 0.0));
+
+    // 2. Hand pan works when zoomed in without moving layer offsets
+    canvas.set_zoom(2.5);
+    canvas.imp().handle_drag_begin(200.0, 200.0);
+    canvas.imp().handle_drag_update(80.0, 40.0, false);
+    canvas.imp().handle_drag_end(80.0, 40.0, false);
+    assert_ne!(canvas.imp().pan.get(), (0.0, 0.0));
+    assert_eq!(canvas.active_layer_bounds(), Some((0, 0, 120, 80)));
+
+    canvas.zoom_actual_pixels();
+    canvas.zoom_reset();
+    assert_eq!(canvas.imp().pan.get(), (0.0, 0.0));
+
+    // 3. Space+Drag pans from non-Hand tools without modifying layer offsets
+    canvas.set_zoom(2.5);
+    canvas.set_tool(DrawTool::Brush);
+    canvas.set_space_pan(true);
+    canvas.imp().handle_drag_begin(200.0, 200.0);
+    canvas.imp().handle_drag_update(-60.0, -30.0, false);
+    canvas.imp().handle_drag_end(-60.0, -30.0, false);
+    assert_ne!(canvas.imp().pan.get(), (0.0, 0.0));
+    assert_eq!(canvas.active_layer_bounds(), Some((0, 0, 120, 80)));
+    canvas.set_space_pan(false);
+    canvas.zoom_reset();
+    flush_gtk_events();
+
+    // 4. Move tool moves active layer (never viewport pan) + Undo/Redo
+    let patch = make_surface(40, 30, |_, _| [240, 60, 40, 255]);
+    assert!(canvas.paste_surface_as_layer(patch, Some("Float".into()), 10, 10));
+    canvas.set_tool(DrawTool::Move);
+    let (scale, ox, oy) = canvas.imp().fit().unwrap();
+    let start_x = ox + 30.0 * scale;
+    let start_y = oy + 25.0 * scale;
+    canvas.imp().handle_drag_begin(start_x, start_y);
+    canvas
+        .imp()
+        .handle_drag_update(20.0 * scale, 15.0 * scale, false);
+    canvas
+        .imp()
+        .handle_drag_end(20.0 * scale, 15.0 * scale, false);
+    assert_eq!(canvas.imp().pan.get(), (0.0, 0.0));
+    assert_eq!(canvas.active_layer_bounds(), Some((30, 25, 40, 30)));
+
+    canvas.undo();
+    assert_eq!(canvas.active_layer_bounds(), Some((10, 10, 40, 30)));
+    canvas.redo();
+    assert_eq!(canvas.active_layer_bounds(), Some((30, 25, 40, 30)));
+
+    // 5. Cancel drag rollback leaves no phantom undo entry
+    let can_redo_before = canvas.can_redo();
+    canvas.imp().handle_drag_begin(ox + 50.0 * scale, oy + 40.0 * scale);
+    canvas
+        .imp()
+        .handle_drag_update(15.0 * scale, 10.0 * scale, false);
+    assert_ne!(canvas.active_layer_bounds(), Some((30, 25, 40, 30)));
+    canvas.imp().cancel_primary_drag();
+    assert_eq!(canvas.active_layer_bounds(), Some((30, 25, 40, 30)));
+    assert_eq!(canvas.can_redo(), can_redo_before);
+
+    // 6. Locked layer refusal emits layer-locked-blocked and preserves offset
+    let blocked_count = std::rc::Rc::new(std::cell::Cell::new(0u32));
+    canvas.connect_local("layer-locked-blocked", false, {
+        let blocked_count = std::rc::Rc::clone(&blocked_count);
+        move |_| {
+            blocked_count.set(blocked_count.get() + 1);
+            None
+        }
+    });
+    canvas.set_auto_select_layer(false);
+    assert!(canvas.set_layer_locked(1, true));
+    canvas.imp().handle_drag_begin(ox + 50.0 * scale, oy + 40.0 * scale);
+    canvas
+        .imp()
+        .handle_drag_update(10.0 * scale, 10.0 * scale, false);
+    canvas
+        .imp()
+        .handle_drag_end(10.0 * scale, 10.0 * scale, false);
+    assert!(!canvas.nudge_active_layer(5, 0));
+    assert!(!canvas.align_active_layer(Some(-1), None));
+    assert_eq!(blocked_count.get(), 3);
+    assert_eq!(canvas.active_layer_bounds(), Some((30, 25, 40, 30)));
+    assert!(canvas.set_layer_locked(1, false));
+    canvas.set_auto_select_layer(true);
+
+    // 7. Nudge & 6 align helpers
+    assert!(canvas.nudge_active_layer(5, -3));
+    assert_eq!(canvas.active_layer_bounds(), Some((35, 22, 40, 30)));
+    canvas.undo();
+    assert_eq!(canvas.active_layer_bounds(), Some((30, 25, 40, 30)));
+
+    assert!(canvas.align_active_layer(Some(-1), None));
+    assert_eq!(canvas.active_layer_bounds(), Some((0, 25, 40, 30)));
+    assert!(canvas.align_active_layer(Some(0), None));
+    assert_eq!(canvas.active_layer_bounds(), Some((40, 25, 40, 30)));
+    assert!(canvas.align_active_layer(Some(1), None));
+    assert_eq!(canvas.active_layer_bounds(), Some((80, 25, 40, 30)));
+    assert!(canvas.align_active_layer(None, Some(-1)));
+    assert_eq!(canvas.active_layer_bounds(), Some((80, 0, 40, 30)));
+    assert!(canvas.align_active_layer(None, Some(0)));
+    assert_eq!(canvas.active_layer_bounds(), Some((80, 25, 40, 30)));
+    assert!(canvas.align_active_layer(None, Some(1)));
+    assert_eq!(canvas.active_layer_bounds(), Some((80, 50, 40, 30)));
+
+    // 8. 8-handle free transform resize + Undo/Redo
+    assert!(canvas.align_active_layer(Some(-1), Some(-1)));
+    assert_eq!(canvas.active_layer_bounds(), Some((0, 0, 40, 30)));
+    canvas.set_show_transform_controls(true);
+    let handle_x = ox + 40.0 * scale;
+    let handle_y = oy + 30.0 * scale;
+    canvas.imp().handle_drag_begin(handle_x, handle_y);
+    canvas
+        .imp()
+        .handle_drag_update(20.0 * scale, 15.0 * scale, false);
+    canvas
+        .imp()
+        .handle_drag_end(20.0 * scale, 15.0 * scale, false);
+    let resized = canvas.active_layer_bounds().unwrap();
+    assert!(resized.2 > 40 && resized.3 > 30);
+    canvas.undo();
+    assert_eq!(canvas.active_layer_bounds(), Some((0, 0, 40, 30)));
+    canvas.redo();
+    assert_eq!(canvas.active_layer_bounds(), Some(resized));
+
+    // 9. Thumbnail rendering
+    let t0 = canvas.layer_thumbnail(0, 36).unwrap();
+    let t1 = canvas.layer_thumbnail(1, 36).unwrap();
+    assert!(t0.width() <= 36 && t0.height() <= 36);
+    assert!(t1.width() <= 36 && t1.height() <= 36);
+
+    window.close();
+    window.destroy();
     flush_gtk_events();
 }

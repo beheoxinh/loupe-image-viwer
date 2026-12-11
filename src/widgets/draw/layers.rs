@@ -645,6 +645,68 @@ impl LayerStack {
         self.active_index = insert_idx;
         insert_idx
     }
+
+    /// Hit-test topmost visible, unlocked layer with non-transparent pixel at `(img_x, img_y)`.
+    pub fn hit_test_layer(&mut self, img_x: f64, img_y: f64) -> Option<usize> {
+        let ix = img_x.floor() as i32;
+        let iy = img_y.floor() as i32;
+        for idx in (0..self.layers.len()).rev() {
+            let layer = &mut self.layers[idx];
+            if !layer.visible || layer.locked || layer.opacity <= 0.0 {
+                continue;
+            }
+            let lx = ix - layer.offset_x;
+            let ly = iy - layer.offset_y;
+            let w = layer.surface.width();
+            let h = layer.surface.height();
+            if lx < 0 || ly < 0 || lx >= w || ly >= h {
+                continue;
+            }
+            layer.surface.flush();
+            let stride = layer.surface.stride().max(0) as usize;
+            let Ok(data) = layer.surface.data() else {
+                continue;
+            };
+            if let Some(off) = (ly as usize)
+                .checked_mul(stride)
+                .and_then(|r| r.checked_add((lx as usize).saturating_mul(4)))
+                .and_then(|o| o.checked_add(3))
+                && data.get(off).copied().unwrap_or(0) > 8
+            {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    /// Render an aspect-preserving thumbnail of layer `index` fitting inside `max_dim × max_dim`.
+    pub fn render_layer_thumbnail(
+        &mut self,
+        index: usize,
+        max_dim: i32,
+    ) -> Option<cairo::ImageSurface> {
+        let layer = self.layers.get_mut(index)?;
+        layer.surface.flush();
+        let sw = layer.surface.width();
+        let sh = layer.surface.height();
+        if sw < 1 || sh < 1 {
+            return None;
+        }
+        let limit = max_dim.max(8);
+        let scale = limit as f64 / sw.max(sh) as f64;
+        let tw = ((sw as f64 * scale).round() as i32).clamp(1, limit);
+        let th = ((sh as f64 * scale).round() as i32).clamp(1, limit);
+        let thumb = cairo::ImageSurface::create(cairo::Format::ARgb32, tw, th).ok()?;
+        let cr = cairo::Context::new(&thumb).ok()?;
+        cr.set_operator(cairo::Operator::Source);
+        cr.scale(tw as f64 / sw as f64, th as f64 / sh as f64);
+        let _ = cr.set_source_surface(&layer.surface, 0.0, 0.0);
+        cr.source().set_filter(cairo::Filter::Bilinear);
+        let _ = cr.paint();
+        drop(cr);
+        thumb.flush();
+        Some(thumb)
+    }
 }
 
 /// Premultiplied BGRA Porter-Duff Over + W3C blend mode math.

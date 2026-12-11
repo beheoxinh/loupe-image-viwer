@@ -752,6 +752,7 @@ pub(super) struct LayersPanel {
     refresh_source: Rc<RefCell<Option<glib::SourceId>>>,
     add_btn: gtk::Button,
     dup_btn: gtk::Button,
+    import_btn: gtk::Button,
     paste_btn: gtk::Button,
     rename_btn: gtk::MenuButton,
     rename_entry: gtk::Entry,
@@ -867,6 +868,10 @@ impl LayersPanel {
             .icon_name("edit-copy-symbolic")
             .tooltip_text(gettext("Duplicate Layer"))
             .build();
+        let import_btn = gtk::Button::builder()
+            .icon_name("document-open-symbolic")
+            .tooltip_text(gettext("Import Image as Layer…"))
+            .build();
         let paste_btn = gtk::Button::builder()
             .icon_name("edit-paste-symbolic")
             .tooltip_text(gettext("Paste Clipboard as Layer"))
@@ -905,6 +910,7 @@ impl LayersPanel {
 
         row1.append(&add_btn);
         row1.append(&dup_btn);
+        row1.append(&import_btn);
         row1.append(&paste_btn);
         row1.append(&rename_btn);
         row1.append(&delete_btn);
@@ -952,6 +958,7 @@ impl LayersPanel {
             refresh_source,
             add_btn,
             dup_btn,
+            import_btn,
             paste_btn,
             rename_btn,
             rename_entry,
@@ -1059,6 +1066,64 @@ impl LayersPanel {
             self.dup_btn.connect_clicked(move |_| {
                 canvas_c.duplicate_active_layer();
             });
+        }
+
+        // Import image file as centered layer
+        {
+            let canvas_c = canvas.clone();
+            self.import_btn.connect_clicked(glib::clone!(
+                #[weak]
+                window,
+                move |_| {
+                    let dialog = gtk::FileDialog::new();
+                    let filter = gtk::FileFilter::new();
+                    filter.set_name(Some(&gettext("Images")));
+                    filter.add_pixbuf_formats();
+                    let filters = gio::ListStore::new::<gtk::FileFilter>();
+                    filters.append(&filter);
+                    dialog.set_filters(Some(&filters));
+                    dialog.set_default_filter(Some(&filter));
+
+                    let canvas_inner = canvas_c.clone();
+                    glib::spawn_future_local(glib::clone!(
+                        #[weak]
+                        window,
+                        async move {
+                            let Ok(file) =
+                                dialog.open_future(window.try_window().as_ref()).await
+                            else {
+                                return;
+                            };
+                            let layer_name = file
+                                .basename()
+                                .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()));
+                            match load_file_as_surface(file).await {
+                                Ok(surf) => {
+                                    let (ox, oy) = canvas_inner
+                                        .canvas_dimensions()
+                                        .map(|(cw, ch)| {
+                                            ((cw - surf.width()) / 2, (ch - surf.height()) / 2)
+                                        })
+                                        .unwrap_or((0, 0));
+                                    if !canvas_inner.paste_surface_as_layer(surf, layer_name, ox, oy)
+                                    {
+                                        window.window_show_toast(
+                                            &gettext("Failed to import image as layer"),
+                                            adw::ToastPriority::Normal,
+                                        );
+                                    }
+                                }
+                                Err(err) => {
+                                    window.window_show_toast(
+                                        &format!("{}: {err}", gettext("Failed to load image")),
+                                        adw::ToastPriority::Normal,
+                                    );
+                                }
+                            }
+                        }
+                    ));
+                }
+            ));
         }
 
         // Paste clipboard as layer
@@ -1223,66 +1288,7 @@ impl LayersPanel {
                 .build();
             row_box.add_css_class("studio-layer-row");
 
-            // Layer badge / miniature indicator
-            let badge = gtk::DrawingArea::builder()
-                .content_width(24)
-                .content_height(24)
-                .valign(gtk::Align::Center)
-                .build();
-            let is_active = summary.active;
-            let visible = summary.visible;
-            badge.set_draw_func(move |_, cr, w, h| {
-                let wf = w as f64;
-                let hf = h as f64;
-                append_rounded_rect(cr, 1.5, 1.5, wf - 3.0, hf - 3.0, 4.0);
-                if visible {
-                    cr.set_source_rgba(0.32, 0.56, 0.90, if is_active { 0.42 } else { 0.22 });
-                } else {
-                    cr.set_source_rgba(0.5, 0.5, 0.5, 0.12);
-                }
-                let _ = cr.fill_preserve();
-                if is_active {
-                    cr.set_source_rgba(0.28, 0.62, 0.98, 0.95);
-                    cr.set_line_width(1.6);
-                } else {
-                    cr.set_source_rgba(0.55, 0.55, 0.60, 0.45);
-                    cr.set_line_width(1.0);
-                }
-                let _ = cr.stroke();
-            });
-            row_box.append(&badge);
-
-            let text_col = gtk::Box::builder()
-                .orientation(gtk::Orientation::Vertical)
-                .spacing(1)
-                .hexpand(true)
-                .valign(gtk::Align::Center)
-                .build();
-            let title_lbl = gtk::Label::builder()
-                .label(&summary.name)
-                .xalign(0.0)
-                .ellipsize(gtk::pango::EllipsizeMode::End)
-                .build();
-            if summary.active {
-                title_lbl.add_css_class("studio-active-indicator");
-            }
-            let meta_lbl = gtk::Label::builder()
-                .label(format!(
-                    "{}×{} • {} • {:.0}%",
-                    summary.width,
-                    summary.height,
-                    summary.blend_mode.label(),
-                    summary.opacity * 100.0
-                ))
-                .xalign(0.0)
-                .ellipsize(gtk::pango::EllipsizeMode::End)
-                .build();
-            meta_lbl.add_css_class("caption");
-            meta_lbl.add_css_class("dimmed");
-            text_col.append(&title_lbl);
-            text_col.append(&meta_lbl);
-            row_box.append(&text_col);
-
+            // Eye toggle on the left (Photoshop convention)
             let vis_btn = gtk::ToggleButton::builder()
                 .icon_name(if summary.visible {
                     "view-reveal-symbolic"
@@ -1303,6 +1309,100 @@ impl LayersPanel {
                 canvas_v.set_layer_visible(idx, b.is_active());
             });
             row_box.append(&vis_btn);
+
+            // Live 36×36 checkerboard + layer thumbnail preview
+            let thumb_surf = canvas.layer_thumbnail(idx, 36);
+            let thumb_da = gtk::DrawingArea::builder()
+                .content_width(36)
+                .content_height(36)
+                .valign(gtk::Align::Center)
+                .build();
+            thumb_da.add_css_class("studio-layer-thumb");
+            let is_active = summary.active;
+            let visible = summary.visible;
+            thumb_da.set_draw_func(move |_, cr, w, h| {
+                let wf = w as f64;
+                let hf = h as f64;
+                append_rounded_rect(cr, 0.5, 0.5, wf - 1.0, hf - 1.0, 4.0);
+                cr.clip();
+
+                let cell = 6.0;
+                let cols = (wf / cell).ceil() as i32;
+                let rows = (hf / cell).ceil() as i32;
+                for r in 0..rows {
+                    for c in 0..cols {
+                        let v = if (r + c) % 2 == 0 { 0.80 } else { 0.62 };
+                        cr.set_source_rgb(v, v, v);
+                        cr.rectangle(c as f64 * cell, r as f64 * cell, cell, cell);
+                        let _ = cr.fill();
+                    }
+                }
+
+                if let Some(ref thumb) = thumb_surf
+                    && thumb.width() > 0
+                    && thumb.height() > 0
+                {
+                    let tw = thumb.width() as f64;
+                    let th = thumb.height() as f64;
+                    let s = ((wf - 2.0) / tw).min((hf - 2.0) / th).min(1.0);
+                    let dw = tw * s;
+                    let dh = th * s;
+                    let ox = (wf - dw) * 0.5;
+                    let oy = (hf - dh) * 0.5;
+                    let _ = cr.save();
+                    cr.translate(ox, oy);
+                    cr.scale(s, s);
+                    let _ = cr.set_source_surface(thumb, 0.0, 0.0);
+                    let _ = cr.paint_with_alpha(if visible { 1.0 } else { 0.35 });
+                    let _ = cr.restore();
+                }
+
+                if is_active {
+                    cr.reset_clip();
+                    append_rounded_rect(cr, 1.0, 1.0, wf - 2.0, hf - 2.0, 4.0);
+                    cr.set_source_rgba(0.28, 0.62, 0.98, 0.95);
+                    cr.set_line_width(1.8);
+                    let _ = cr.stroke();
+                }
+            });
+            row_box.append(&thumb_da);
+
+            let text_col = gtk::Box::builder()
+                .orientation(gtk::Orientation::Vertical)
+                .spacing(1)
+                .hexpand(true)
+                .valign(gtk::Align::Center)
+                .build();
+            let title_lbl = gtk::Label::builder()
+                .label(&summary.name)
+                .xalign(0.0)
+                .ellipsize(gtk::pango::EllipsizeMode::End)
+                .build();
+            if summary.active {
+                title_lbl.add_css_class("studio-active-indicator");
+            }
+            let pos_suffix = if summary.offset_x != 0 || summary.offset_y != 0 {
+                format!(" • ({}, {})", summary.offset_x, summary.offset_y)
+            } else {
+                String::new()
+            };
+            let meta_lbl = gtk::Label::builder()
+                .label(format!(
+                    "{}×{} • {} • {:.0}%{}",
+                    summary.width,
+                    summary.height,
+                    summary.blend_mode.label(),
+                    summary.opacity * 100.0,
+                    pos_suffix
+                ))
+                .xalign(0.0)
+                .ellipsize(gtk::pango::EllipsizeMode::End)
+                .build();
+            meta_lbl.add_css_class("caption");
+            meta_lbl.add_css_class("dimmed");
+            text_col.append(&title_lbl);
+            text_col.append(&meta_lbl);
+            row_box.append(&text_col);
 
             let lock_btn = gtk::ToggleButton::builder()
                 .icon_name(if summary.locked {
@@ -1357,6 +1457,7 @@ impl LayersPanel {
         let has_img = canvas.has_image();
         self.add_btn.set_sensitive(has_img);
         self.dup_btn.set_sensitive(has_img && active_idx.is_some());
+        self.import_btn.set_sensitive(has_img);
         self.paste_btn.set_sensitive(has_img);
         self.rename_btn.set_sensitive(has_img && active_idx.is_some());
         self.delete_btn.set_sensitive(has_img && count > 1);
@@ -2669,10 +2770,10 @@ impl StudioPanels {
         let layers = LayersPanel::build(window, canvas);
         let layout = LayoutPanel::build(window, canvas);
 
-        stack.add_named(&adjust.root, Some("adjust"));
         stack.add_named(&layers.root, Some("layers"));
+        stack.add_named(&adjust.root, Some("adjust"));
         stack.add_named(&layout.root, Some("layout"));
-        stack.set_visible_child_name("adjust");
+        stack.set_visible_child_name("layers");
 
         Self {
             adjust,

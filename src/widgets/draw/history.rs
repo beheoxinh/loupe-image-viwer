@@ -886,6 +886,10 @@ pub(super) enum UndoAction {
         pixels: UndoPixels,
     },
     UndoLayerStack(LayerStack),
+    MoveLayer {
+        layer_index: usize,
+        offset: (i32, i32),
+    },
     Transform(UndoTransform),
     #[allow(dead_code)]
     UndoAdjustments {
@@ -897,10 +901,11 @@ pub(super) enum UndoAction {
 }
 
 impl UndoAction {
-    fn byte_len(&self) -> u64 {
+    pub(super) fn byte_len(&self) -> u64 {
         match self {
             UndoAction::Pixels { pixels, .. } => pixels.byte_len(),
             UndoAction::UndoLayerStack(stack) => layer_stack_bytes(stack),
+            UndoAction::MoveLayer { .. } => 0,
             UndoAction::Transform(tr) => tr.byte_len(),
             UndoAction::UndoAdjustments { pixels, .. } => {
                 pixels.as_ref().map_or(0, TiledUndoSnapshot::byte_len)
@@ -1328,6 +1333,29 @@ fn apply_action_on_stack(
             Ok((
                 UndoAction::UndoLayerStack(prev_stack),
                 dims_changed,
+                true,
+                None,
+            ))
+        }
+        UndoAction::MoveLayer {
+            layer_index,
+            offset,
+        } => {
+            let Some(layer) = stack.layers.get_mut(layer_index) else {
+                return Err(Box::new(UndoAction::MoveLayer {
+                    layer_index,
+                    offset,
+                }));
+            };
+            let prev_offset = (layer.offset_x, layer.offset_y);
+            layer.offset_x = offset.0;
+            layer.offset_y = offset.1;
+            Ok((
+                UndoAction::MoveLayer {
+                    layer_index,
+                    offset: prev_offset,
+                },
+                false,
                 true,
                 None,
             ))

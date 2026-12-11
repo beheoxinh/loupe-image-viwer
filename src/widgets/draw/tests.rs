@@ -2274,9 +2274,16 @@ fn run_pending_live_adjustments_export_check() {
         "committing onto a locked layer must report failure"
     );
     assert!(
-        !canvas.has_pending_live_adjustments(),
-        "a rejected save-commit must drop the preview instead of staying pending"
+        canvas.has_pending_live_adjustments(),
+        "a rejected commit must keep the preview: it is what the user is looking at, \
+         and the Adjust panel's sliders still show those values"
     );
+    assert!(
+        canvas.has_changes(),
+        "an un-stored preview must keep the document marked as modified"
+    );
+    canvas.reset_live_adjustments();
+    assert!(!canvas.has_pending_live_adjustments());
     assert!(canvas.set_layer_locked(0, false));
 
     window.close();

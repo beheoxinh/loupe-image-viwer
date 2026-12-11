@@ -2920,6 +2920,13 @@ impl LpDrawCanvas {
     ///
     /// Returns `true` when the adjustment was committed. This produces a normal
     /// undo step, so the user can still revert an adjustment that a save applied.
+    ///
+    /// Returns `false` when the active layer refused the edit (it is locked). The
+    /// preview is left armed in that case: it is what the user is looking at, and
+    /// dropping it here would leave the Adjust panel's sliders showing values the
+    /// canvas had already discarded while its own error dialog suggests pressing
+    /// Reset (which would then be insensitive). Callers are expected to tell the
+    /// user why the edit could not be stored.
     pub fn commit_pending_live_adjustments(&self) -> bool {
         let adj = self.imp().adjustments.get();
         if adj.is_identity() {
@@ -2929,10 +2936,7 @@ impl LpDrawCanvas {
         if self.imp().adjustments.get().is_identity() {
             return true;
         }
-        // The active layer could not take the edit (locked or non-editable). Drop
-        // the preview rather than leaving the document permanently "unsaved".
         tracing::warn!("Could not commit pending adjustments: active layer is not editable");
-        self.reset_live_adjustments();
         false
     }
 

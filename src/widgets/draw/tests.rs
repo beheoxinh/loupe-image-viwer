@@ -2234,8 +2234,7 @@ fn run_pending_live_adjustments_export_check() {
     );
 
     // A locked layer cannot take the edit. The commit must report failure so the
-    // save path can stop instead of writing pixels that differ from the preview,
-    // and it must drop the preview so the document is not "unsaved" forever.
+    // save path can stop instead of writing pixels that differ from the preview.
     assert!(canvas.set_layer_locked(0, true));
     canvas.set_live_adjustments(
         Adjustments {
@@ -2252,11 +2251,10 @@ fn run_pending_live_adjustments_export_check() {
 
     // This is the contract the Adjust panel's Apply handler relies on to notice
     // that the layer refused the edit: a commit attempt via
-    // `set_live_adjustments(.., false)` must leave the preview ARMED (unlike
-    // `commit_pending_live_adjustments`, which is called by the save path and
-    // clears it). If this ever returned early while clearing `adjustments`, the
-    // panel could not tell success from a silently rejected commit and would
-    // zero the sliders over pixels that were never adjusted.
+    // `set_live_adjustments(.., false)` must leave the preview ARMED, and so must
+    // a failed `commit_pending_live_adjustments()`. If either path cleared
+    // `adjustments`, the panel could not tell success from a silently rejected
+    // commit and would zero the sliders over pixels that were never adjusted.
     canvas.set_live_adjustments(
         Adjustments {
             exposure: 0.9,

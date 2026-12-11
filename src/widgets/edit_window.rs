@@ -3163,9 +3163,10 @@ mod imp {
             // the user sees and expects to save. Bake it into the layer first so it
             // becomes a regular undoable edit instead of being silently dropped.
             //
-            // Check the pending state *before* committing: the failed-commit path
-            // drops the preview, so afterwards it would look like nothing was ever
-            // previewed.
+            // `had_preview` is what separates "nothing to commit" (which also
+            // returns false) from "the active layer refused the edit". A rejected
+            // commit keeps the preview armed, so the document stays marked as
+            // modified and the panel keeps showing the values on screen.
             let had_preview = self.draw_canvas.has_pending_live_adjustments();
             if had_preview && !self.draw_canvas.commit_pending_live_adjustments() {
                 // The preview could not be baked in because the active layer is

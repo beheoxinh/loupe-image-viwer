@@ -2276,9 +2276,12 @@ fn run_pending_live_adjustments_export_check() {
         "a rejected commit must keep the preview: it is what the user is looking at, \
          and the Adjust panel's sliders still show those values"
     );
+    // `has_changes()` would be a tautology here: locking the layer and the commit
+    // attempt both set `changed`, so it stays true even if the preview were dropped.
+    // Assert the preview itself, which is what actually has to survive.
     assert!(
-        canvas.has_changes(),
-        "an un-stored preview must keep the document marked as modified"
+        !canvas.live_adjustments().is_identity(),
+        "a rejected commit must leave the pending preview armed, not just the dirty flag"
     );
     canvas.reset_live_adjustments();
     assert!(!canvas.has_pending_live_adjustments());

@@ -186,11 +186,12 @@
 
 Các mục dưới đây đã được xác minh trực tiếp trong mã nguồn. **L2 và L4 đã được sửa** (ghi rõ ngay trong mục); **L1 và L3 là quyết định thiết kế có chủ ý** nên không sửa.
 
-### L1. Preview chỉnh màu lấy từ ảnh composite nhưng Apply chỉ nướng vào layer đang chọn
+### L1. Preview lấy từ ảnh composite nhưng Apply/lưu chỉ nướng vào layer đang chọn
 - **Preview**: [`snapshot_active_or_composited_surface`](src/widgets/draw.rs) (draw.rs:2705-2711) chỉ trả về surface của một layer duy nhất khi rơi vào fast-path `composited_single_layer_mut()` (layers.rs:184-200) — tức đúng **1 layer** visible, `opacity == 1.0`, `BlendMode::Normal`, offset `(0,0)`, kích thước bằng canvas. Mọi trường hợp khác trả về `composite_full()` (layers.rs:335-337), tức **toàn bộ chồng layer**.
 - **Commit**: nhánh commit full-res (draw.rs:2616-2624) **luôn** chỉ áp `apply_adjustments_inplace` lên `stack.layers[active_index]`.
-- **Hệ quả**: trên tài liệu ≥2 layer, preview cho thấy màu đã chỉnh trên **toàn ảnh ghép**, nhưng Apply chỉ đổi **một layer**. Ảnh sau khi Apply không khớp với những gì người dùng vừa thấy.
-- **Vì sao chưa sửa**: hai hướng đều là quyết định sản phẩm — (a) giới hạn preview chỉ trên layer đang chọn (cần thêm đường snapshot theo từng layer), hoặc (b) đổi commit để nướng vào mọi layer. Chưa có đặc tả nào nói Apply trên tài liệu nhiều layer phải làm gì.
+- **Hệ quả trên Apply**: trên tài liệu ≥2 layer, preview cho thấy màu đã chỉnh trên **toàn ảnh ghép**, nhưng Apply chỉ đổi **một layer**. Ảnh sau khi Apply không khớp với những gì người dùng vừa thấy.
+- **Hệ quả trên xuất ảnh (khác nhau giữa hai đường)**: `save_draw()` (edit_window.rs:3169-3185) **commit trước** rồi mới gọi `surface_snapshot()`; lúc đó preview đã bị nướng vào layer đang chọn và bị xoá, nên `surface_snapshot()` chỉ composite lại các layer → **file đã lưu không khớp màn hình** trên ≥2 layer. Ngược lại `cropped_texture()`/`cropped_png()` (sau `with_export_surface`, draw.rs:3854-3875) composite rồi mới áp preview → **clipboard khớp màn hình**. Vì vậy Copy và Save cho ra hai ảnh khác nhau trên cùng một tài liệu ≥2 layer.
+- **Vì sao chưa sửa**: cần một quyết định sản phẩm — (a) giới hạn preview/Apply chỉ trên layer đang chọn (thêm đường snapshot theo từng layer), (b) đổi commit để nướng vào mọi layer, hoặc (c) đổi đường lưu sang "ảnh ghép đã áp preview" và bỏ bước commit trước khi lưu (file khớp màn hình nhưng preview không còn là một bước undo độc lập). Chưa có đặc tả nào nói Apply/lưu trên tài liệu nhiều layer phải làm gì. Trên tài liệu **1 layer** (trường hợp phổ biến) cả ba đường đều cho cùng kết quả.
 
 ### L2. Apply trên layer khoá — **đã sửa**
 - **Preview**: nhánh preview trong [`set_live_adjustments`](src/widgets/draw.rs) (draw.rs:2509-2600) **không** kiểm tra `active_layer_editable()`.

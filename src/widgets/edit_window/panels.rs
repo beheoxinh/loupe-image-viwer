@@ -746,6 +746,11 @@ impl AdjustmentsPanel {
             let syncing_c = syncing;
             let preset_btns_c = preset_btns;
             let canvas_c = canvas.clone();
+            // Hoisted out of the `glib::clone!` body on purpose: `xgettext --language=Rust`
+            // does not descend into macro bodies, so a `gettext()` call written inline
+            // there is never extracted and the string ships untranslated.
+            let locked_layer_msg =
+                gettext("The selected layer is locked. Unlock it to apply the adjustment.");
             self.apply_btn.connect_clicked(glib::clone!(
                 #[weak]
                 window,
@@ -766,11 +771,16 @@ impl AdjustmentsPanel {
                     // report it and keep both the sliders and the preview intact.
                     if canvas_c.has_pending_live_adjustments() {
                         window.window_show_toast(
-                            &gettext(
-                                "The selected layer is locked. Unlock it to apply the adjustment.",
-                            ),
+                            &locked_layer_msg,
                             adw::ToastPriority::Normal,
                         );
+                        // `set_live_adjustments(.., false)` may already have merged an
+                        // active text box or floating selection into the layer before
+                        // it reached the locked check, so the document can be dirty
+                        // even though the colour adjustment was refused. Refresh the
+                        // Save state instead of leaving it stale.
+                        window.imp().update_draw_buttons();
+                        window.imp().update_save_state(false);
                         return;
                     }
 

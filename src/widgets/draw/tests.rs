@@ -2249,13 +2249,33 @@ fn run_pending_live_adjustments_export_check() {
         canvas.has_pending_live_adjustments(),
         "a locked layer still previews what the slider does"
     );
+
+    // This is the contract the Adjust panel's Apply handler relies on to notice
+    // that the layer refused the edit: a commit attempt via
+    // `set_live_adjustments(.., false)` must leave the preview ARMED (unlike
+    // `commit_pending_live_adjustments`, which is called by the save path and
+    // clears it). If this ever returned early while clearing `adjustments`, the
+    // panel could not tell success from a silently rejected commit and would
+    // zero the sliders over pixels that were never adjusted.
+    canvas.set_live_adjustments(
+        Adjustments {
+            exposure: 0.9,
+            ..Adjustments::default()
+        },
+        false,
+    );
+    assert!(
+        canvas.has_pending_live_adjustments(),
+        "a rejected Apply must leave the preview armed so the panel can report it"
+    );
+
     assert!(
         !canvas.commit_pending_live_adjustments(),
         "committing onto a locked layer must report failure"
     );
     assert!(
         !canvas.has_pending_live_adjustments(),
-        "a rejected commit must drop the preview instead of staying pending"
+        "a rejected save-commit must drop the preview instead of staying pending"
     );
     assert!(canvas.set_layer_locked(0, false));
 

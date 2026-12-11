@@ -986,6 +986,22 @@ msgstr "Nhà sản xuất, Mẫu"
 msgid "Show Details"
 msgstr "Hiện Chi tiết"
 
+#: src/widgets/edit_window/panels.rs:469
+msgid "Layer is locked"
+msgstr "Lớp đang bị khoá"
+
+#: src/widgets/edit_window/panels.rs:1112
+msgid "Apply or Reset the colour adjustment before changing layers."
+msgstr "Hãy Áp dụng hoặc Đặt lại phần chỉnh màu trước khi đổi lớp."
+
+#: src/widgets/edit_window/panels.rs:2264
+msgid "Resize failed"
+msgstr "Đổi kích thước thất bại"
+
+#: src/widgets/edit_window/panels.rs:2526
+msgid "Collage failed"
+msgstr "Ghép ảnh thất bại"
+
 #~ msgid "Copy to Clipboard"
 #~ msgstr "Chép vào clipboard"
 

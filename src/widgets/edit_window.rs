@@ -2139,6 +2139,10 @@ mod imp {
             canvas.connect_local("layers-changed", false, move |_| {
                 if let Some(obj) = weak_obj.upgrade() {
                     let imp = obj.imp();
+                    // Must run before the visibility checks below: locking the
+                    // active layer has to disable the color controls even when
+                    // the sidebar is hidden or showing another page.
+                    imp.refresh_adjust_locked_state();
                     if let Some(panels) = imp.studio_panels.borrow().as_ref() {
                         panels.schedule_refresh_layers(&obj, &imp.draw_canvas);
                         panels.refresh_dimensions(&imp.draw_canvas);
@@ -2700,6 +2704,9 @@ mod imp {
             // Build Studio Side Panels inside studio_stack
             let panels = panels::StudioPanels::build(&self.obj(), &self.studio_stack, &self.draw_canvas);
             *self.studio_panels.borrow_mut() = Some(panels);
+            // Seed the lock state once the panels exist; `layers-changed` keeps it
+            // in sync from here on.
+            self.refresh_adjust_locked_state();
 
             let select_tab = |btn: &gtk::ToggleButton, page: &'static str| {
                 btn.connect_toggled(glib::clone!(
@@ -2903,12 +2910,37 @@ mod imp {
         }
 
         fn refresh_visible_studio_panel(&self) {
+            self.refresh_adjust_locked_state();
             if let Some(panels) = self.studio_panels.borrow().as_ref() {
                 match self.studio_stack.visible_child_name().as_deref() {
                     Some("layers") => panels.refresh_layers(&self.draw_canvas),
                     Some("layout") => panels.refresh_dimensions(&self.draw_canvas),
                     _ => panels.refresh_histogram(&self.draw_canvas),
                 }
+            }
+        }
+
+        /// Push the active layer's lock state into the color controls.
+        ///
+        /// Called from `layers-changed` and whenever a studio page becomes
+        /// visible, so the state is correct even when the Adjust tab was never
+        /// built/visible: the controls hold the flag themselves rather than
+        /// querying the canvas when they render.
+        fn refresh_adjust_locked_state(&self) {
+            // Only a *present* active layer can be locked. With no layer at all
+            // `is_active_layer_editable()` is also false, but this hint would then
+            // blame a lock that does not exist.
+            //
+            // Kept deliberately after review: `set_locked()` is the only place
+            // that disables the colour controls, so dropping this clause would
+            // not "explain dead sliders" — it would disable live ones and label
+            // them as locked. The no-layer path is unreachable anyway every
+            // constructor yields at least one layer and the panel refuses to
+            // delete the last one.
+            let locked = self.draw_canvas.active_layer_index().is_some()
+                && !self.draw_canvas.is_active_layer_editable();
+            if let Some(panels) = self.studio_panels.borrow().as_ref() {
+                panels.set_locked(&self.draw_canvas, locked);
             }
         }
 
@@ -4427,6 +4459,90 @@ pub(crate) mod tests {
         pump();
         imp.draw_redo.emit_clicked();
         pump();
+
+        // ---------------------------------------------------------------------
+        // 3b. Locked layer disables the colour controls but keeps Reset usable
+        // ---------------------------------------------------------------------
+        {
+            let active_idx = imp.draw_canvas.active_layer_index().expect("active layer");
+            // Start from a clean slate so arming the preview below is unambiguous.
+            adj_reset.emit_clicked();
+            pump();
+            // Arm a preview first: the lock transition must not consume it.
+            adj_sliders[0].0.set_value(0.4);
+            pump();
+            assert!(
+                imp.draw_canvas.has_pending_live_adjustments(),
+                "preview should be armed before locking"
+            );
+            let pending_before = imp.draw_canvas.has_pending_live_adjustments();
+
+            assert!(imp.draw_canvas.set_layer_locked(active_idx, true));
+            pump();
+
+            let (hint_visible, sliders_live, auto_live, apply_live, reset_live) = {
+                let panels_ref = imp.studio_panels.borrow();
+                let ap = panels_ref.as_ref().unwrap().adjust_panel();
+                (
+                    ap.locked_hint().is_visible(),
+                    ap.sliders().iter().all(|(sc, _)| sc.is_sensitive()),
+                    ap.auto_btn().is_sensitive(),
+                    ap.apply_btn().is_sensitive(),
+                    ap.reset_btn().is_sensitive(),
+                )
+            };
+            assert!(hint_visible, "locked hint must be shown");
+            assert!(!sliders_live, "sliders must be insensitive while locked");
+            assert!(!auto_live, "Auto must be insensitive while locked");
+            assert!(!apply_live, "Apply must be insensitive while locked");
+            assert!(
+                reset_live,
+                "Reset must stay usable: it discards the pending preview"
+            );
+            assert_eq!(
+                imp.draw_canvas.has_pending_live_adjustments(),
+                pending_before,
+                "locking the layer must not consume the armed preview"
+            );
+
+            // An idle undo/redo refresh recomputes Apply from the adjustment
+            // alone; it must not resurrect the button on a locked layer.
+            {
+                let panels_ref = imp.studio_panels.borrow();
+                if let Some(panels) = panels_ref.as_ref() {
+                    panels.sync_adjustments_from_canvas(&imp.draw_canvas);
+                }
+            }
+            pump();
+            {
+                let panels_ref = imp.studio_panels.borrow();
+                let ap = panels_ref.as_ref().unwrap().adjust_panel();
+                assert!(
+                    !ap.apply_btn().is_sensitive(),
+                    "Apply must stay disabled after a panel resync while locked"
+                );
+            }
+
+            // Reset discards the preview without touching the layer.
+            adj_reset.emit_clicked();
+            pump();
+            assert!(!imp.draw_canvas.has_pending_live_adjustments());
+
+            assert!(imp.draw_canvas.set_layer_locked(active_idx, false));
+            pump();
+            let (hint_hidden, sliders_live, auto_live) = {
+                let panels_ref = imp.studio_panels.borrow();
+                let ap = panels_ref.as_ref().unwrap().adjust_panel();
+                (
+                    !ap.locked_hint().is_visible(),
+                    ap.sliders().iter().all(|(sc, _)| sc.is_sensitive()),
+                    ap.auto_btn().is_sensitive(),
+                )
+            };
+            assert!(hint_hidden, "hint must hide once the layer is unlocked");
+            assert!(sliders_live, "sliders must come back on unlock");
+            assert!(auto_live, "Auto must come back on unlock");
+        }
 
         imp.studio_sidebar_toggle.set_active(false);
         assert!(!imp.studio_split_view.shows_sidebar());

@@ -54,8 +54,8 @@ pub use text::{
 pub use tools::{DrawTool, FillMode, RedactMode, SelectionHandle, StrokeStyle};
 
 use filters::{
-    ImageRegion, apply_adjustments_inplace, apply_adjustments_to_surface, auto_enhance_adjustments,
-    create_proxy_surface, filter_margin, filter_pixels,
+    ImageRegion, apply_adjustments_inplace, auto_enhance_adjustments,
+    filter_margin, filter_pixels,
 };
 use history::{
     Dirty, LayerUndoOutcome, TiledStrokeCapture, TiledUndoSnapshot, UndoAction, UndoHistory,
@@ -110,6 +110,48 @@ struct CalloutDragOrig {
     handle: CalloutHandle,
 }
 
+/// Identity of a cached set of raw preview proxies.
+///
+/// The proxies are raw pixels grouped around the active layer, so they go stale
+/// when any of these change — and several of them do NOT bump
+/// `surface_generation` (selecting a layer, toggling visibility, changing opacity
+/// or a blend mode all leave pixel data untouched but change the composite).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ProxyCacheKey {
+    generation: u64,
+    active_index: usize,
+    layer_count: usize,
+    /// Per-layer composer inputs, folded into one hash so the key stays small.
+    layer_state: u64,
+}
+
+impl ProxyCacheKey {
+    fn capture(stack: &LayerStack, generation: u64) -> Self {
+        // FNV-1a over the metadata that changes composited output without
+        // changing any surface's bytes.
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut mix = |v: u64| {
+            hash ^= v;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        };
+        for layer in &stack.layers {
+            mix(layer.visible as u64);
+            mix((layer.opacity * 1000.0) as i64 as u64);
+            mix(layer.blend_mode as u64);
+            mix(layer.offset_x as i64 as u64);
+            mix(layer.offset_y as i64 as u64);
+            mix(layer.surface.width() as i64 as u64);
+            mix(layer.surface.height() as i64 as u64);
+        }
+        Self {
+            generation,
+            active_index: stack.active_index,
+            layer_count: stack.layers.len(),
+            layer_state: hash,
+        }
+    }
+}
+
 mod imp {
     use super::*;
 
@@ -124,10 +166,17 @@ mod imp {
         pub(super) guide_overlay: Cell<GuideOverlay>,
         pub(super) grid_spacing: Cell<i32>,
         pub(super) adjustments: Cell<Adjustments>,
-        pub(super) adjustment_proxy_src: RefCell<Option<cairo::ImageSurface>>,
+        /// Raw, ADJUSTMENT-FREE proxy groups (below/active/above the active
+        /// layer). Nothing here ever carries an adjustment, so a slider tick can
+        /// LUT the active group once without compounding with the previous tick.
+        pub(super) adjustment_proxy_parts: RefCell<Option<layers::LivePreviewProxies>>,
+        /// Scratch the size of the active proxy, reused every tick.
+        pub(super) adjustment_proxy_active_scratch: RefCell<Option<cairo::ImageSurface>>,
         pub(super) adjustment_proxy_dst: RefCell<Option<cairo::ImageSurface>>,
         pub(super) adjustment_proxy_texture: RefCell<Option<gdk::Texture>>,
-        pub(super) adjustment_proxy_generation: Cell<u64>,
+        /// `active_index` the cached proxy parts were built for, plus the layer
+        /// metadata that changes composited pixels without bumping the generation.
+        pub(super) adjustment_proxy_key: Cell<Option<ProxyCacheKey>>,
         pub(super) filter_preset: Cell<FilterPreset>,
         pub(super) surface_generation: Cell<u64>,
         pub(super) history: RefCell<UndoHistory>,
@@ -245,10 +294,11 @@ mod imp {
                 guide_overlay: Cell::new(GuideOverlay::None),
                 grid_spacing: Cell::new(32),
                 adjustments: Cell::new(Adjustments::default()),
-                adjustment_proxy_src: RefCell::new(None),
+                adjustment_proxy_parts: RefCell::new(None),
+                adjustment_proxy_active_scratch: RefCell::new(None),
                 adjustment_proxy_dst: RefCell::new(None),
                 adjustment_proxy_texture: RefCell::new(None),
-                adjustment_proxy_generation: Cell::new(0),
+                adjustment_proxy_key: Cell::new(None),
                 filter_preset: Cell::new(FilterPreset::Original),
                 surface_generation: Cell::new(0),
                 history: RefCell::new(UndoHistory::default()),
@@ -589,7 +639,8 @@ mod imp {
             self.smooth_stroke.borrow_mut().clear();
             *self.cached_text_layout.borrow_mut() = None;
             *self.cached_rich_text_layout.borrow_mut() = None;
-            *self.adjustment_proxy_src.borrow_mut() = None;
+            *self.adjustment_proxy_parts.borrow_mut() = None;
+            *self.adjustment_proxy_active_scratch.borrow_mut() = None;
             *self.adjustment_proxy_dst.borrow_mut() = None;
             *self.adjustment_proxy_texture.borrow_mut() = None;
         }
@@ -614,6 +665,12 @@ mod imp {
                         .param_types([i32::static_type(), i32::static_type()])
                         .build(),
                     glib::subclass::Signal::builder("layer-locked-blocked").build(),
+                    // A structural layer change (switch / add / duplicate / remove
+                    // / reorder / merge / flatten / paste) was refused because a
+                    // live colour preview is armed. The UI raises a toast on it so
+                    // the refusal does not look like a dead click. Emitted from
+                    // `LpDrawCanvas::refuses_while_preview_armed`.
+                    glib::subclass::Signal::builder("preview-blocked").build(),
                 ]
             });
             &SIGNALS
@@ -1129,10 +1186,10 @@ impl LpDrawCanvas {
         *imp.display_cache.borrow_mut() = TiledDisplayCache::new(w, h);
         *imp.original_cache.borrow_mut() = TiledDisplayCache::new(w, h);
         imp.adjustments.set(Adjustments::default());
-        *imp.adjustment_proxy_src.borrow_mut() = None;
+        *imp.adjustment_proxy_parts.borrow_mut() = None;
+        *imp.adjustment_proxy_active_scratch.borrow_mut() = None;
         *imp.adjustment_proxy_dst.borrow_mut() = None;
         *imp.adjustment_proxy_texture.borrow_mut() = None;
-        imp.adjustment_proxy_generation.set(0);
         imp.filter_preset.set(FilterPreset::Original);
         imp.bump_generation();
         imp.history.borrow_mut().reset();
@@ -1211,19 +1268,53 @@ impl LpDrawCanvas {
             .map_or(0, |s| s.layers.len())
     }
 
+    /// Refuse a STRUCTURAL layer change while a live colour preview is armed.
+    ///
+    /// A preview is pixel data attached to the document, not to a layer: moving
+    /// `active_index` would visibly re-target the user's grade onto another layer,
+    /// and growing/shrinking the list would silently change what Save writes. The
+    /// user decided the operation is refused rather than the preview being dropped,
+    /// so callers bail out with their own "did nothing" value and the preview stays
+    /// armed. Only the nine entry points that can move `active_index` or change the
+    /// layer Vec use this; visibility / lock / opacity / blend-mode / rename go
+    /// through `mutate_layers` and must keep working with a preview armed.
+    ///
+    /// Emits `preview-blocked` so the UI can raise a toast instead of leaving the
+    /// click looking dead. Returns `true` when the caller must bail out.
+    fn refuses_while_preview_armed(&self) -> bool {
+        if self.has_pending_live_adjustments() {
+            self.emit_by_name::<()>("preview-blocked", &[]);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn add_empty_layer(&self, name: Option<String>) -> bool {
+        if self.refuses_while_preview_armed() {
+            return false;
+        }
         self.mutate_layers(|stack| stack.add_empty_layer(name).is_some())
     }
 
     pub fn duplicate_active_layer(&self) -> bool {
+        if self.refuses_while_preview_armed() {
+            return false;
+        }
         self.mutate_layers(|stack| stack.duplicate_active_layer().is_some())
     }
 
     pub fn remove_active_layer(&self) -> bool {
+        if self.refuses_while_preview_armed() {
+            return false;
+        }
         self.mutate_layers(|stack| stack.remove_active_layer())
     }
 
     pub fn select_layer(&self, index: usize) -> bool {
+        if self.refuses_while_preview_armed() {
+            return false;
+        }
         self.commit_active_text();
         self.commit_active_callout();
         self.commit_floating_selection();
@@ -1246,18 +1337,30 @@ impl LpDrawCanvas {
     }
 
     pub fn move_layer_up(&self, index: usize) -> bool {
+        if self.refuses_while_preview_armed() {
+            return false;
+        }
         self.mutate_layers(|stack| stack.move_layer_up(index))
     }
 
     pub fn move_layer_down(&self, index: usize) -> bool {
+        if self.refuses_while_preview_armed() {
+            return false;
+        }
         self.mutate_layers(|stack| stack.move_layer_down(index))
     }
 
     pub fn merge_down(&self, index: usize) -> bool {
+        if self.refuses_while_preview_armed() {
+            return false;
+        }
         self.mutate_layers(|stack| stack.merge_down(index))
     }
 
     pub fn flatten_layers(&self) -> bool {
+        if self.refuses_while_preview_armed() {
+            return false;
+        }
         self.mutate_layers(|stack| stack.flatten_layers())
     }
 
@@ -1288,6 +1391,9 @@ impl LpDrawCanvas {
         offset_x: i32,
         offset_y: i32,
     ) -> bool {
+        if self.refuses_while_preview_armed() {
+            return false;
+        }
         if canvas_size_error(surface.width(), surface.height()).is_some() {
             return false;
         }
@@ -1326,6 +1432,11 @@ impl LpDrawCanvas {
             .push_action(UndoAction::UndoLayerStack(prev_snapshot), None);
         imp.invalidate_display_all();
         imp.mark_changed();
+        // A metadata edit (visibility / opacity / blend mode / lock / rename) changes
+        // the composited result under an armed preview. Rebuild the proxy so the
+        // screen keeps describing what Apply would bake, instead of blitting a
+        // texture built from the previous layer state.
+        self.rebuild_live_preview();
         self.emit_by_name::<()>("layers-changed", &[]);
         true
     }
@@ -2483,7 +2594,11 @@ impl LpDrawCanvas {
         imp.crop_drag_start.set(None);
         imp.crop_drag_orig_rect.set(None);
         imp.crop_straighten_deg.set(0.0);
-        imp.clear_adjustment_proxy();
+        // A crop rebases the pixels, so a pending preview's coordinates no longer
+        // describe the document. Discard it together with the proxy: leaving it
+        // armed would keep `has_changes()` true and let Save bake an adjustment the
+        // user stopped seeing on screen.
+        self.reset_live_adjustments();
 
         if let Some((w, h)) = self.canvas_dimensions() {
             imp.display_cache.borrow_mut().ensure_dimensions(w, h);
@@ -2526,8 +2641,14 @@ impl LpDrawCanvas {
             // by the save path, applying an edit the user never saw.
             let drop_preview = |canvas: &Self| {
                 imp.adjustments.set(Adjustments::default());
+                // Invalidate the cached parts too: they are raw, but a failed
+                // preview must not leave a half-built cache behind for the next
+                // attempt to blit from.
+                *imp.adjustment_proxy_parts.borrow_mut() = None;
+                *imp.adjustment_proxy_active_scratch.borrow_mut() = None;
                 *imp.adjustment_proxy_dst.borrow_mut() = None;
                 *imp.adjustment_proxy_texture.borrow_mut() = None;
+                imp.adjustment_proxy_key.set(None);
                 canvas.queue_draw();
                 notify_transition(canvas, false);
             };
@@ -2539,52 +2660,64 @@ impl LpDrawCanvas {
                 return;
             }
 
-            let cur_gen = imp.surface_generation.get();
-            let need_src = imp.adjustment_proxy_src.borrow().is_none()
-                || imp.adjustment_proxy_generation.get() != cur_gen;
-            if need_src {
-                let Some(composited) = self.snapshot_active_or_composited_surface() else {
+            // The cached parts are RAW pixels split around the active layer, so
+            // they depend on the image, the active layer, and the layer metadata
+            // that changes composited output. None of those is `adj`: the
+            // adjustment is applied exactly once per tick, below.
+            let key = imp
+                .layers
+                .borrow()
+                .as_ref()
+                .map(|stack| ProxyCacheKey::capture(stack, imp.surface_generation.get()));
+            let need_parts = key.is_none()
+                || imp.adjustment_proxy_parts.borrow().is_none()
+                || imp.adjustment_proxy_key.get() != key;
+            if need_parts {
+                let parts = {
+                    let mut slot = imp.layers.borrow_mut();
+                    slot.as_mut().and_then(|stack| stack.live_preview_proxies(1280))
+                };
+                let Some(parts) = parts else {
+                    // No layers, or the proxies could not be allocated: drop the
+                    // preview rather than leave an invisible edit armed for save.
                     drop_preview(self);
                     return;
                 };
-                let Some(proxy) = create_proxy_surface(&composited, 1280) else {
+                let Ok(dst) =
+                    cairo::ImageSurface::create(cairo::Format::ARgb32, parts.dst_w, parts.dst_h)
+                else {
                     drop_preview(self);
                     return;
                 };
-                let pw = proxy.width();
-                let ph = proxy.height();
-                let Ok(dst) = cairo::ImageSurface::create(cairo::Format::ARgb32, pw, ph) else {
+                let Ok(scratch) = cairo::ImageSurface::create(
+                    cairo::Format::ARgb32,
+                    parts.active.width(),
+                    parts.active.height(),
+                ) else {
                     drop_preview(self);
                     return;
                 };
-                *imp.adjustment_proxy_src.borrow_mut() = Some(proxy);
                 *imp.adjustment_proxy_dst.borrow_mut() = Some(dst);
-                imp.adjustment_proxy_generation.set(cur_gen);
+                *imp.adjustment_proxy_active_scratch.borrow_mut() = Some(scratch);
+                *imp.adjustment_proxy_parts.borrow_mut() = Some(parts);
+                imp.adjustment_proxy_key.set(key);
             }
 
-            // Build the proxy texture in an inner scope so every `RefCell` guard is
-            // released before any failure path touches `imp` again.
-            let texture_ready = {
-                let src_slot = imp.adjustment_proxy_src.borrow();
+            // One LUT over ~1 MP plus two blits per tick; the 24 MP layer clone
+            // and full composite only happen when `need_parts` is true.
+            let mut texture_ready = None;
+            {
+                let mut parts_slot = imp.adjustment_proxy_parts.borrow_mut();
                 let mut dst_slot = imp.adjustment_proxy_dst.borrow_mut();
-                let mut texture = None;
-                if let (Some(src), Some(dst)) = (src_slot.as_ref(), dst_slot.as_mut()) {
-                    if dst.width() != src.width() || dst.height() != src.height() {
-                        if let Ok(new_dst) = cairo::ImageSurface::create(
-                            cairo::Format::ARgb32,
-                            src.width(),
-                            src.height(),
-                        ) {
-                            *dst = new_dst;
-                            apply_adjustments_to_surface(src, dst, &adj);
-                            texture = build_memory_texture_from_surface(dst).map(Cast::upcast);
-                        }
-                    } else {
-                        apply_adjustments_to_surface(src, dst, &adj);
-                        texture = build_memory_texture_from_surface(dst).map(Cast::upcast);
-                    }
+                let mut scratch_slot = imp.adjustment_proxy_active_scratch.borrow_mut();
+                if let (Some(parts), Some(dst), Some(scratch)) = (
+                    parts_slot.as_mut(),
+                    dst_slot.as_mut(),
+                    scratch_slot.as_mut(),
+                ) && parts.render_into(&adj, dst, scratch)
+                {
+                    texture_ready = build_memory_texture_from_surface(dst).map(Cast::upcast);
                 }
-                texture
             };
             match texture_ready {
                 Some(tex) => {
@@ -2667,6 +2800,33 @@ impl LpDrawCanvas {
         }
     }
 
+    /// Re-render an armed preview after the document's pixels changed shape.
+    ///
+    /// `mark_changed` only bumps `surface_generation`, which invalidates the
+    /// cached proxy KEY; the proxy itself is rebuilt only inside
+    /// `set_live_adjustments`. After a transform or a layer-metadata edit that
+    /// changes the composited result, the stale texture would keep being blitted
+    /// into a new image rect (a rotated proxy stretched into an un-rotated frame,
+    /// or a flip that appears to do nothing), so the screen would stop describing
+    /// what Apply bakes. Re-running the preview path rebuilds the parts — the
+    /// cache key now differs — and re-applies the adjustment to the NEW pixels.
+    ///
+    /// Deliberately does NOT clear the adjustment: the preview stays armed, which
+    /// is the whole point. Clearing without rebuilding would leave an armed but
+    /// invisible edit for Save to bake.
+    ///
+    /// Call this AFTER `mark_changed`: the generation bump must land first so the
+    /// cache key differs and the parts are actually rebuilt. The preview branch of
+    /// [`Self::set_live_adjustments`] never calls `mutate_layers`, so this cannot
+    /// recurse.
+    pub fn rebuild_live_preview(&self) {
+        let adj = self.imp().adjustments.get();
+        if adj.is_identity() {
+            return;
+        }
+        self.set_live_adjustments(adj, true);
+    }
+
     pub fn set_filter_preset(&self, preset: FilterPreset, preview_only: bool) {
         self.imp().filter_preset.set(preset);
         self.set_live_adjustments(preset.adjustments(), preview_only);
@@ -2709,6 +2869,34 @@ impl LpDrawCanvas {
             return clone_surface(&mut layer.surface);
         }
         stack.composite_full()
+    }
+
+    /// Pixels the user is actually looking at, for callers that re-read the canvas
+    /// while a preview-only adjustment is armed.
+    ///
+    /// With nothing pending this is exactly [`Self::snapshot_active_or_composited_surface`].
+    /// With a preview pending it returns what the export path returns, by delegating
+    /// to the same [`with_export_surface`] helper that Save / Copy / PNG export go
+    /// through — so there stays a single definition of "what Apply produces" instead
+    /// of a second, drifting one.
+    pub(crate) fn snapshot_with_pending_preview(&self) -> Option<cairo::ImageSurface> {
+        let pending = self.imp().adjustments.get();
+        if pending.is_identity() {
+            return self.snapshot_active_or_composited_surface();
+        }
+        let mut slot = self.imp().layers.borrow_mut();
+        let stack = slot.as_mut()?;
+        with_export_surface(stack, &pending, |surf_ref| {
+            surf_ref.and_then(clone_surface)
+        })
+    }
+
+    /// Whether the active layer exists and accepts edits (it is not locked).
+    ///
+    /// The Adjust panel needs this to explain a refused Apply instead of zeroing
+    /// its sliders over pixels that were never changed.
+    pub fn is_active_layer_editable(&self) -> bool {
+        self.imp().active_layer_editable()
     }
 
     pub fn resize_image(&self, target_w: i32, target_h: i32) -> anyhow::Result<()> {
@@ -2774,7 +2962,11 @@ impl LpDrawCanvas {
             Some((old_selection, None)),
         );
         *imp.crop_state.borrow_mut() = None;
-        imp.clear_adjustment_proxy();
+        // A resize rebases the pixels, so a pending preview's coordinates no longer
+        // describe the document. Discard it together with the proxy: leaving it
+        // armed would keep `has_changes()` true and let Save bake an adjustment the
+        // user stopped seeing on screen.
+        self.reset_live_adjustments();
         imp.display_cache
             .borrow_mut()
             .ensure_dimensions(target_w, target_h);
@@ -2799,8 +2991,11 @@ impl LpDrawCanvas {
         let imp = self.imp();
         imp.abort_active_drawing();
 
+        // Frame the picture the user is looking at: with a preview armed the raw
+        // stack no longer describes it, so go through the same surface the export
+        // path produces instead of the unadjusted composite.
         let composited = self
-            .snapshot_active_or_composited_surface()
+            .snapshot_with_pending_preview()
             .ok_or_else(|| anyhow::anyhow!("No image loaded on canvas"))?;
         let framed = apply_canvas_layout(&composited, config)?;
         let out_w = framed.width();
@@ -2824,7 +3019,11 @@ impl LpDrawCanvas {
             Some((old_selection, None)),
         );
         *imp.crop_state.borrow_mut() = None;
-        imp.clear_adjustment_proxy();
+        // Laying the image out on a new canvas rebases the pixels, so a pending
+        // preview's coordinates no longer describe the document. Discard it together
+        // with the proxy: leaving it armed would keep `has_changes()` true and let
+        // Save bake an adjustment the user stopped seeing on screen.
+        self.reset_live_adjustments();
         imp.display_cache
             .borrow_mut()
             .ensure_dimensions(out_w, out_h);
@@ -2883,7 +3082,11 @@ impl LpDrawCanvas {
             Some((old_selection, None)),
         );
         *imp.crop_state.borrow_mut() = None;
-        imp.clear_adjustment_proxy();
+        // A collage replaces the stack, so a pending preview's coordinates no longer
+        // describe the document. Discard it together with the proxy: leaving it
+        // armed would keep `has_changes()` true and let Save bake an adjustment the
+        // user stopped seeing on screen.
+        self.reset_live_adjustments();
         imp.display_cache
             .borrow_mut()
             .ensure_dimensions(actual_w, actual_h);
@@ -2996,6 +3199,15 @@ impl LpDrawCanvas {
     }
 
     pub fn undo(&self) {
+        // A layer-stack undo swaps in a whole different stack (including a
+        // different `active_index`), so an armed preview would keep its grade but
+        // have it applied to whatever layer that index points at in the RESTORED
+        // stack -- an invisible colour change written over the wrong pixels. The
+        // proxy is dropped by the undo, so the user would not even see it. Refuse,
+        // and leave both the document and the preview untouched.
+        if self.refuses_while_preview_armed() {
+            return;
+        }
         self.commit_active_text();
         self.commit_active_callout();
         self.commit_floating_selection();
@@ -3022,6 +3234,12 @@ impl LpDrawCanvas {
     }
 
     pub fn redo(&self) {
+        // Same contract as `undo`: a redo restores a whole stack, so an armed
+        // preview cannot survive it and re-targeting it silently is worse than
+        // refusing.
+        if self.refuses_while_preview_armed() {
+            return;
+        }
         self.commit_active_text();
         self.commit_active_callout();
         self.commit_floating_selection();
@@ -3184,6 +3402,9 @@ impl LpDrawCanvas {
         }
         self.emit_by_name::<()>("zoom-changed", &[&1.0f64]);
         imp.mark_changed();
+        // Cropping changed the canvas dimensions: the cached proxy still describes
+        // the old rect, so rebuild it rather than stretch it into the new one.
+        self.rebuild_live_preview();
         self.emit_by_name::<()>("layers-changed", &[]);
         true
     }
@@ -3245,6 +3466,9 @@ impl LpDrawCanvas {
         imp.pan.set((0.0, 0.0));
         self.emit_by_name::<()>("zoom-changed", &[&1.0f64]);
         imp.mark_changed();
+        // Rotating swaps width and height: the cached proxy is the OLD orientation
+        // and would be stretched into the new image rect. Rebuild it.
+        self.rebuild_live_preview();
         true
     }
 
@@ -3284,6 +3508,9 @@ impl LpDrawCanvas {
         }
         imp.invalidate_display_all();
         imp.mark_changed();
+        // The dimensions are unchanged, so a stale proxy would show the un-flipped
+        // image and the flip would look like a no-op. Rebuild it.
+        self.rebuild_live_preview();
         true
     }
 
@@ -3323,6 +3550,9 @@ impl LpDrawCanvas {
         }
         imp.invalidate_display_all();
         imp.mark_changed();
+        // The dimensions are unchanged, so a stale proxy would show the un-flipped
+        // image and the flip would look like a no-op. Rebuild it.
+        self.rebuild_live_preview();
         true
     }
 
@@ -3355,10 +3585,21 @@ impl LpDrawCanvas {
             let data = layer.surface.data().ok()?.to_vec();
             return Some((data, width, height, stride));
         }
-        let mut composited = stack.composite_full()?;
+        // >=2 layers: fold the pending preview into the ACTIVE LAYER and composite
+        // afterwards, which is exactly what the commit does (it adjusts
+        // `layers[active_index]` only). Adjusting the finished composite here would
+        // export a document that Save never produces.
         if has_pending {
-            apply_adjustments_inplace(&mut composited, &pending_adj);
+            let active_index = stack.active_index;
+            let mut composited =
+                stack.composite_full_with_layer_preview(active_index, &pending_adj)?;
+            composited.flush();
+            let width = composited.width();
+            let height = composited.height();
+            let stride = composited.stride();
+            return Some((composited.data().ok()?.to_vec(), width, height, stride));
         }
+        let mut composited = stack.composite_full()?;
         composited.flush();
         let width = composited.width();
         let height = composited.height();
@@ -3855,6 +4096,12 @@ impl LpDrawCanvas {
 /// folds the preview in) — otherwise the clipboard would receive the unadjusted
 /// pixels while the canvas and the saved file show the adjustment. When nothing is
 /// pending the borrowed single-layer fast path avoids a full-surface clone.
+///
+/// On a multi-layer canvas the preview is folded into the ACTIVE LAYER and the
+/// stack is composited afterwards, mirroring the commit
+/// ([`LpDrawCanvas::set_live_adjustments`]), which adjusts
+/// `layers[active_index]` only. Adjusting the finished composite instead would
+/// export a different document than the one Save writes out.
 fn with_export_surface<R>(
     stack: &mut LayerStack,
     pending: &Adjustments,
@@ -3869,11 +4116,9 @@ fn with_export_surface<R>(
         copy.flush();
         return consume(Some(&mut copy));
     }
-    let mut composited = stack.composite_full()?;
-    if !pending.is_identity() {
-        apply_adjustments_inplace(&mut composited, pending);
-        composited.flush();
-    }
+    let active_index = stack.active_index;
+    let mut composited = stack.composite_full_with_layer_preview(active_index, pending)?;
+    composited.flush();
     consume(Some(&mut composited))
 }
 
@@ -3983,10 +4228,11 @@ impl imp::LpDrawCanvas {
     }
 
     pub(super) fn clear_adjustment_proxy(&self) {
-        *self.adjustment_proxy_src.borrow_mut() = None;
+        *self.adjustment_proxy_parts.borrow_mut() = None;
+        *self.adjustment_proxy_active_scratch.borrow_mut() = None;
         *self.adjustment_proxy_dst.borrow_mut() = None;
         *self.adjustment_proxy_texture.borrow_mut() = None;
-        self.adjustment_proxy_generation.set(0);
+        self.adjustment_proxy_key.set(None);
     }
 
     pub(super) fn ensure_crop_state(&self) {
@@ -5566,8 +5812,14 @@ impl imp::LpDrawCanvas {
             }
 
             // Photoshop Auto-Select layer under cursor (only when visible & unlocked)
-            let mut auto_selected = false;
-            if self.auto_select_layer.get()
+            //
+            // Route through the guarded `select_layer` wrapper instead of touching
+            // the stack directly: this is the one path that bypasses
+            // `mutate_layers`, so switching layers here under an armed preview
+            // would move `active_index` and silently re-target the user's grade
+            // onto a layer they never previewed. The wrapper emits
+            // `layers-changed` itself, so there is no emit here.
+            let hit_layer = if self.auto_select_layer.get()
                 && let Some((iw, ih)) = self.image_size()
                 && image_x >= 0.0
                 && image_y >= 0.0
@@ -5575,16 +5827,13 @@ impl imp::LpDrawCanvas {
                 && image_y < ih
             {
                 let mut slot = self.layers.borrow_mut();
-                if let Some(stack) = slot.as_mut()
-                    && let Some(hit_idx) = stack.hit_test_layer(image_x, image_y)
-                    && hit_idx != stack.active_index
-                {
-                    stack.select_layer(hit_idx);
-                    auto_selected = true;
-                }
-            }
-            if auto_selected {
-                self.obj().emit_by_name::<()>("layers-changed", &[]);
+                slot.as_mut()
+                    .and_then(|stack| stack.hit_test_layer(image_x, image_y))
+            } else {
+                None
+            };
+            if let Some(hit_idx) = hit_layer {
+                self.obj().select_layer(hit_idx);
             }
 
             let layer_drag = {

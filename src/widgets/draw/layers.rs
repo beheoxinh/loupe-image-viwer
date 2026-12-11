@@ -21,6 +21,8 @@ use gettextrs::gettext;
 
 use crate::deps::*;
 
+use super::filters::{Adjustments, apply_adjustments_inplace};
+
 /// Blend modes supported by the multi-layer compositor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BlendMode {
@@ -31,6 +33,273 @@ pub enum BlendMode {
     Overlay,
     Darken,
     Lighten,
+}
+
+/// One layer kept RAW (adjustment-free) for live compositing in the preview.
+///
+/// A blend mode is a function of the BACKDROP, and the backdrop is exactly what
+/// changes on every slider tick (the active layer is what is being adjusted). A
+/// group of layers above the active one therefore cannot be pre-composited: doing
+/// so blends them against a TRANSPARENT backdrop, where
+/// [`blend_pixel_premul`]'s `ba == 0` branch skips the blend mode entirely and
+/// degrades e.g. a Multiply layer into a plain Normal paint. They are kept here
+/// one per layer, in ascending z-order, and blended live over the real backdrop.
+pub struct ProxyLayer {
+    /// The layer alone, downscaled to proxy space.
+    pub surface: cairo::ImageSurface,
+    /// Layer offset inside the canvas, already scaled to proxy space.
+    pub offset: (i32, i32),
+    pub opacity: f64,
+    pub blend_mode: BlendMode,
+    pub visible: bool,
+}
+
+/// The raw, adjustment-free proxy pieces that make up one live preview.
+///
+/// Caching these instead of one finished picture is what lets each slider tick
+/// apply the adjustment exactly once at proxy resolution: the cache is
+/// independent of `Adjustments`, so it survives an entire drag while the per-tick
+/// work stays at ~1 MP.
+pub struct LivePreviewProxies {
+    /// Everything strictly below the active layer, composited together.
+    ///
+    /// Safe to pre-composite: this group is composited bottom-to-top starting from
+    /// an empty canvas, which is exactly what the full-resolution compositor does
+    /// for the same layers, so the two agree by construction.
+    pub below: cairo::ImageSurface,
+    /// The active layer alone, unadjusted.
+    pub active: cairo::ImageSurface,
+    /// Everything strictly above the active layer, RAW and in ascending z-order.
+    ///
+    /// Deliberately not composited: see [`ProxyLayer`]. Usually empty or a handful
+    /// of entries, and an empty vector allocates nothing.
+    pub above: Vec<ProxyLayer>,
+    /// Active layer offset inside the canvas, already scaled to proxy space.
+    pub active_offset: (i32, i32),
+    pub active_opacity: f64,
+    pub active_blend_mode: BlendMode,
+    pub active_visible: bool,
+    /// Proxy dimensions; all cached surfaces share them.
+    pub dst_w: i32,
+    pub dst_h: i32,
+}
+
+impl LivePreviewProxies {
+    /// Render `adj` exactly once over the cached raw groups, into caller-provided
+    /// buffers so a slider tick allocates nothing.
+    ///
+    /// `dst` must be `dst_w × dst_h`; `scratch` must be the active proxy's size.
+    /// `below` is the backdrop, the adjusted active proxy is blended over it with
+    /// the layer's own offset/opacity/blend mode, then every above-layer is blended
+    /// in z-order at ITS own offset/opacity/blend mode. Only the active group is
+    /// transformed, and it is transformed from its RAW cached form on every tick —
+    /// so applying `a1` then `a2` yields `a2(img)`, never `a2(a1(img))`.
+    ///
+    /// The above-layers are blended one at a time against the accumulated backdrop,
+    /// which is what the full-resolution compositor does (it walks `layers`
+    /// bottom-to-top calling the same [`blend_pixel_premul`]). Every blend is
+    /// therefore evaluated against the real backdrop, so a Multiply/Screen layer
+    /// above the active one keeps its mode instead of becoming a Normal paint.
+    pub fn render_into(
+        &mut self,
+        adj: &Adjustments,
+        dst: &mut cairo::ImageSurface,
+        scratch: &mut cairo::ImageSurface,
+    ) -> bool {
+        if dst.width() != self.dst_w || dst.height() != self.dst_h {
+            return false;
+        }
+        if scratch.width() != self.active.width() || scratch.height() != self.active.height() {
+            return false;
+        }
+
+        // scratch = RAW active layer, adjusted once.
+        copy_surface_into(&mut self.active, scratch);
+        if !adj.is_identity() {
+            apply_adjustments_inplace(scratch, adj);
+        }
+        scratch.flush();
+
+        // dst = below, then the adjusted active, then every above-layer in z-order.
+        copy_surface_into(&mut self.below, dst);
+        if self.active_visible && self.active_opacity > 0.0
+            && blend_layer_proxy(
+                scratch,
+                dst,
+                self.active_offset,
+                self.active_opacity,
+                self.active_blend_mode,
+            )
+            .is_none()
+        {
+            return false;
+        }
+        for layer in &mut self.above {
+            // Same skip rule as `composite_into_bgra`, so hidden / fully transparent
+            // layers cost nothing and cannot diverge from full-res.
+            if !layer.visible || layer.opacity <= 0.0 {
+                continue;
+            }
+            if blend_layer_proxy(
+                &mut layer.surface,
+                dst,
+                layer.offset,
+                layer.opacity,
+                layer.blend_mode,
+            )
+            .is_none()
+            {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Copy `src` into `dst` byte-for-byte (both must already match in size).
+fn copy_surface_into(src: &mut cairo::ImageSurface, dst: &mut cairo::ImageSurface) {
+    src.flush();
+    let w = dst.width();
+    let h = dst.height();
+    if src.width() != w || src.height() != h || w < 1 || h < 1 {
+        return;
+    }
+    let s_stride = src.stride().max(0) as usize;
+    let d_stride = dst.stride().max(0) as usize;
+    let row_bytes = w as usize * 4;
+    let Ok(s_data) = src.data() else {
+        return;
+    };
+    let Ok(mut d_data) = dst.data() else {
+        return;
+    };
+    for row in 0..h as usize {
+        let s_off = row * s_stride;
+        let d_off = row * d_stride;
+        if s_off + row_bytes > s_data.len() || d_off + row_bytes > d_data.len() {
+            return;
+        }
+        d_data[d_off..d_off + row_bytes].copy_from_slice(&s_data[s_off..s_off + row_bytes]);
+    }
+    drop(d_data);
+    dst.mark_dirty();
+}
+
+/// Proxy dimensions for a canvas, matching `create_proxy_surface`'s rule: at most
+/// `max_dim` on the longest side, otherwise unchanged.
+fn proxy_dimensions(width: i32, height: i32, max_dim: i32) -> (i32, i32) {
+    let w = width.max(1);
+    let h = height.max(1);
+    let limit = (if max_dim <= 0 { 1280 } else { max_dim }).min(super::MAX_CANVAS_SIDE);
+    if w <= limit && h <= limit {
+        return (w, h);
+    }
+    let scale = (limit as f64 / w as f64).min(limit as f64 / h as f64);
+    (
+        ((w as f64 * scale).round() as i32).clamp(1, limit),
+        ((h as f64 * scale).round() as i32).clamp(1, limit),
+    )
+}
+
+/// Downscale `surface` to exactly `(dst_w, dst_h)` with Cairo's bilinear filter.
+///
+/// Only the proxy path uses this; the full-resolution export paths keep their own
+/// exact resamplers.
+fn scale_surface_to_dims(
+    surface: &mut cairo::ImageSurface,
+    dst_w: i32,
+    dst_h: i32,
+) -> Option<cairo::ImageSurface> {
+    surface.flush();
+    if dst_w < 1 || dst_h < 1 || surface.width() < 1 || surface.height() < 1 {
+        return None;
+    }
+    if surface.width() == dst_w && surface.height() == dst_h {
+        return clone_surface(surface);
+    }
+    let dst = cairo::ImageSurface::create(cairo::Format::ARgb32, dst_w, dst_h).ok()?;
+    {
+        let cr = cairo::Context::new(&dst).ok()?;
+        cr.set_operator(cairo::Operator::Source);
+        cr.scale(
+            dst_w as f64 / surface.width() as f64,
+            dst_h as f64 / surface.height() as f64,
+        );
+        cr.source().set_filter(cairo::Filter::Bilinear);
+        let _ = cr.set_source_surface(&*surface, 0.0, 0.0);
+        let _ = cr.paint();
+    }
+    dst.mark_dirty();
+    dst.flush();
+    Some(dst)
+}
+
+/// Blend `src` over `dst` at `offset`, reusing [`blend_pixel_premul`] so proxy
+/// blending and the full-resolution compositor agree.
+fn blend_layer_proxy(
+    src: &mut cairo::ImageSurface,
+    dst: &mut cairo::ImageSurface,
+    offset: (i32, i32),
+    opacity: f64,
+    mode: BlendMode,
+) -> Option<()> {
+    src.flush();
+    dst.flush();
+    let sw = src.width();
+    let sh = src.height();
+    let dw = dst.width();
+    let dh = dst.height();
+    if sw < 1 || sh < 1 || dw < 1 || dh < 1 {
+        return None;
+    }
+    let (ox, oy) = offset;
+
+    let x0 = ox.max(0);
+    let y0 = oy.max(0);
+    let x1 = (ox + sw).min(dw);
+    let y1 = (oy + sh).min(dh);
+    if x1 <= x0 || y1 <= y0 {
+        return Some(());
+    }
+
+    let s_stride = src.stride().max(0) as usize;
+    let d_stride = dst.stride().max(0) as usize;
+    let s_data = src.data().ok()?;
+    let mut d_data = dst.data().ok()?;
+
+    for cy in y0..y1 {
+        let sy = (cy - oy) as usize;
+        let d_row = cy as usize * d_stride;
+        let s_row = sy * s_stride;
+        for cx in x0..x1 {
+            let sx = (cx - ox) as usize;
+            let s_off = s_row + sx * 4;
+            let d_off = d_row + cx as usize * 4;
+            if s_off + 4 > s_data.len() || d_off + 4 > d_data.len() {
+                continue;
+            }
+            let s_px = [
+                s_data[s_off],
+                s_data[s_off + 1],
+                s_data[s_off + 2],
+                s_data[s_off + 3],
+            ];
+            if s_px[3] == 0 {
+                continue;
+            }
+            let b_px = [
+                d_data[d_off],
+                d_data[d_off + 1],
+                d_data[d_off + 2],
+                d_data[d_off + 3],
+            ];
+            let out = blend_pixel_premul(b_px, s_px, opacity, mode);
+            d_data[d_off..d_off + 4].copy_from_slice(&out);
+        }
+    }
+    drop(d_data);
+    dst.mark_dirty();
+    Some(())
 }
 
 impl BlendMode {
@@ -334,6 +603,183 @@ impl LayerStack {
     /// Composite the full canvas into a new `cairo::ImageSurface`.
     pub fn composite_full(&mut self) -> Option<cairo::ImageSurface> {
         self.composite_rect(0, 0, self.width, self.height)
+    }
+    /// Raw (adjustment-free) proxy pieces used to render the live colour preview.
+    ///
+    /// The preview must apply a slider's adjustment exactly ONCE per tick, which
+    /// means nothing cached may already carry an adjustment — otherwise the next
+    /// tick would LUT an already-LUTed image and render `adj2(adj1(img))` instead
+    /// of `adj2(img)`.
+    ///
+    /// So the cache holds the raw pieces the compositor needs — everything strictly
+    /// BELOW the active layer (pre-composited, which is safe and cheap), the ACTIVE
+    /// layer alone, and every layer strictly ABOVE it kept as its own raw entry —
+    /// each downscaled to proxy resolution. A tick then blits two proxies, LUTs one
+    /// at ~1 MP, and blends the above-layers one at a time, so the full-resolution
+    /// clone and composite stay out of the drag loop.
+    pub fn live_preview_proxies(&mut self, max_dim: i32) -> Option<LivePreviewProxies> {
+        let active_index = self.active_index;
+        if active_index >= self.layers.len() {
+            return None;
+        }
+        let (dst_w, dst_h) = proxy_dimensions(self.width, self.height, max_dim);
+        if dst_w < 1 || dst_h < 1 {
+            return None;
+        }
+        let canvas_w = self.width.max(1);
+        let canvas_h = self.height.max(1);
+
+        let mut below = self.composite_range(0, active_index)?;
+        let below = scale_surface_to_dims(&mut below, dst_w, dst_h)?;
+
+        // The above-layers are NOT composited here: a blend mode needs the live
+        // backdrop, which only exists once the adjusted active layer is in place.
+        // Composing them against an empty canvas would skip every non-Normal mode
+        // (`blend_pixel_premul`'s `ba == 0` branch) and turn, say, Multiply into a
+        // plain paint. Keep them raw, one entry each, in ascending z-order.
+        let scale_axis = (
+            dst_w as f64 / canvas_w as f64,
+            dst_h as f64 / canvas_h as f64,
+        );
+        let above = {
+            let mut entries = Vec::new();
+            for layer in self.layers.iter_mut().skip(active_index + 1) {
+                if !layer.visible || layer.opacity <= 0.0 {
+                    continue;
+                }
+                let lw = layer.surface.width().max(1);
+                let lh = layer.surface.height().max(1);
+                let sw = ((lw as f64) * scale_axis.0).round().max(1.0) as i32;
+                let sh = ((lh as f64) * scale_axis.1).round().max(1.0) as i32;
+                let surface = scale_surface_to_dims(&mut layer.surface, sw, sh)?;
+                entries.push(ProxyLayer {
+                    surface,
+                    offset: (
+                        ((layer.offset_x as f64) * scale_axis.0).round() as i32,
+                        ((layer.offset_y as f64) * scale_axis.1).round() as i32,
+                    ),
+                    opacity: layer.opacity.clamp(0.0, 1.0),
+                    blend_mode: layer.blend_mode,
+                    visible: layer.visible,
+                });
+            }
+            entries
+        };
+
+        let (active, layer_meta) = {
+            let layer = self.layers.get_mut(active_index)?;
+            let lw = layer.surface.width().max(1);
+            let lh = layer.surface.height().max(1);
+            let active_w = ((lw as f64) * dst_w as f64 / canvas_w as f64).round() as i32;
+            let active_h = ((lh as f64) * dst_h as f64 / canvas_h as f64).round() as i32;
+            // Scale straight from the layer's own surface: a cairo `clone()`
+            // wrapper shares the pixels but cannot be read through `data()`, so it
+            // must not be used here.
+            let active = scale_surface_to_dims(&mut layer.surface, active_w.max(1), active_h.max(1))?;
+            let meta = (
+                layer.offset_x,
+                layer.offset_y,
+                layer.opacity,
+                layer.blend_mode,
+                layer.visible,
+            );
+            (active, meta)
+        };
+        let (ox, oy, active_opacity, active_blend_mode, active_visible) = layer_meta;
+        let active_offset = (
+            ((ox as f64) * dst_w as f64 / canvas_w as f64).round() as i32,
+            ((oy as f64) * dst_h as f64 / canvas_h as f64).round() as i32,
+        );
+
+        Some(LivePreviewProxies {
+            below,
+            active,
+            above,
+            active_offset,
+            active_opacity,
+            active_blend_mode,
+            active_visible,
+            dst_w,
+            dst_h,
+        })
+    }
+
+    /// Composite `layers[start..end]` at full canvas resolution without touching
+    /// any layer's pixels. An empty range yields a transparent canvas.
+    fn composite_range(&mut self, start: usize, end: usize) -> Option<cairo::ImageSurface> {
+        let start = start.min(self.layers.len());
+        let end = end.min(self.layers.len());
+        if start >= end {
+            return cairo::ImageSurface::create(
+                cairo::Format::ARgb32,
+                self.width.max(1),
+                self.height.max(1),
+            )
+            .ok();
+        }
+        if start == 0 && end == self.layers.len() {
+            return self.composite_full();
+        }
+        // `composite_rect` always walks the whole stack, so hide the layers outside
+        // the range for the duration of the call and restore their visibility
+        // afterwards. Visibility is metadata, not pixels, so nothing is modified.
+        let mut saved: Vec<(usize, bool)> = Vec::new();
+        for (idx, layer) in self.layers.iter_mut().enumerate() {
+            if idx < start || idx >= end {
+                saved.push((idx, layer.visible));
+                layer.visible = false;
+            }
+        }
+        let composited = self.composite_full();
+        for (idx, visible) in saved {
+            self.layers[idx].visible = visible;
+        }
+        composited
+    }
+
+    /// Composite the full canvas as [`Self::composite_full`] would, but with the
+    /// layer at `index` replaced by an adjusted clone of itself.
+    ///
+    /// Used by the FULL-RESOLUTION paths only (`surface_snapshot` and
+    /// `with_export_surface`), which must describe exactly the document that
+    /// "Apply" bakes. The 60 FPS preview does not use this: it would recompute a
+    /// full-resolution clone and composite on every tick.
+    ///
+    /// The original surface is put back before returning, so `self` is left
+    /// byte-identical and no caller can observe the preview.
+    pub fn composite_full_with_layer_preview(
+        &mut self,
+        index: usize,
+        adj: &Adjustments,
+    ) -> Option<cairo::ImageSurface> {
+        if index >= self.layers.len() {
+            return None;
+        }
+        if adj.is_identity() {
+            return self.composite_full();
+        }
+
+        // Clone first: a failure here must leave the stack untouched.
+        let adjusted = {
+            let layer = self.layers.get_mut(index)?;
+            let mut copy = clone_surface(&mut layer.surface)?;
+            apply_adjustments_inplace(&mut copy, adj);
+            copy.flush();
+            copy
+        };
+
+        let original = {
+            let layer = &mut self.layers[index];
+            std::mem::replace(&mut layer.surface, adjusted)
+        };
+
+        let composited = self.composite_full();
+
+        // Always restore, even when compositing failed: leaving the preview baked
+        // into `layers[index]` would let a read-only operation mutate the document.
+        self.layers[index].surface = original;
+
+        composited
     }
 
     /// Add a new empty transparent layer above the active layer and select it.
@@ -707,6 +1153,7 @@ impl LayerStack {
         thumb.flush();
         Some(thumb)
     }
+
 }
 
 /// Premultiplied BGRA Porter-Duff Over + W3C blend mode math.

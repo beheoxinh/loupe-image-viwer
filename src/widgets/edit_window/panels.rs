@@ -336,6 +336,14 @@ pub(super) struct AdjustmentsPanel {
     reset_btn: gtk::Button,
     apply_btn: gtk::Button,
     syncing: Rc<Cell<bool>>,
+    /// Hint row shown only while the active layer is locked.
+    locked_hint: gtk::Label,
+    /// Whether the active layer is currently locked.
+    ///
+    /// Kept on the panel because `sync_from_canvas` recomputes Apply sensitivity
+    /// from the adjustment alone; without this an idle `undo-redo-changed` would
+    /// re-enable Apply on a locked layer straight after `set_locked` disabled it.
+    locked: Rc<Cell<bool>>,
 }
 
 impl Drop for AdjustmentsPanel {
@@ -406,6 +414,7 @@ impl AdjustmentsPanel {
             .build();
 
         let syncing = Rc::new(Cell::new(false));
+        let locked = Rc::new(Cell::new(false));
         let mut preset_buttons = Vec::with_capacity(FilterPreset::ALL.len());
         let mut first_btn: Option<gtk::ToggleButton> = None;
 
@@ -452,6 +461,20 @@ impl AdjustmentsPanel {
         action_row.append(&reset_btn);
         action_row.append(&apply_btn);
         presets_card.append(&action_row);
+
+        // Shown only while the active layer is locked: the color controls are
+        // insensitive then, so the reason has to be visible rather than inferred
+        // from a dead button. `set_locked` owns the visibility on transitions.
+        let locked_hint = gtk::Label::builder()
+            .label(gettext("Layer is locked"))
+            .xalign(0.0)
+            .wrap(true)
+            .visible(false)
+            .build();
+        locked_hint.add_css_class("caption");
+        locked_hint.add_css_class("dimmed");
+        presets_card.append(&locked_hint);
+
         content.append(&presets_card);
 
         // 13 Tone & Color Sliders
@@ -519,10 +542,34 @@ impl AdjustmentsPanel {
             reset_btn,
             apply_btn,
             syncing,
+            locked_hint,
+            locked,
         };
 
         panel.connect_signals(window, canvas);
         panel
+    }
+
+    /// Enable or disable the color controls for a locked active layer.
+    ///
+    /// `Reset` deliberately stays usable: it is how the user discards a pending
+    /// preview, and the save-failure dialog tells them to press it.
+    ///
+    /// This must not touch the pending preview — it only flips sensitivity and
+    /// visibility — so arming a preview and then locking the layer leaves
+    /// `has_pending_live_adjustments()` unchanged.
+    pub(super) fn set_locked(&self, canvas: &LpDrawCanvas, locked: bool) {
+        self.locked.set(locked);
+        for (scale, _) in &self.sliders {
+            scale.set_sensitive(!locked);
+        }
+        self.auto_btn.set_sensitive(!locked);
+        // Apply mirrors the sliders: only meaningful with a non-identity adjustment.
+        // Deriving it from the canvas keeps a freshly-opened panel unchanged
+        // (Apply starts insensitive) instead of enabling a button that would no-op.
+        self.apply_btn
+            .set_sensitive(!locked && !canvas.live_adjustments().is_identity());
+        self.locked_hint.set_visible(locked);
     }
 
     fn refresh_histogram(&self, canvas: &LpDrawCanvas) {
@@ -577,7 +624,10 @@ impl AdjustmentsPanel {
         }
         let non_id = !adj.is_identity();
         self.reset_btn.set_sensitive(non_id);
-        self.apply_btn.set_sensitive(non_id);
+        // Apply must stay dead on a locked layer: this path runs on every
+        // undo/redo, which can land while the active layer is locked.
+        self.apply_btn.set_sensitive(non_id && !self.locked.get());
+        self.locked_hint.set_visible(self.locked.get());
         for (p, btn) in &self.preset_buttons {
             if *p == preset && !btn.is_active() {
                 btn.set_active(true);
@@ -607,6 +657,7 @@ impl AdjustmentsPanel {
             let hist_da_c = hist_da.clone();
             let syncing_c = Rc::clone(&syncing);
             let preset_btns_c = preset_btns.clone();
+            let locked_c = Rc::clone(&self.locked);
             let canvas_c = canvas.clone();
 
             scale.connect_value_changed(move |sc| {
@@ -621,7 +672,7 @@ impl AdjustmentsPanel {
                 }
                 let non_id = !adj.is_identity();
                 reset_c.set_sensitive(non_id);
-                apply_c.set_sensitive(non_id);
+                apply_c.set_sensitive(non_id && !locked_c.get());
 
                 if !non_id {
                     syncing_c.set(true);
@@ -643,6 +694,7 @@ impl AdjustmentsPanel {
             let hist_c = Rc::clone(&hist_rc);
             let hist_da_c = hist_da.clone();
             let syncing_c = Rc::clone(&syncing);
+            let locked_c = Rc::clone(&self.locked);
             let canvas_c = canvas.clone();
 
             btn.connect_toggled(move |b| {
@@ -658,7 +710,10 @@ impl AdjustmentsPanel {
                 }
                 let non_id = !adj.is_identity();
                 reset_c.set_sensitive(non_id);
-                apply_c.set_sensitive(non_id);
+                // Presets stay clickable on a locked layer, but they must not
+                // re-enable Apply there — that would offer a commit the canvas
+                // is going to refuse.
+                apply_c.set_sensitive(non_id && !locked_c.get());
                 syncing_c.set(false);
 
                 if preset == FilterPreset::Original {
@@ -681,6 +736,7 @@ impl AdjustmentsPanel {
             let hist_c = Rc::clone(&hist_rc);
             let hist_da_c = hist_da.clone();
             let syncing_c = Rc::clone(&syncing);
+            let locked_c = Rc::clone(&self.locked);
             let canvas_c = canvas.clone();
             self.auto_btn.connect_clicked(move |_| {
                 if !canvas_c.has_image() {
@@ -695,7 +751,7 @@ impl AdjustmentsPanel {
                 }
                 let non_id = !adj.is_identity();
                 reset_c.set_sensitive(non_id);
-                apply_c.set_sensitive(non_id);
+                apply_c.set_sensitive(non_id && !locked_c.get());
                 syncing_c.set(false);
                 canvas_c.set_live_adjustments(adj, true);
                 *hist_c.borrow_mut() = canvas_c.compute_histogram();
@@ -1048,6 +1104,30 @@ impl LayersPanel {
         rename_ok_btn: gtk::Button,
         rename_popover: gtk::Popover,
     ) {
+        // Hoisted out of the closure on purpose: `xgettext --language=Rust` does
+        // not descend into macro bodies (`connect_local` is a macro), so a
+        // `gettext()` written inline here would never be extracted and the string
+        // would ship untranslated.
+        let preview_blocked_msg =
+            gettext("Apply or Reset the colour adjustment before changing layers.");
+
+        // A structural layer operation was refused because a live colour preview
+        // is armed. The row/button deliberately stays clickable so this toast can
+        // explain the refusal instead of the click looking dead.
+        //
+        // Connected once here: `StudioPanels` is built a single time
+        // (`edit_window.rs` setup_studio_controls) and dropped on dispose, so
+        // there is no re-connect to leak a second handler.
+        {
+            let weak_window = window.downgrade();
+            canvas.connect_local("preview-blocked", false, move |_| {
+                if let Some(window) = weak_window.upgrade() {
+                    window.window_show_toast(&preview_blocked_msg, adw::ToastPriority::Normal);
+                }
+                None
+            });
+        }
+
         // Select row
         {
             let syncing = Rc::clone(&self.syncing);
@@ -2178,6 +2258,10 @@ impl LayoutPanel {
             let w_spin = self.resize_w_spin.clone();
             let h_spin = self.resize_h_spin.clone();
             let canvas_c = canvas.clone();
+            // `xgettext --language=Rust` does not descend into macro bodies, so a
+            // `gettext()` call written inline there is never extracted and the
+            // string ships untranslated. Hoist it out of `glib::clone!` first.
+            let resize_failed_msg = gettext("Resize failed");
             self.resize_apply_btn.connect_clicked(glib::clone!(
                 #[weak]
                 window,
@@ -2188,7 +2272,7 @@ impl LayoutPanel {
                     let h = h_spin.value().round() as i32;
                     if let Err(err) = canvas_c.resize_image(w, h) {
                         window.window_show_toast(
-                            &format!("{}: {err}", gettext("Resize failed")),
+                            &format!("{}: {err}", resize_failed_msg),
                             adw::ToastPriority::Normal,
                         );
                     } else {
@@ -2437,6 +2521,9 @@ impl LayoutPanel {
             let solid_btn = self.collage_solid_color.clone();
             let slots_rc = Rc::clone(&self.collage_slots);
             let canvas_c = canvas.clone();
+            // Same reason as `resize_failed_msg`: keep the msgid outside the macro
+            // body so xgettext can see it.
+            let collage_failed_msg = gettext("Collage failed");
 
             self.collage_apply_btn.connect_clicked(glib::clone!(
                 #[weak]
@@ -2483,7 +2570,7 @@ impl LayoutPanel {
 
                     if let Err(err) = canvas_c.apply_collage(&cloned_slots, &cfg, out_w, out_h) {
                         window.window_show_toast(
-                            &format!("{}: {err}", gettext("Collage failed")),
+                            &format!("{}: {err}", collage_failed_msg),
                             adw::ToastPriority::Normal,
                         );
                     } else {
@@ -2591,7 +2678,11 @@ fn rebuild_collage_slots_into(
             let lbl_c = lbl.clone();
             let canvas_c = canvas.clone();
             use_canvas_btn.connect_clicked(move |_| {
-                if let Some(surf) = canvas_c.snapshot_active_or_composited_surface() {
+                // Capture the pixels the user is actually looking at. With a
+                // colour preview armed, `snapshot_active_or_composited_surface()`
+                // hands back the RAW layer and the captured slot would not match
+                // the screen; the pending-aware accessor bakes the preview in.
+                if let Some(surf) = canvas_c.snapshot_with_pending_preview() {
                     let txt = format!("{}: {}×{}", i + 1, surf.width(), surf.height());
                     lbl_c.set_label(&txt);
                     if let Some(slot) = slots_c.borrow_mut().get_mut(i) {
@@ -2857,6 +2948,10 @@ impl StudioPanels {
         self.adjust.sync_from_canvas(canvas);
     }
 
+    pub(super) fn set_locked(&self, canvas: &LpDrawCanvas, locked: bool) {
+        self.adjust.set_locked(canvas, locked);
+    }
+
     pub(super) fn refresh_layers(&self, canvas: &LpDrawCanvas) {
         self.layers.refresh(canvas);
     }
@@ -2915,6 +3010,10 @@ impl AdjustmentsPanel {
 
     pub(super) fn apply_btn(&self) -> &gtk::Button {
         &self.apply_btn
+    }
+
+    pub(super) fn locked_hint(&self) -> &gtk::Label {
+        &self.locked_hint
     }
 }
 

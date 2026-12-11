@@ -718,6 +718,16 @@ fn live_draw_canvas_text_apply_and_all_tools_no_crash() {
     run_live_studio_adjustments_layers_crop_resize_layout_collage();
     run_live_gtk4_widgets_fatal_warnings_clean();
     run_pending_live_adjustments_export_check();
+    run_preview_applies_to_active_layer_only_check();
+    run_preview_proxy_applies_exactly_once_check();
+    run_preview_honours_blend_mode_above_active_layer_check();
+    run_preview_blocks_layer_switch_check();
+    run_preview_blocks_add_layer_check();
+    run_preview_blocks_undo_check();
+    run_preview_blocks_redo_check();
+    run_preview_proxy_downscale_geometry_check();
+    run_preview_blocks_auto_select_check();
+    run_preview_rebuilds_after_transform_check();
     run_drop_preview_contract_check();
     run_live_move_hand_and_transform_tests();
     crate::widgets::edit_window::tests::run_live_edit_window_tests();
@@ -2286,6 +2296,1672 @@ fn run_pending_live_adjustments_export_check() {
     canvas.reset_live_adjustments();
     assert!(!canvas.has_pending_live_adjustments());
     assert!(canvas.set_layer_locked(0, false));
+
+    window.close();
+    window.destroy();
+    flush_gtk_events();
+}
+
+/// L1: on a MULTI-LAYER document the preview must describe exactly what Apply
+/// bakes, so preview == Apply == Copy == saved file.
+///
+/// The commit adjusts `layers[active_index]` and nothing else, so the preview
+/// source has to be "composite with that one layer adjusted", not "adjust the
+/// finished composite". This test pins all three consumers of the pending
+/// preview — `surface_snapshot()` (save), `cropped_texture()` (copy) and the
+/// baked commit — against the same 2-layer document, and checks that the
+/// non-active layer is never touched by any of them.
+fn run_preview_applies_to_active_layer_only_check() {
+    let window = gtk::Window::new();
+    window.set_default_size(320, 240);
+    let canvas = glib::Object::new::<LpDrawCanvas>();
+    window.set_child(Some(&canvas));
+    window.present();
+    flush_gtk_events();
+
+    // The background covers the whole canvas; the active layer is a SMALLER box
+    // offset into it, so part of the background stays visible. That is what makes
+    // this test able to tell the two behaviours apart: "adjust the whole
+    // composite" also brightens the background, "adjust the active layer only"
+    // leaves it exactly as it was.
+    const W: i32 = 40;
+    const H: i32 = 30;
+    const BOX_W: i32 = 16;
+    const BOX_H: i32 = 12;
+    const BOX_X: i32 = 8;
+    const BOX_Y: i32 = 6;
+    const BG: [u8; 4] = [60, 60, 60, 255];
+    const FG: [u8; 4] = [100, 100, 100, 255];
+    const IN_BOX: (i32, i32) = (BOX_X + BOX_W / 2, BOX_Y + BOX_H / 2);
+    const OUTSIDE_BOX: (i32, i32) = (W - 3, H - 3);
+
+    assert!(canvas.load_surface(make_surface(W, H, |_, _| BG)));
+    assert!(canvas.paste_surface_as_layer(
+        make_surface(BOX_W, BOX_H, |_, _| FG),
+        Some("Top".to_string()),
+        BOX_X,
+        BOX_Y
+    ));
+    canvas.allocate(320, 240, -1, None);
+    flush_gtk_events();
+
+    assert_eq!(canvas.layer_count(), 2, "test needs a multi-layer document");
+    assert_eq!(canvas.active_layer_index(), Some(1), "top layer must be active");
+    let px = |data: &[u8], stride: usize, (x, y): (i32, i32)| -> [u8; 4] {
+        let off = y as usize * stride + x as usize * 4;
+        [data[off], data[off + 1], data[off + 2], data[off + 3]]
+    };
+
+    // A strong, non-identity preview.
+    let adj = Adjustments {
+        exposure: 1.0,
+        ..Adjustments::default()
+    };
+    canvas.set_live_adjustments(adj, true);
+    flush_gtk_events();
+    assert!(
+        canvas.has_pending_live_adjustments(),
+        "the preview must be armed"
+    );
+
+    // Save path: only the active layer's box may change; the background must stay
+    // pristine, which is precisely what the old whole-composite preview broke.
+    let (data, w, h, stride) = canvas.surface_snapshot().expect("snapshot");
+    assert_eq!((w, h), (W, H));
+    let stride = stride.max(0) as usize;
+    let snapped_in = px(&data, stride, IN_BOX);
+    assert!(
+        snapped_in[0] > FG[0] + 10,
+        "the previewed active layer must brighten in the saved pixels, got {snapped_in:?}"
+    );
+    assert_eq!(
+        px(&data, stride, OUTSIDE_BOX),
+        BG,
+        "the preview must not brighten pixels the active layer does not cover"
+    );
+    assert!(
+        canvas.has_pending_live_adjustments(),
+        "exporting must not consume the pending preview"
+    );
+
+    // Copy must describe the same document as Save: compare both sample points.
+    let texture = canvas.cropped_texture().expect("cropped_texture");
+    assert_eq!((texture.width(), texture.height()), (W, H));
+    let mut downloader = gdk::TextureDownloader::new(&texture);
+    downloader.set_format(gdk::MemoryFormat::B8g8r8a8Premultiplied);
+    let (clip, clip_stride) = downloader.download_bytes();
+    assert_eq!(
+        px(&clip, clip_stride, IN_BOX),
+        snapped_in,
+        "copy must brighten the same pixels the saved file does"
+    );
+    assert_eq!(
+        px(&clip, clip_stride, OUTSIDE_BOX),
+        BG,
+        "copy must leave the non-active layer alone, like the saved file"
+    );
+
+    // Dropping the preview has to restore the pristine composite.
+    canvas.reset_live_adjustments();
+    assert!(!canvas.has_pending_live_adjustments());
+    let (data, _w, _h, stride) = canvas.surface_snapshot().expect("snapshot");
+    let stride = stride.max(0) as usize;
+    assert_eq!(
+        px(&data, stride, IN_BOX),
+        FG,
+        "an armed-then-dropped preview must not leave pixels behind"
+    );
+
+    // Now bake it: Apply must produce exactly the pixels the preview promised.
+    canvas.set_live_adjustments(adj, true);
+    flush_gtk_events();
+    let (preview_data, _w, _h, preview_stride) = canvas.surface_snapshot().expect("snapshot");
+    let preview_px = px(&preview_data, preview_stride.max(0) as usize, IN_BOX);
+
+    assert!(
+        canvas.commit_pending_live_adjustments(),
+        "committing onto an editable layer must succeed"
+    );
+    assert!(!canvas.has_pending_live_adjustments());
+    let (committed, _w, _h, committed_stride) = canvas.surface_snapshot().expect("snapshot");
+    let committed_stride = committed_stride.max(0) as usize;
+    assert_eq!(
+        px(&committed, committed_stride, IN_BOX),
+        preview_px,
+        "Apply must bake exactly the pixels the preview showed"
+    );
+    assert_eq!(
+        px(&committed, committed_stride, OUTSIDE_BOX),
+        BG,
+        "Apply must not touch the non-active layer"
+    );
+
+    // And check the layers themselves, not just the composite: the background is
+    // bit-for-bit unchanged, the top layer holds the committed pixels.
+    {
+        let mut slot = canvas.imp().layers.borrow_mut();
+        let stack = slot.as_mut().expect("stack");
+        let mut bg = stack.layers[0].clone_layer().expect("clone bg layer");
+        assert_eq!(
+            read_surface_pixel(&mut bg.surface, OUTSIDE_BOX.0, OUTSIDE_BOX.1),
+            BG,
+            "the non-active layer must never be adjusted"
+        );
+        let mut top = stack.layers[1].clone_layer().expect("clone top layer");
+        assert_eq!(
+            read_surface_pixel(&mut top.surface, BOX_W / 2, BOX_H / 2),
+            preview_px,
+            "the active layer must hold the committed preview pixels"
+        );
+    }
+
+    // Undo restores the pre-commit document, proving the commit was one step.
+    canvas.undo();
+    let (data, _w, _h, stride) = canvas.surface_snapshot().expect("snapshot");
+    let stride = stride.max(0) as usize;
+    assert_eq!(
+        px(&data, stride, IN_BOX),
+        FG,
+        "undo must take the baked adjustment back out"
+    );
+
+    window.close();
+    window.destroy();
+    flush_gtk_events();
+}
+
+/// While a live preview is armed, a layer switch must be REFUSED.
+///
+/// FINAL CONTRACT (user's decision — encoded here deliberately, NOT inferred
+/// from whatever the code currently happens to do): the preview is never
+/// silently discarded and never re-targeted. Switching layers underneath an
+/// armed preview would do both, so the operation is refused outright:
+/// `select_layer` returns false, `active_index` does not move, and the preview
+/// stays armed. Only after Reset/Apply does the switch become possible again.
+///
+/// A test must encode the decision, not the current behaviour: this test is
+/// expected to be RED until the guard lands in `select_layer`, and it must fail
+/// again if anyone removes that guard.
+fn run_preview_blocks_layer_switch_check() {
+    let window = gtk::Window::new();
+    window.set_default_size(320, 240);
+    let canvas = glib::Object::new::<LpDrawCanvas>();
+    window.set_child(Some(&canvas));
+    window.present();
+    flush_gtk_events();
+
+    const W: i32 = 24;
+    const H: i32 = 18;
+    const BASE: [u8; 4] = [100, 100, 100, 255];
+    const TOP: [u8; 4] = [200, 40, 40, 255];
+
+    assert!(canvas.load_surface(make_surface(W, H, |_, _| BASE)));
+    assert!(canvas.paste_surface_as_layer(
+        make_surface(8, 6, |_, _| TOP),
+        Some("Top".to_string()),
+        2,
+        2
+    ));
+    canvas.allocate(320, 240, -1, None);
+    flush_gtk_events();
+    assert_eq!(canvas.layer_count(), 2);
+    assert_eq!(canvas.active_layer_index(), Some(1), "top layer starts active");
+
+    let adj = Adjustments {
+        exposure: 1.0,
+        ..Adjustments::default()
+    };
+
+    // The refusal must be OBSERVABLE to the UI, otherwise the click looks dead.
+    // The Layers panel connects to exactly this signal to raise its toast, so a
+    // refused op that stays silent is a UI regression even when the guard itself
+    // is correct.
+    let blocked = std::rc::Rc::new(std::cell::Cell::new(0u32));
+    canvas.connect_local("preview-blocked", false, {
+        let blocked = std::rc::Rc::clone(&blocked);
+        move |_| {
+            blocked.set(blocked.get() + 1);
+            None
+        }
+    });
+
+    canvas.set_live_adjustments(adj, true);
+    flush_gtk_events();
+    assert!(canvas.has_pending_live_adjustments(), "preview must be armed");
+
+    // THE CONTRACT: switching layers underneath an armed preview is refused.
+    let switched = canvas.select_layer(0);
+    flush_gtk_events();
+    assert!(
+        !switched,
+        "select_layer must refuse while a live preview is armed; otherwise the \
+         pending grade is silently re-targeted onto a layer the user never \
+         previewed (and would be baked there on the next Save)"
+    );
+    assert_eq!(
+        blocked.get(),
+        1,
+        "a refused layer switch must emit `preview-blocked` exactly once so the \
+         UI can toast; a silent refusal is an unexplained dead click"
+    );
+    assert_eq!(
+        canvas.active_layer_index(),
+        Some(1),
+        "the active layer must not move out from under an armed preview"
+    );
+    assert!(
+        canvas.has_pending_live_adjustments(),
+        "a refused switch must leave the preview armed -- never silently \
+         discarded, never re-targeted"
+    );
+
+    // The refusal is scoped to the armed state, not permanent.
+    canvas.reset_live_adjustments();
+    flush_gtk_events();
+    assert!(
+        canvas.select_layer(0),
+        "selection must work again once the preview has been Reset"
+    );
+    assert_eq!(canvas.active_layer_index(), Some(0));
+
+    window.close();
+    window.destroy();
+    flush_gtk_events();
+}
+
+/// While a live preview is armed, adding a layer must be REFUSED.
+///
+/// FINAL CONTRACT (user's decision): the structural layer list is frozen while a
+/// colour preview is armed. `add_empty_layer` returns false, `layer_count` does
+/// not change, and the preview stays armed — nothing is redirected into a new
+/// layer and nothing is silently discarded.
+///
+/// Why this matters: `LayerStack::add_empty_layer` sets `active_index` to the
+/// freshly inserted layer. If the add were allowed, the still-armed grade would
+/// follow `active_index` into the blank layer and be baked there on the next
+/// Save: the user would watch the grade move off the photo and the layer they
+/// were actually adjusting would keep its original pixels.
+///
+/// The data-loss regression is checked through the reset tail rather than the
+/// allow-path: after the preview is dropped the add succeeds, the new layer is
+/// empty, and the original photo still holds its RAW pixels — proving the grade
+/// was never baked anywhere, let alone redirected into the new layer.
+///
+/// (Binding a preview to the layer it was armed on was considered and CANCELLED;
+/// refusal is the mechanism. Do not "fix" a failure here by adding binding.)
+fn run_preview_blocks_add_layer_check() {
+    let window = gtk::Window::new();
+    window.set_default_size(320, 240);
+    let canvas = glib::Object::new::<LpDrawCanvas>();
+    window.set_child(Some(&canvas));
+    window.present();
+    flush_gtk_events();
+
+    const W: i32 = 24;
+    const H: i32 = 18;
+    const BASE: [u8; 4] = [100, 100, 100, 255];
+    const CENTRE: (i32, i32) = (W / 2, H / 2);
+
+    assert!(canvas.load_surface(make_surface(W, H, |_, _| BASE)));
+    canvas.allocate(320, 240, -1, None);
+    flush_gtk_events();
+    assert_eq!(canvas.layer_count(), 1);
+    let photo_index = canvas.active_layer_index().expect("active layer");
+
+    let adj = Adjustments {
+        exposure: 1.0,
+        ..Adjustments::default()
+    };
+    canvas.set_live_adjustments(adj, true);
+    flush_gtk_events();
+    assert!(canvas.has_pending_live_adjustments(), "preview must be armed");
+
+    // The user adds a layer while the grade is still armed. This must be refused:
+    // the structural layer list is frozen so the grade cannot be redirected.
+    let added = canvas.add_empty_layer(Some("New".to_string()));
+    flush_gtk_events();
+    assert!(
+        !added,
+        "add_empty_layer must refuse while a live preview is armed; otherwise it \
+         steals active_index and the pending grade is baked into the new empty \
+         layer on save (silent data loss)"
+    );
+    assert_eq!(
+        canvas.layer_count(),
+        1,
+        "a refused add must not change the layer count"
+    );
+    assert_eq!(
+        canvas.active_layer_index(),
+        Some(photo_index),
+        "a refused add must not move the active layer"
+    );
+    assert!(
+        canvas.has_pending_live_adjustments(),
+        "a refused add must leave the preview armed -- nothing is discarded"
+    );
+
+    // Drop the preview: the refusal must be scoped to the ARMED state, not a
+    // permanently broken add.
+    canvas.reset_live_adjustments();
+    flush_gtk_events();
+    assert!(!canvas.has_pending_live_adjustments());
+    let added_after = canvas.add_empty_layer(Some("New".to_string()));
+    flush_gtk_events();
+    assert!(
+        added_after,
+        "add_empty_layer must work again once the preview has been Reset; \
+         otherwise the guard is not scoped to the armed state and the layer \
+         panel is dead for the rest of the session"
+    );
+    assert_eq!(
+        canvas.layer_count(),
+        2,
+        "the post-reset add must actually insert a layer"
+    );
+    let new_index = canvas
+        .active_layer_index()
+        .expect("the new layer becomes active");
+    assert_ne!(new_index, photo_index, "the new layer takes active_index");
+
+    // The data-loss regression, kept without resurrecting the allow-contract:
+    // the new layer is EMPTY and the original photo still holds its RAW pixels.
+    // Dropping a preview discards it -- it must never have been baked anywhere,
+    // and in particular not into the layer the new one was inserted above.
+    {
+        let mut slot = canvas.imp().layers.borrow_mut();
+        let stack = slot.as_mut().expect("stack");
+        let mut fresh = stack.layers[new_index].clone_layer().expect("clone new");
+        assert_eq!(
+            read_surface_pixel(&mut fresh.surface, CENTRE.0, CENTRE.1),
+            [0, 0, 0, 0],
+            "a freshly added layer must be fully transparent"
+        );
+        let mut photo = stack.layers[photo_index].clone_layer().expect("clone photo");
+        assert_eq!(
+            read_surface_pixel(&mut photo.surface, CENTRE.0, CENTRE.1),
+            BASE,
+            "the photo must still hold its raw pixels: the dropped preview was \
+             never baked, so nothing was re-targeted and nothing was lost"
+        );
+    }
+
+    window.close();
+    window.destroy();
+    flush_gtk_events();
+}
+
+/// The interactive preview must show the adjustment applied EXACTLY ONCE.
+///
+/// `set_live_adjustments(adj, true)` builds its proxy source through
+/// `snapshot_for_live_preview(&adj)`, which already bakes `adj` into the pixels,
+/// and then runs `apply_adjustments_to_surface(src, dst, &adj)` on top of that —
+/// a second application of the same curve. Nothing in the suite ever sampled
+/// `adjustment_proxy_dst`, so 60/60 green tests were blind to it.
+///
+/// This test reads the proxy destination and compares it against
+/// `surface_snapshot()`, which is the verified-correct single application, and
+/// then re-previews with a DIFFERENT adjustment at the same generation to prove
+/// the source is not a stale already-adjusted buffer.
+fn run_preview_proxy_applies_exactly_once_check() {
+    let window = gtk::Window::new();
+    window.set_default_size(320, 240);
+    let canvas = glib::Object::new::<LpDrawCanvas>();
+    window.set_child(Some(&canvas));
+    window.present();
+    flush_gtk_events();
+
+    // 40x30 single-layer document: `composited_single_layer_mut()` takes the
+    // fast path, so the proxy is a 1:1 copy with no downscale to muddle bytes.
+    const W: i32 = 40;
+    const H: i32 = 30;
+    // A midtone on purpose: a dark or clipped value would hide a doubled curve
+    // behind saturation, which is exactly how this bug could survive a sloppy test.
+    const BASE: [u8; 4] = [100, 100, 100, 255];
+    const SAMPLE: (i32, i32) = (W / 2, H / 2);
+
+    assert!(canvas.load_surface(make_surface(W, H, |_, _| BASE)));
+    canvas.allocate(320, 240, -1, None);
+    flush_gtk_events();
+    assert_eq!(canvas.layer_count(), 1, "test needs the single-layer fast path");
+
+    // Read one pixel out of the proxy destination. `None` means no proxy has been
+    // built yet, which is itself a failure worth naming rather than skipping.
+    let proxy_px = |canvas: &LpDrawCanvas, at: (i32, i32)| -> Option<[u8; 4]> {
+        let imp = canvas.imp();
+        let mut slot = imp.adjustment_proxy_dst.borrow_mut();
+        let dst = slot.as_mut()?;
+        Some(read_surface_pixel(dst, at.0, at.1))
+    };
+    let snapshot_px = |canvas: &LpDrawCanvas, at: (i32, i32)| -> [u8; 4] {
+        let (data, w, h, stride) = canvas.surface_snapshot().expect("snapshot");
+        assert_eq!((w, h), (W, H));
+        let stride = stride.max(0) as usize;
+        let off = at.1 as usize * stride + at.0 as usize * 4;
+        [
+            data[off],
+            data[off + 1],
+            data[off + 2],
+            data[off + 3],
+        ]
+    };
+
+    // ---- Case 1: a single preview must equal ONE application of `adj`. ----
+    let adj1 = Adjustments {
+        exposure: 1.0,
+        ..Adjustments::default()
+    };
+    canvas.set_live_adjustments(adj1, true);
+    flush_gtk_events();
+    assert!(
+        canvas.has_pending_live_adjustments(),
+        "the preview must be armed"
+    );
+
+    let expected1 = snapshot_px(&canvas, SAMPLE);
+    let actual1 = proxy_px(&canvas, SAMPLE).expect("a proxy must exist after a preview");
+    assert_ne!(
+        expected1, BASE,
+        "fixture is wrong: exposure 1.0 must move a midtone"
+    );
+    assert_eq!(
+        actual1, expected1,
+        "the on-screen proxy must match the document the save path produces; \
+         the proxy applies the adjustment twice (src already adjusted, then \
+         apply_adjustments_to_surface runs again). proxy={actual1:?} \
+         single-application={expected1:?} raw={BASE:?}"
+    );
+
+    // ---- Case 2: a second tick at the SAME generation must not stack. ----
+    // The proxy cache is keyed by `ProxyCacheKey` (surface generation + active
+    // index + layer metadata) and nothing in that key depends on `Adjustments`,
+    // so the cached raw proxy groups are reused across ticks. If those groups
+    // held already-adjusted pixels, this would produce adj2(adj1(raw)) instead of
+    // adj2(raw) and the brighter-then-brighter drift would show up as a mismatch.
+    let adj2 = Adjustments {
+        exposure: 0.5,
+        ..Adjustments::default()
+    };
+    canvas.set_live_adjustments(adj2, true);
+    flush_gtk_events();
+
+    let expected2 = snapshot_px(&canvas, SAMPLE);
+    let actual2 = proxy_px(&canvas, SAMPLE).expect("a proxy must exist after a re-preview");
+    assert!(
+        expected2[0] < expected1[0],
+        "fixture is wrong: a weaker exposure must be darker than a stronger one \
+         (adj1={expected1:?}, adj2={expected2:?})"
+    );
+    assert_eq!(
+        actual2, expected2,
+        "a drag tick at an unchanged generation must render adj2(raw), not \
+         adj2(adj1(raw)). proxy={actual2:?} expected adj2(raw)={expected2:?} \
+         wrongly-stacked adj2(adj1(raw)) would be brighter than {expected2:?}"
+    );
+
+    // ---- Case 3: dropping the preview must invalidate the cached source. ----
+    // A later preview must not resurrect adjusted pixels from before the drop.
+    canvas.reset_live_adjustments();
+    flush_gtk_events();
+    assert!(!canvas.has_pending_live_adjustments());
+    canvas.set_live_adjustments(adj1, true);
+    flush_gtk_events();
+    let actual3 = proxy_px(&canvas, SAMPLE).expect("a proxy must exist after re-arming");
+    let expected3 = snapshot_px(&canvas, SAMPLE);
+    assert_eq!(
+        actual3, expected3,
+        "re-arming after a drop must rebuild from the raw pixels, not reuse the \
+         buffer left over from the previous preview. proxy={actual3:?} \
+         expected={expected3:?}"
+    );
+
+    canvas.reset_live_adjustments();
+    window.close();
+    window.destroy();
+    flush_gtk_events();
+}
+
+/// A blend mode on a layer ABOVE the active one must be honoured by the 60 FPS
+/// preview, not only by the full-resolution export.
+///
+/// THE BUG: the preview pre-composited the layers above the active layer against
+/// a TRANSPARENT backdrop. `blend_pixel_premul` skips the blend mode entirely
+/// when the backdrop alpha is 0 (the `if ba == 0.0 { sc }` branch), so an
+/// above-layer using Multiply/Screen/Overlay blended as if it were Normal. On
+/// screen the user saw the un-multiplied colour while Save/Copy produced the
+/// multiplied one — the preview stopped describing the document.
+///
+/// Geometry: a 40x30 canvas, so `proxy_dimensions` keeps the proxy at 1:1 and
+/// nothing is resampled. The two paths must therefore agree BIT FOR BIT, which
+/// is why this compares with `==` and not with a tolerance.
+///   layer 0 (bottom): flat [64,64,64,255] everywhere, Normal
+///   layer 1 (ACTIVE): flat [64,64,64,255] everywhere, Normal  <- the adjusted one
+///   layer 2 (top):    flat [128,128,128,255] everywhere, Multiply (opacity 1.0)
+///
+/// Both lower layers are opaque and full-canvas, so the backdrop the top layer
+/// sees at every sample point is exactly the ADJUSTED active layer.
+///
+/// With exposure +1.0 the active layer goes 64 -> ~90. The top layer then
+/// MULTIPLIES that backdrop: `90 * 128 / 255 ~= 45`. The buggy preview skipped
+/// Multiply and painted the layer as Normal, i.e. it produced ~128 — nearly three
+/// times too bright. The expected value is computed from the measured adjusted
+/// backdrop at run time, never hardcoded, so a change to the exposure curve
+/// cannot silently invalidate the test.
+///
+/// The cases, all on the same document, so a fix cannot buy one by breaking
+/// another:
+///
+/// 1. top layer hidden — nothing above the active layer. This passed BEFORE the
+///    fix and must keep matching.
+/// 2. top layer Multiply — THE DISCRIMINATOR: RED before the fix, GREEN after.
+/// 3. top layer Normal — the CONTROL: the bright value (~128). Without it the
+///    test could pass by simply ignoring the top layer in both directions.
+fn run_preview_honours_blend_mode_above_active_layer_check() {
+    let window = gtk::Window::new();
+    window.set_default_size(320, 240);
+    let canvas = glib::Object::new::<LpDrawCanvas>();
+    window.set_child(Some(&canvas));
+    window.present();
+    flush_gtk_events();
+
+    const W: i32 = 40;
+    const H: i32 = 30;
+    // Midtone: exposure +1.0 brightens 64 to ~90 without clipping, which leaves
+    // the Multiply headroom and makes `90 * 128 / 255 ~= 45` unambiguous.
+    const BG: [u8; 4] = [64, 64, 64, 255];
+    const ACTIVE: [u8; 4] = [64, 64, 64, 255];
+    const TOP: [u8; 4] = [128, 128, 128, 255];
+    const SAMPLE: (i32, i32) = (W / 2, H / 2);
+
+    let proxy_px = |canvas: &LpDrawCanvas, at: (i32, i32)| -> Option<[u8; 4]> {
+        let imp = canvas.imp();
+        let mut slot = imp.adjustment_proxy_dst.borrow_mut();
+        let dst = slot.as_mut()?;
+        Some(read_surface_pixel(dst, at.0, at.1))
+    };
+    let snapshot_px = |canvas: &LpDrawCanvas, at: (i32, i32)| -> [u8; 4] {
+        let (data, w, h, stride) = canvas.surface_snapshot().expect("snapshot");
+        assert_eq!((w, h), (W, H));
+        let stride = stride.max(0) as usize;
+        let off = at.1 as usize * stride + at.0 as usize * 4;
+        [data[off], data[off + 1], data[off + 2], data[off + 3]]
+    };
+
+    assert!(canvas.load_surface(make_surface(W, H, |_, _| BG)));
+    // Full-canvas layers, so every sample point is inside all three and the only
+    // thing that can differ between proxy and export is the blend maths.
+    assert!(canvas.paste_surface_as_layer(
+        make_surface(W, H, |_, _| ACTIVE),
+        Some("Active".to_string()),
+        0,
+        0
+    ));
+    assert!(canvas.paste_surface_as_layer(
+        make_surface(W, H, |_, _| TOP),
+        Some("Top".to_string()),
+        0,
+        0
+    ));
+    canvas.allocate(320, 240, -1, None);
+    flush_gtk_events();
+
+    assert_eq!(canvas.layer_count(), 3, "test needs a 3-layer document");
+    assert_eq!(
+        canvas.active_layer_index(),
+        Some(2),
+        "the pasted top layer becomes active"
+    );
+    // Make the MIDDLE layer the one being adjusted, so the top layer really does
+    // sit ABOVE the active layer. No preview is armed yet, so this is legal.
+    assert!(canvas.select_layer(1), "selecting the active layer");
+    assert_eq!(canvas.active_layer_index(), Some(1));
+
+    let adj = Adjustments {
+        exposure: 1.0,
+        ..Adjustments::default()
+    };
+    let arm = || {
+        canvas.set_live_adjustments(adj, true);
+        flush_gtk_events();
+        assert!(
+            canvas.has_pending_live_adjustments(),
+            "the preview must be armed"
+        );
+    };
+    // The proxy must be 1:1, otherwise `==` would need a resampling tolerance.
+    let assert_proxy_is_1_to_1 = || {
+        let imp = canvas.imp();
+        let slot = imp.adjustment_proxy_dst.borrow();
+        let dst = slot.as_ref().expect("a proxy must exist after a preview");
+        assert_eq!(
+            (dst.width(), dst.height()),
+            (W, H),
+            "a 40x30 canvas must keep the proxy at 1:1, otherwise the exact \
+             comparison below would need a resampling tolerance"
+        );
+    };
+
+    // ---- Case 1: zero layers above the active layer. The path that already
+    // passed; the fix must not regress it. ----
+    assert!(
+        canvas.set_layer_visible(2, false),
+        "hiding the top layer for the no-above-layer baseline"
+    );
+    arm();
+    assert_proxy_is_1_to_1();
+    let snap_plain = snapshot_px(&canvas, SAMPLE);
+    let proxy_plain = proxy_px(&canvas, SAMPLE).expect("a proxy must exist after a preview");
+    assert!(
+        snap_plain[0] > ACTIVE[0],
+        "fixture is wrong: the previewed active layer must brighten, got {snap_plain:?}"
+    );
+    assert_eq!(
+        proxy_plain, snap_plain,
+        "with no layers above the active layer the proxy must match the export \
+         exactly. proxy={proxy_plain:?} snapshot={snap_plain:?}"
+    );
+
+    // ---- Case 2: the top layer MULTIPLIES the adjusted backdrop. THE
+    // DISCRIMINATOR LIVES HERE. Pre-fix the proxy pre-composited the above-group
+    // against a TRANSPARENT backdrop, where `blend_pixel_premul`'s `ba == 0`
+    // branch skips the mode entirely, so the layer degraded to a Normal paint.
+    assert!(
+        canvas.set_layer_visible(2, true),
+        "showing the top layer again"
+    );
+    assert!(
+        canvas.set_layer_blend_mode(2, BlendMode::Multiply),
+        "arming the Multiply layer"
+    );
+    arm();
+    let snap_mult = snapshot_px(&canvas, SAMPLE);
+    let proxy_mult = proxy_px(&canvas, SAMPLE).expect("a proxy must exist after a re-preview");
+
+    // Expected value derived from the MEASURED adjusted backdrop, not hardcoded,
+    // so a change to the exposure curve cannot silently invalidate the fixture.
+    let expected_mult = ((snap_plain[0] as f64) * (TOP[0] as f64) / 255.0).round() as i32;
+
+    // Pin the ROOT CAUSE through the very blender both paths use: over a
+    // TRANSPARENT backdrop the mode is dropped and the source comes back
+    // unchanged. That is exactly the byte triple the pre-fix preview produced.
+    let over_transparent = blend_pixel_premul([0, 0, 0, 0], TOP, 1.0, BlendMode::Multiply);
+    let over_real_backdrop = blend_pixel_premul(snap_plain, TOP, 1.0, BlendMode::Multiply);
+    assert_eq!(
+        over_transparent, TOP,
+        "the buggy pre-composite is a transparent backdrop, where the blender \
+         drops the mode and returns the source unchanged"
+    );
+    assert_eq!(
+        over_real_backdrop, proxy_mult,
+        "the proxy must equal what the blender produces over the REAL backdrop \
+         ({snap_plain:?}); got proxy={proxy_mult:?} blender={over_real_backdrop:?} \
+         buggy-transparent-backdrop={over_transparent:?}"
+    );
+    // Reproduce the OLD preview end to end, with the same blender the old code
+    // used: pre-composite `above` against a transparent canvas, then blit that
+    // group Normal over the result. This is the value the test would have read
+    // before the fix, and it must NOT satisfy the assertion below.
+    let buggy_composite = blend_pixel_premul(snap_plain, over_transparent, 1.0, BlendMode::Normal);
+    assert_eq!(
+        buggy_composite, TOP,
+        "the pre-fix preview produced the plain paint of the top layer here"
+    );
+    assert_ne!(
+        proxy_mult, buggy_composite,
+        "the proxy must not reproduce the pre-fix value ({buggy_composite:?}): that \
+         is `above` pre-composited against a transparent backdrop and blitted \
+         Normal, which drops the Multiply entirely"
+    );
+
+    // THE SINGLE DISCRIMINATOR: the proxy must carry the MULTIPLIED value, not
+    // the plain paint of the top layer.
+    assert!(
+        (proxy_mult[0] as i32 - expected_mult).abs() <= 1,
+        "the preview must show the MULTIPLIED result (~{expected_mult} = \
+         backdrop {} * top {} / 255), NOT the plain paint of the top layer \
+         (~{}). proxy={proxy_mult:?} backdrop={snap_plain:?} top={TOP:?}. If the \
+         proxy reads ~{} instead, the above-layer's blend mode was skipped.",
+        snap_plain[0],
+        TOP[0],
+        TOP[0],
+        TOP[0]
+    );
+    // Both paths must agree — the contract this whole batch exists to guarantee.
+    assert_eq!(
+        proxy_mult, snap_mult,
+        "the on-screen proxy must show the same pixels the export produces. \
+         proxy={proxy_mult:?} snapshot={snap_mult:?} (a Normal paint of the top \
+         layer would be ~{TOP:?})"
+    );
+    // Direction, so the two sides cannot be wrong in the same direction.
+    assert!(
+        snap_mult[0] + 20 < snap_plain[0],
+        "Multiply must DARKEN: with the top layer {snap_mult:?} vs without it \
+         {snap_plain:?}"
+    );
+
+    // ---- Case 3: the NORMAL control. Same three layers, same blend position,
+    // only the mode differs. This is what stops the test passing by both
+    // branches being wrong: if the top layer were ignored entirely, case 2's
+    // dark value would be wrong here too.
+    assert!(
+        canvas.set_layer_blend_mode(2, BlendMode::Normal),
+        "switching the top layer to Normal"
+    );
+    arm();
+    let snap_normal = snapshot_px(&canvas, SAMPLE);
+    let proxy_normal = proxy_px(&canvas, SAMPLE).expect("a proxy must exist after a re-preview");
+    assert_eq!(
+        proxy_normal, snap_normal,
+        "the proxy must follow a blend-mode change on an above-layer, not just a \
+         visibility change. proxy={proxy_normal:?} snapshot={snap_normal:?}"
+    );
+    assert_eq!(
+        proxy_normal, TOP,
+        "with Normal on top the opaque top layer must REPLACE the backdrop, so the \
+         pixel is the bright {} -- the control that proves case 2's dark value \
+         comes from the Multiply and not from the top layer being ignored. \
+         proxy={proxy_normal:?} multiply-case={proxy_mult:?}",
+        TOP[0]
+    );
+    assert!(
+        proxy_normal[0] > proxy_mult[0] + 20,
+        "Normal ({proxy_normal:?}) must be far brighter than Multiply \
+         ({proxy_mult:?}); if they are close, the mode is not reaching the proxy"
+    );
+
+    // Leave the canvas clean.
+    canvas.set_layer_blend_mode(2, BlendMode::Multiply);
+    canvas.reset_live_adjustments();
+    flush_gtk_events();
+    assert!(!canvas.has_pending_live_adjustments());
+
+    window.close();
+    window.destroy();
+    flush_gtk_events();
+}
+
+/// Counts `preview-blocked` emissions for the lifetime of the returned closure.
+///
+/// The Layers/Adjustments panels connect to exactly this signal to raise their
+/// toast, so a refusal that stays silent is a UI regression even when the guard
+/// itself is correct. Returning the counter lets each test assert the EXACT
+/// number of refusals it caused, rather than "at least one".
+fn count_preview_blocked(canvas: &LpDrawCanvas) -> std::rc::Rc<std::cell::Cell<u32>> {
+    let blocked = std::rc::Rc::new(std::cell::Cell::new(0u32));
+    canvas.connect_local("preview-blocked", false, {
+        let blocked = std::rc::Rc::clone(&blocked);
+        move |_| {
+            blocked.set(blocked.get() + 1);
+            None
+        }
+    });
+    blocked
+}
+
+/// A stack-mutating undo entry has to exist before undo/redo can be refused:
+/// without one, `undo()` would be a no-op for reasons that have nothing to do
+/// with the preview. `paste_surface_as_layer` pushes an `UndoLayerStack`.
+///
+/// Reading the stack length (rather than "did a pixel change") is what proves no
+/// undo step was CONSUMED — the refusal must leave the history exactly as it was.
+fn undo_depth(canvas: &LpDrawCanvas) -> usize {
+    canvas.imp().history.borrow().undo_stack.len()
+}
+
+fn redo_depth(canvas: &LpDrawCanvas) -> usize {
+    canvas.imp().history.borrow().redo_stack.len()
+}
+
+/// While a live preview is armed, `undo()` must be REFUSED.
+///
+/// FINAL CONTRACT (user's decision): a preview edit and an undo are mutually
+/// exclusive. `UndoLayerStack` swaps in a WHOLE different stack, including a
+/// different `active_index`. If undo were allowed to run, the armed grade would
+/// still be pending but `active_index` would now point at some other layer, so
+/// the next Save would bake the user's grade onto pixels they never previewed —
+/// silent data loss. Worse, `apply_layer_undo_outcome` clears the proxy, leaving
+/// an ARMED BUT INVISIBLE preview: the panel says "you have unapplied changes"
+/// while the canvas shows nothing of it.
+///
+/// So the refusal has to satisfy four things at once, all asserted below:
+///   1. no undo step is consumed;
+///   2. `active_index` does not move;
+///   3. the preview is still armed AND still visible (the proxy texture survives —
+///      this is the "armed but invisible" assertion);
+///   4. the document's pixels are untouched.
+///
+/// Then the honesty gate: after Reset, the same undo() call must work, proving
+/// the refusal is scoped to the armed state and undo is not permanently broken.
+///
+/// The test is expected to be RED until `undo()` starts with
+/// `refuses_while_preview_armed()`, and to fail again if that guard is removed.
+fn run_preview_blocks_undo_check() {
+    let window = gtk::Window::new();
+    window.set_default_size(320, 240);
+    let canvas = glib::Object::new::<LpDrawCanvas>();
+    window.set_child(Some(&canvas));
+    window.present();
+    flush_gtk_events();
+
+    const W: i32 = 24;
+    const H: i32 = 18;
+    const BASE: [u8; 4] = [100, 100, 100, 255];
+    const TOP: [u8; 4] = [200, 40, 40, 255];
+    const CENTRE: (i32, i32) = (W / 2, H / 2);
+
+    assert!(canvas.load_surface(make_surface(W, H, |_, _| BASE)));
+    // A real stack-mutating undo entry, so undo() has something to swap.
+    assert!(canvas.paste_surface_as_layer(
+        make_surface(W, H, |_, _| TOP),
+        Some("Top".to_string()),
+        0,
+        0
+    ));
+    canvas.allocate(320, 240, -1, None);
+    flush_gtk_events();
+    assert_eq!(canvas.layer_count(), 2);
+    let active_before = canvas.active_layer_index().expect("active layer");
+    assert_eq!(active_before, 1, "the pasted layer is active");
+    let depth_before = undo_depth(&canvas);
+    assert!(
+        depth_before > 0,
+        "fixture is wrong: undo needs a stack-mutating entry to swap"
+    );
+
+    let blocked = count_preview_blocked(&canvas);
+    let adj = Adjustments {
+        exposure: 1.0,
+        ..Adjustments::default()
+    };
+    canvas.set_live_adjustments(adj, true);
+    flush_gtk_events();
+    assert!(canvas.has_pending_live_adjustments(), "preview must be armed");
+    // Pixels the user is looking at with the grade applied; must survive the
+    // refusal untouched.
+    let graded_before = canvas
+        .surface_snapshot()
+        .map(|(d, _w, _h, s)| {
+            let off = CENTRE.1 as usize * s.max(0) as usize + CENTRE.0 as usize * 4;
+            [d[off], d[off + 1], d[off + 2], d[off + 3]]
+        })
+        .expect("snapshot");
+
+    canvas.undo();
+    flush_gtk_events();
+
+    // 1. no undo step consumed.
+    assert_eq!(
+        undo_depth(&canvas),
+        depth_before,
+        "a refused undo must not consume an undo entry; otherwise Ctrl+Z silently \
+         eats a step the user never got back"
+    );
+    // 2. the active layer did not move.
+    assert_eq!(
+        canvas.active_layer_index(),
+        Some(active_before),
+        "a refused undo must not change active_index; a stack swap under an armed \
+         preview re-targets the grade onto a layer the user never previewed"
+    );
+    // 3. the preview is still armed.
+    assert!(
+        canvas.has_pending_live_adjustments(),
+        "a refused undo must leave the preview armed -- never silently discarded"
+    );
+    // 3b. ...and still VISIBLE. This is the "armed but invisible" bug: the undo
+    // path runs `apply_layer_undo_outcome`, which clears the proxy. Dropping the
+    // proxy while `adjustments` stays armed leaves a pending edit the canvas does
+    // not show and Save would still bake. Asserting the texture directly is the
+    // real invariant: it is what the draw path blits.
+    assert!(
+        canvas.imp().adjustment_proxy_texture.borrow().is_some(),
+        "a refused undo must not leave the preview ARMED BUT INVISIBLE: the proxy \
+         texture is gone, so the panel reports unapplied changes the canvas no \
+         longer shows, and Save would bake a grade the user could not see"
+    );
+    // 4. the document's pixels are untouched.
+    let graded_after = canvas
+        .surface_snapshot()
+        .map(|(d, _w, _h, s)| {
+            let off = CENTRE.1 as usize * s.max(0) as usize + CENTRE.0 as usize * 4;
+            [d[off], d[off + 1], d[off + 2], d[off + 3]]
+        })
+        .expect("snapshot");
+    assert_eq!(
+        graded_after, graded_before,
+        "a refused undo must not change a single pixel: before={graded_before:?} \
+         after={graded_after:?}"
+    );
+    assert_eq!(
+        blocked.get(),
+        1,
+        "a refused undo must emit `preview-blocked` exactly once so the UI can \
+         toast; a silent refusal is an unexplained dead Ctrl+Z"
+    );
+
+    // The refusal is scoped to the armed state, not permanent.
+    canvas.reset_live_adjustments();
+    flush_gtk_events();
+    assert!(!canvas.has_pending_live_adjustments());
+    canvas.undo();
+    flush_gtk_events();
+    assert!(
+        undo_depth(&canvas) < depth_before,
+        "undo must work again once the preview has been Reset; otherwise the \
+         refusal is not scoped to the armed state and Ctrl+Z is dead for good"
+    );
+
+    window.close();
+    window.destroy();
+    flush_gtk_events();
+}
+
+/// While a live preview is armed, `redo()` must be REFUSED — same contract, same
+/// reasons as [`run_preview_blocks_undo_check`].
+///
+/// `redo_layers` restores a whole stack, so it moves `active_index` and clears
+/// the proxy exactly as undo does. The one extra setup redo needs is a redo
+/// entry, which an undo provides; the undo is performed BEFORE the preview is
+/// armed so it is not itself refused.
+fn run_preview_blocks_redo_check() {
+    let window = gtk::Window::new();
+    window.set_default_size(320, 240);
+    let canvas = glib::Object::new::<LpDrawCanvas>();
+    window.set_child(Some(&canvas));
+    window.present();
+    flush_gtk_events();
+
+    const W: i32 = 24;
+    const H: i32 = 18;
+    const BASE: [u8; 4] = [100, 100, 100, 255];
+    const TOP: [u8; 4] = [200, 40, 40, 255];
+    const CENTRE: (i32, i32) = (W / 2, H / 2);
+
+    assert!(canvas.load_surface(make_surface(W, H, |_, _| BASE)));
+    assert!(canvas.paste_surface_as_layer(
+        make_surface(W, H, |_, _| TOP),
+        Some("Top".to_string()),
+        0,
+        0
+    ));
+    canvas.allocate(320, 240, -1, None);
+    flush_gtk_events();
+
+    // Populate the redo stack while nothing is armed, so the undo below is a
+    // normal, allowed undo.
+    assert_eq!(canvas.layer_count(), 2);
+    canvas.undo();
+    flush_gtk_events();
+    assert_eq!(
+        canvas.layer_count(),
+        1,
+        "the undo must really have run: redo needs an entry to restore"
+    );
+    let active_before = canvas.active_layer_index().expect("active layer");
+    let redo_before = redo_depth(&canvas);
+    assert_eq!(
+        redo_before, 1,
+        "fixture is wrong: the allowed undo must have produced exactly one \
+         redo entry for the refusal to protect"
+    );
+
+    let blocked = count_preview_blocked(&canvas);
+    let adj = Adjustments {
+        exposure: 1.0,
+        ..Adjustments::default()
+    };
+    canvas.set_live_adjustments(adj, true);
+    flush_gtk_events();
+    assert!(canvas.has_pending_live_adjustments(), "preview must be armed");
+    let graded_before = canvas
+        .surface_snapshot()
+        .map(|(d, _w, _h, s)| {
+            let off = CENTRE.1 as usize * s.max(0) as usize + CENTRE.0 as usize * 4;
+            [d[off], d[off + 1], d[off + 2], d[off + 3]]
+        })
+        .expect("snapshot");
+
+    canvas.redo();
+    flush_gtk_events();
+
+    assert_eq!(
+        canvas.layer_count(),
+        1,
+        "a refused redo must not restore the stack -- the layer count must not move"
+    );
+    assert_eq!(
+        redo_depth(&canvas),
+        redo_before,
+        "a refused redo must not consume the redo entry; otherwise Shift+Ctrl+Z \
+         silently eats the step it refused to perform"
+    );
+    assert_eq!(
+        canvas.active_layer_index(),
+        Some(active_before),
+        "a refused redo must not change active_index"
+    );
+    assert!(
+        canvas.has_pending_live_adjustments(),
+        "a refused redo must leave the preview armed"
+    );
+    assert!(
+        canvas.imp().adjustment_proxy_texture.borrow().is_some(),
+        "a refused redo must not leave the preview ARMED BUT INVISIBLE (proxy \
+         texture cleared while the adjustment stays pending)"
+    );
+    let graded_after = canvas
+        .surface_snapshot()
+        .map(|(d, _w, _h, s)| {
+            let off = CENTRE.1 as usize * s.max(0) as usize + CENTRE.0 as usize * 4;
+            [d[off], d[off + 1], d[off + 2], d[off + 3]]
+        })
+        .expect("snapshot");
+    assert_eq!(
+        graded_after, graded_before,
+        "a refused redo must not change a single pixel"
+    );
+    assert_eq!(
+        blocked.get(),
+        1,
+        "a refused redo must emit `preview-blocked` exactly once"
+    );
+
+    // Scoped, not permanent.
+    canvas.reset_live_adjustments();
+    flush_gtk_events();
+    canvas.redo();
+    flush_gtk_events();
+    assert_eq!(
+        canvas.layer_count(),
+        2,
+        "redo must work again once the preview has been Reset"
+    );
+
+    window.close();
+    window.destroy();
+    flush_gtk_events();
+}
+
+/// Reviewer M1: every other pixel test in this file uses a 40x30 document, where
+/// `proxy_dimensions` never downscales and therefore every scale factor is
+/// exactly 1.0. Both the offset scaling and `scale_surface_to_dims`' real
+/// resampling branch are untested — a bug that only shows up when `s != 1` would
+/// pass the entire suite.
+///
+/// Geometry: 4000x3000 canvas, proxy capped at 1280 on the longest side, so
+/// `s = 1280/4000 = 0.32` (and 3000 * 0.32 = 960 exactly). The active layer is
+/// 400x300 at (800, 600), which in proxy space must be 128x96 at (256, 192).
+///
+/// Assertions, in increasing strength:
+/// 1. the proxy is 1280x960 — NOT the canvas size. This is what catches a proxy
+///    that silently skipped downscaling.
+/// 2. a pixel at the CENTRE of the scaled box is the adjusted FG value. The
+///    centre is chosen deliberately: a bilinear downscale of a flat region is
+///    exact there, while edge pixels legitimately blend with the backdrop.
+/// 3. a pixel just OUTSIDE the box is the BG value — and, because the adjustment
+///    applies to the active layer ONLY, it is the UNADJUSTED BG. If the preview
+///    adjusted the whole composite instead of the active layer, this pixel would
+///    be brightened and the test fails.
+/// 4. the offset scaling itself: a pixel inside the box but just below its top
+///    edge is adjusted, while a pixel just above it is not. A wrong offset scale
+///    (e.g. the unscaled 800,600) would put the box somewhere else entirely.
+fn run_preview_proxy_downscale_geometry_check() {
+    let window = gtk::Window::new();
+    window.set_default_size(320, 240);
+    let canvas = glib::Object::new::<LpDrawCanvas>();
+    window.set_child(Some(&canvas));
+    window.present();
+    flush_gtk_events();
+
+    const W: i32 = 4000;
+    const H: i32 = 3000;
+    const BOX_W: i32 = 400;
+    const BOX_H: i32 = 300;
+    const BOX_X: i32 = 800;
+    const BOX_Y: i32 = 600;
+    const BG: [u8; 4] = [60, 60, 60, 255];
+    const FG: [u8; 4] = [100, 100, 100, 255];
+
+    // Proxy space, derived from the real rule: cap 1280 on the longest side.
+    const PROXY_W: i32 = 1280;
+    const PROXY_H: i32 = 960;
+    // 800 * 0.32 = 256, 600 * 0.32 = 192, 400 * 0.32 = 128, 300 * 0.32 = 96.
+    const PX0: i32 = 256;
+    const PY0: i32 = 192;
+    const PW: i32 = 128;
+    const PH: i32 = 96;
+
+    assert!(canvas.load_surface(make_surface(W, H, |_, _| BG)));
+    assert!(canvas.paste_surface_as_layer(
+        make_surface(BOX_W, BOX_H, |_, _| FG),
+        Some("Box".to_string()),
+        BOX_X,
+        BOX_Y
+    ));
+    canvas.allocate(320, 240, -1, None);
+    flush_gtk_events();
+    assert_eq!(canvas.layer_count(), 2, "BG + the box layer");
+    assert_eq!(
+        canvas.active_layer_index(),
+        Some(1),
+        "the pasted box must be the active layer -- adjustments apply to it only"
+    );
+
+    let adj = Adjustments {
+        exposure: 1.0,
+        ..Adjustments::default()
+    };
+    canvas.set_live_adjustments(adj, true);
+    flush_gtk_events();
+    assert!(canvas.has_pending_live_adjustments(), "preview must be armed");
+
+    let (proxy_dims, px) = {
+        let imp = canvas.imp();
+        let mut slot = imp.adjustment_proxy_dst.borrow_mut();
+        let dst = slot.as_mut().expect("a proxy must exist after a preview");
+        let dims = (dst.width(), dst.height());
+        let mut px = |at: (i32, i32)| read_surface_pixel(dst, at.0, at.1);
+        (
+            dims,
+            [
+                // centre of the scaled box
+                px((PX0 + PW / 2, PY0 + PH / 2)),
+                // just outside the box, left of it, vertically centred
+                px((PX0 - 8, PY0 + PH / 2)),
+                // just above the box, horizontally centred
+                px((PX0 + PW / 2, PY0 - 8)),
+                // just inside the box, near its top-left, past the bilinear edge
+                px((PX0 + 4, PY0 + 4)),
+            ],
+        )
+    };
+
+    // 1. The proxy really did downscale.
+    assert_eq!(
+        proxy_dims,
+        (PROXY_W, PROXY_H),
+        "a 4000x3000 canvas must preview at 1280x960 (scale 0.32), not at canvas \
+         size and not at the layer's size; got {proxy_dims:?}"
+    );
+
+    let [inside, outside, above, inside_corner] = px;
+
+    // 2. Inside the box: the adjusted FG. Exposure +1.0 moves 100 -> ~138, so
+    // asserting "brighter than raw FG" is enough to prove the adjustment landed
+    // in the RIGHT place; the exact curve is covered elsewhere.
+    assert!(
+        inside[0] > FG[0] + 10,
+        "the adjusted active layer must brighten inside the scaled box at \
+         ({},{}) (box at {PX0},{PY0} size {PW}x{PH}); got {inside:?} vs raw FG \
+         {FG:?}",
+        PX0 + PW / 2,
+        PY0 + PH / 2
+    );
+    assert!(
+        inside_corner[0] > FG[0] + 10,
+        "the scaled box must extend to its top-left corner, not just its centre: \
+         got {inside_corner:?} at ({},{})",
+        PX0 + 4,
+        PY0 + 4
+    );
+
+    // 3. Outside the box: the UNADJUSTED background. The adjustment applies to
+    // the active layer only, so a preview that graded the whole composite shows
+    // up here as a brightened pixel.
+    assert_eq!(
+        outside, BG,
+        "a pixel left of the scaled box at ({},{}) must stay the UNADJUSTED \
+         background {BG:?}: the preview grades the active layer only. got \
+         {outside:?}",
+        PX0 - 8,
+        PY0 + PH / 2
+    );
+    assert_eq!(
+        above, BG,
+        "a pixel above the scaled box at ({},{}) must stay the UNADJUSTED \
+         background {BG:?}; got {above:?}",
+        PX0 + PW / 2,
+        PY0 - 8
+    );
+
+    // 4. The offset scaling: the boundary sits at the scaled position. If the
+    // offset were used unscaled (800,600) the box would start far to the right
+    // and this near-left-edge sample would be background instead.
+    assert_ne!(
+        inside_corner, BG,
+        "the box must START at x={PX0} in proxy space (800 * 0.32); a pixel at \
+         x={} being background would mean the offset was not scaled",
+        PX0 + 4
+    );
+
+    canvas.reset_live_adjustments();
+    window.close();
+    window.destroy();
+    flush_gtk_events();
+}
+
+/// Reviewer H1: "Auto-Select layer under cursor" must not bypass the preview guard.
+///
+/// THE BUG: this is the one path that does not go through `mutate_layers`, so it
+/// used to call `LayerStack::select_layer` DIRECTLY on the stack. With Auto-Select
+/// on, a plain click on the canvas therefore moved `active_index` even while a
+/// preview was armed — the grade silently re-targeted onto a layer the user never
+/// previewed, and Apply/Save then baked it into those pixels. Every other
+/// structural op was already guarded; this one was reachable from a single click.
+///
+/// The fix routes the call through the guarded `select_layer` wrapper, which
+/// refuses and emits `preview-blocked`. The test drives the REAL entry point the
+/// UI uses (`handle_drag_begin`, the same call the pointer gesture makes) at a
+/// widget point that hit-tests to layer 0, so it exercises the whole chain:
+/// fit() -> hit_test_layer -> guarded select_layer.
+///
+/// Both halves matter:
+///  1. with a preview armed the click is REFUSED (active_index stays 1);
+///  2. after Reset the SAME click DOES select layer 0.
+///
+/// Half 2 is what stops someone "fixing" this by disabling auto-select: that
+/// would pass half 1 and fail here.
+fn run_preview_blocks_auto_select_check() {
+    let window = gtk::Window::new();
+    window.set_default_size(320, 240);
+    let canvas = glib::Object::new::<LpDrawCanvas>();
+    window.set_child(Some(&canvas));
+    window.present();
+    flush_gtk_events();
+
+    const W: i32 = 24;
+    const H: i32 = 18;
+    const BG: [u8; 4] = [60, 60, 60, 255];
+    const FG: [u8; 4] = [100, 100, 100, 255];
+    const BOX_W: i32 = 8;
+    const BOX_H: i32 = 6;
+    const BOX_X: i32 = 8;
+    const BOX_Y: i32 = 6;
+    // A point OUTSIDE the box, so the only layer with an opaque pixel there is
+    // layer 0 (the full-canvas background).
+    const ON_BACKGROUND: (i32, i32) = (2, 2);
+    const IN_BOX_CENTRE: (i32, i32) = (BOX_X + BOX_W / 2, BOX_Y + BOX_H / 2);
+
+    assert!(canvas.load_surface(make_surface(W, H, |_, _| BG)));
+    assert!(canvas.paste_surface_as_layer(
+        make_surface(BOX_W, BOX_H, |_, _| FG),
+        Some("Box".to_string()),
+        BOX_X,
+        BOX_Y
+    ));
+    canvas.allocate(320, 240, -1, None);
+    flush_gtk_events();
+    assert_eq!(canvas.layer_count(), 2, "BG + box");
+    assert_eq!(
+        canvas.active_layer_index(),
+        Some(1),
+        "the pasted box must start active -- it is the layer the grade targets"
+    );
+
+    // Image -> widget coordinates through the canvas's OWN transform, so the
+    // gesture lands where the user's pointer would and no magic scale is baked
+    // into the test.
+    let widget_point = |canvas: &LpDrawCanvas, (ix, iy): (i32, i32)| -> (f64, f64) {
+        let (scale, ox, oy) = canvas.imp().fit().expect("the canvas must be laid out");
+        (ox + ix as f64 * scale, oy + iy as f64 * scale)
+    };
+
+    // Fixture guard: the point really does hit layer 0. Without this the test
+    // could pass for the wrong reason -- a point that hit nothing would leave
+    // active_index alone and look like a successful refusal.
+    let hit = {
+        let mut slot = canvas.imp().layers.borrow_mut();
+        slot.as_mut()
+            .and_then(|stack| stack.hit_test_layer(ON_BACKGROUND.0 as f64, ON_BACKGROUND.1 as f64))
+    };
+    assert_eq!(
+        hit,
+        Some(0),
+        "fixture is wrong: the drag point {ON_BACKGROUND:?} must hit-test to layer 0 \
+         (the background), otherwise nothing would auto-select and the refusal \
+         assertions below would pass vacuously"
+    );
+
+    canvas.set_auto_select_layer(true);
+    assert!(canvas.auto_select_layer(), "auto-select must be ON");
+    canvas.set_tool(DrawTool::Move);
+
+    let blocked = count_preview_blocked(&canvas);
+    let adj = Adjustments {
+        exposure: 1.0,
+        ..Adjustments::default()
+    };
+    canvas.set_live_adjustments(adj, true);
+    flush_gtk_events();
+    assert!(canvas.has_pending_live_adjustments(), "preview must be armed");
+
+    let graded_before = canvas.imp().adjustment_proxy_texture.borrow().is_some();
+    assert!(graded_before, "the preview must be visible before the click");
+    let centre_before = {
+        let (data, _w, _h, stride) = canvas.surface_snapshot().expect("snapshot");
+        let stride = stride.max(0) as usize;
+        let off = IN_BOX_CENTRE.1 as usize * stride + IN_BOX_CENTRE.0 as usize * 4;
+        [data[off], data[off + 1], data[off + 2], data[off + 3]]
+    };
+    assert!(
+        centre_before[0] > FG[0] + 10,
+        "fixture is wrong: the previewed box must brighten, got {centre_before:?}"
+    );
+
+    // ---- Half 1: the auto-select click must be REFUSED. ----
+    let (wx, wy) = widget_point(&canvas, ON_BACKGROUND);
+    canvas.imp().handle_drag_begin(wx, wy);
+    flush_gtk_events();
+    canvas.imp().handle_drag_end(0., 0., false);
+    flush_gtk_events();
+
+    assert_eq!(
+        canvas.active_layer_index(),
+        Some(1),
+        "auto-select must NOT move active_index while a live preview is armed; \
+         this path skipped the guarded wrapper, so the armed grade silently \
+         re-targeted onto layer 0 -- a layer the user never previewed -- and \
+         Save would bake it there. THE assertion that fires on the pre-fix code."
+    );
+    assert!(
+        canvas.has_pending_live_adjustments(),
+        "a refused auto-select must leave the preview armed, never discarded"
+    );
+    assert!(
+        canvas.imp().adjustment_proxy_texture.borrow().is_some(),
+        "a refused auto-select must not leave the preview ARMED BUT INVISIBLE: \
+         the grade must still be on screen"
+    );
+    let centre_after = {
+        let (data, _w, _h, stride) = canvas.surface_snapshot().expect("snapshot");
+        let stride = stride.max(0) as usize;
+        let off = IN_BOX_CENTRE.1 as usize * stride + IN_BOX_CENTRE.0 as usize * 4;
+        [data[off], data[off + 1], data[off + 2], data[off + 3]]
+    };
+    assert_eq!(
+        centre_after, centre_before,
+        "a refused auto-select must not change a pixel: the preview must still \
+         render over the ORIGINAL layer. before={centre_before:?} \
+         after={centre_after:?}"
+    );
+    assert_eq!(
+        blocked.get(),
+        1,
+        "a refused auto-select must emit `preview-blocked` exactly once so the UI \
+         can toast; a silent refusal is an unexplained dead click"
+    );
+
+    // ---- Half 2: the guard lifts with the preview. ----
+    canvas.reset_live_adjustments();
+    flush_gtk_events();
+    assert!(!canvas.has_pending_live_adjustments());
+
+    let (wx, wy) = widget_point(&canvas, ON_BACKGROUND);
+    canvas.imp().handle_drag_begin(wx, wy);
+    flush_gtk_events();
+    canvas.imp().handle_drag_end(0., 0., false);
+    flush_gtk_events();
+    assert_eq!(
+        canvas.active_layer_index(),
+        Some(0),
+        "the SAME click must select layer 0 once the preview has been Reset: the \
+         guard is scoped to the armed state. If this fails, someone 'fixed' the \
+         bypass by disabling auto-select instead of guarding it"
+    );
+    assert_eq!(
+        blocked.get(),
+        1,
+        "the allowed auto-select must not emit `preview-blocked`"
+    );
+    canvas.set_auto_select_layer(false);
+    window.close();
+    window.destroy();
+    flush_gtk_events();
+}
+
+/// Reviewer M3: an armed preview must be REBUILT after a transform, not left stale.
+///
+/// THE BUG: `mark_changed()` only bumps `surface_generation`, which invalidates
+/// the cached proxy KEY. The proxy itself is rebuilt only inside
+/// `set_live_adjustments`, so after a rotate/flip the OLD-orientation texture kept
+/// being blitted into the NEW image rect — the draw path blits it with no
+/// dimension check. The user rotated and the screen still showed the un-rotated
+/// image, while Apply and Save were correct. The preview stopped describing the
+/// document, which is the one contract this whole batch exists to guarantee.
+///
+/// The fixture is deliberately ASYMMETRIC on a non-square canvas, because a flat
+/// fill cannot show that a rotation happened at all:
+///   - the left half is FG, the right half is BG (so a rotate moves the halves);
+///   - a small MARKER block distinguishes top from bottom, so a 90 degree turn is
+///     detectable from a single pixel.
+///
+/// Three cases:
+///
+/// A. Rotate 90 while armed — the proxy must be rebuilt to the ROTATED dimensions.
+///    This is the assertion that fires on the pre-fix code: the stale texture
+///    still reports the old dims.
+/// B. Flip H while armed — dims do not change, so the assertion is that the MARKER
+///    MOVED and is still adjusted. This catches a "fix" that rebuilds the shape
+///    but not the pixels.
+/// C. No preview armed — a transform must not conjure a proxy out of nothing, so
+///    `rebuild_live_preview` has to early-return.
+fn run_preview_rebuilds_after_transform_check() {
+    let window = gtk::Window::new();
+    window.set_default_size(320, 240);
+    let canvas = glib::Object::new::<LpDrawCanvas>();
+    window.set_child(Some(&canvas));
+    window.present();
+    flush_gtk_events();
+
+    // Non-square, so swapping the axes is unambiguous.
+    const W: i32 = 24;
+    const H: i32 = 18;
+    const BG: [u8; 4] = [40, 40, 40, 255];
+    const FG: [u8; 4] = [100, 100, 100, 255];
+    // A marker block in the TOP-RIGHT corner of the left-half field. Under a
+    // clockwise 90 degree turn it moves to the BOTTOM-RIGHT.
+    const MARK_V: [u8; 4] = [200, 200, 200, 255];
+    const MARK_X: i32 = W / 4 - 2;
+    const MARK_Y: i32 = 2;
+    // Marker pixel before the rotate: top-right of the left half.
+    const MARK_BEFORE: (i32, i32) = (MARK_X, MARK_Y);
+    // After rotate_90(true), (x, y) -> (H - 1 - y, x).
+    const MARK_AFTER_CW: (i32, i32) = (H - 1 - MARK_Y, MARK_X);
+
+    // left half FG (with the marker inside it), right half BG.
+    assert!(canvas.load_surface(make_surface(W, H, |x, _y| {
+        if x == MARK_X && _y == MARK_Y {
+            MARK_V
+        } else if x < W / 2 {
+            FG
+        } else {
+            BG
+        }
+    })));
+    canvas.allocate(320, 240, -1, None);
+    flush_gtk_events();
+    assert_eq!(canvas.layer_count(), 1);
+
+    let proxy_dims = |canvas: &LpDrawCanvas| -> Option<(i32, i32)> {
+        let imp = canvas.imp();
+        let slot = imp.adjustment_proxy_dst.borrow();
+        slot.as_ref().map(|d| (d.width(), d.height()))
+    };
+    let proxy_has_texture = |canvas: &LpDrawCanvas| -> bool {
+        canvas.imp().adjustment_proxy_texture.borrow().is_some()
+    };
+    let snapshot_px = |canvas: &LpDrawCanvas, at: (i32, i32)| -> [u8; 4] {
+        let (data, w, h, stride) = canvas.surface_snapshot().expect("snapshot");
+        assert!(
+            at.0 < w && at.1 < h,
+            "sample point {at:?} is outside the {w}x{h} document"
+        );
+        let stride = stride.max(0) as usize;
+        let off = at.1 as usize * stride + at.0 as usize * 4;
+        [data[off], data[off + 1], data[off + 2], data[off + 3]]
+    };
+
+    // Fixture guard: the marker really is distinguishable at both positions, so
+    // the flip/rotate assertions cannot pass vacuously.
+    assert_eq!(
+        snapshot_px(&canvas, MARK_BEFORE),
+        MARK_V,
+        "fixture is wrong: the marker must be at {MARK_BEFORE:?} before any transform"
+    );
+
+    let adj = Adjustments {
+        exposure: 1.0,
+        ..Adjustments::default()
+    };
+
+    // ---- A. Rotate 90 while armed. ----
+    canvas.set_live_adjustments(adj, true);
+    flush_gtk_events();
+    assert!(canvas.has_pending_live_adjustments(), "preview must be armed");
+    assert!(proxy_has_texture(&canvas), "the preview must be visible");
+    let dims_before = proxy_dims(&canvas).expect("a proxy must exist");
+    assert_eq!(
+        dims_before,
+        (W, H),
+        "fixture: a {W}x{H} canvas must preview 1:1 before the rotation"
+    );
+
+    assert!(canvas.rotate_90(true), "the rotation must succeed");
+    flush_gtk_events();
+    assert_eq!(
+        canvas.canvas_dimensions(),
+        Some((H, W)),
+        "the document must really have rotated: its dims swap to {H}x{W}"
+    );
+
+    // THE ASSERTION THAT FIRES ON THE PRE-FIX CODE. The proxy is a cached
+    // texture; if it is not rebuilt it still carries the OLD shape and gets
+    // stretched into the new image rect, so the screen shows the un-rotated image.
+    let dims_after = proxy_dims(&canvas);
+    assert_eq!(
+        dims_after,
+        Some((H, W)),
+        "after a 90 degree rotation the proxy must be rebuilt to the ROTATED dims \
+         ({H}x{W}); got {dims_after:?} (pre-fix it stays {dims_before:?}, the old \
+         orientation, and is blitted into the new image rect)"
+    );
+    // The fix must REBUILD, not drop. Dropping the proxy while `adjustments` stays
+    // armed would leave an armed-but-invisible edit for Save to bake.
+    assert!(
+        canvas.has_pending_live_adjustments(),
+        "a transform must keep the preview ARMED -- the fix rebuilds, it does not \
+         discard the user's grade"
+    );
+    assert!(
+        proxy_has_texture(&canvas),
+        "a transform must leave the preview VISIBLE: an armed-but-invisible preview \
+         is an edit the user cannot see that Save would still bake"
+    );
+
+    // The rebuild must re-apply the grade to the ROTATED pixels, not leave them
+    // raw. Same sample in rotated coordinates: the marker's new home must be the
+    // adjusted marker, and the left-half field must be adjusted FG.
+    let marker_after = snapshot_px(&canvas, MARK_AFTER_CW);
+    assert!(
+        marker_after[0] > MARK_V[0] - 4,
+        "the marker must have MOVED to {MARK_AFTER_CW:?} and still be the (adjusted) \
+         marker, got {marker_after:?} vs raw {MARK_V:?}"
+    );
+    let field_after = snapshot_px(&canvas, (W / 2 - 1, H / 2));
+    assert!(
+        field_after[0] > FG[0] + 10,
+        "the rotated FG field must be the ADJUSTED value, not raw {FG:?}: the \
+         rebuild has to re-apply the grade to the new pixels. got {field_after:?}"
+    );
+
+    // ---- B. Flip H while armed. Dims do not change, so assert the MARKER MOVED. ----
+    // Rebuild the pre-flip geometry by rotating back, so the marker sits where the
+    // flip assertion expects it.
+    assert!(canvas.rotate_90(false), "rotate back to the start");
+    flush_gtk_events();
+    assert_eq!(canvas.canvas_dimensions(), Some((W, H)));
+    let dims_before_flip = proxy_dims(&canvas).expect("a proxy must exist");
+    assert_eq!(dims_before_flip, (W, H), "a {W}x{H} canvas previews 1:1");
+
+    // The preview is armed, so `surface_snapshot()` returns ADJUSTED pixels -- the
+    // marker is brighter than its raw MARK_V, not equal to it. So "is the marker
+    // here?" is asked as a brightness question, not an equality one.
+    let marker_present = |canvas: &LpDrawCanvas, at: (i32, i32)| -> bool {
+        snapshot_px(canvas, at)[0] >= MARK_V[0]
+    };
+    assert!(
+        marker_present(&canvas, MARK_BEFORE),
+        "fixture: the marker must be back at {MARK_BEFORE:?} after rotating back, \
+         got {:?}",
+        snapshot_px(&canvas, MARK_BEFORE)
+    );
+    // Where the marker lands under a horizontal mirror.
+    const MARK_AFTER_FLIP: (i32, i32) = (W - 1 - MARK_X, MARK_Y);
+    assert!(
+        !marker_present(&canvas, MARK_AFTER_FLIP),
+        "fixture is wrong: the marker's post-flip home must not already hold the \
+         marker, got {:?}",
+        snapshot_px(&canvas, MARK_AFTER_FLIP)
+    );
+
+    assert!(canvas.flip_horizontal(), "the flip must succeed");
+    flush_gtk_events();
+
+    let flipped_marker = snapshot_px(&canvas, MARK_AFTER_FLIP);
+    assert!(
+        flipped_marker[0] > MARK_V[0] - 4,
+        "the marker must MOVE to {MARK_AFTER_FLIP:?} after flip_horizontal; got \
+         {flipped_marker:?}. A flip that does not rebuild the proxy leaves the \
+         screen unchanged, which looks like the flip did nothing"
+    );
+    let vacated = snapshot_px(&canvas, MARK_BEFORE);
+    assert!(
+        vacated[0] < MARK_V[0] - 20,
+        "the marker's old home {MARK_BEFORE:?} must be vacated by the flip; got \
+         {vacated:?}"
+    );
+    assert!(
+        canvas.has_pending_live_adjustments(),
+        "a flip must keep the preview armed"
+    );
+    assert!(
+        proxy_has_texture(&canvas),
+        "a flip must leave the preview visible"
+    );
+    assert_eq!(
+        proxy_dims(&canvas),
+        Some((W, H)),
+        "a flip must not change the proxy dimensions"
+    );
+
+    // ---- C. No preview armed: a transform must not create a proxy. ----
+    canvas.reset_live_adjustments();
+    flush_gtk_events();
+    assert!(!canvas.has_pending_live_adjustments());
+    assert!(
+        !proxy_has_texture(&canvas),
+        "fixture: dropping the preview must clear the proxy texture"
+    );
+
+    assert!(canvas.rotate_90(true), "rotating with no preview armed");
+    flush_gtk_events();
+    assert_eq!(canvas.canvas_dimensions(), Some((H, W)));
+    assert!(
+        !proxy_has_texture(&canvas),
+        "a transform with NO preview armed must not create a proxy texture: \
+         `rebuild_live_preview` must early-return on an identity adjustment, \
+         otherwise a transform would arm an edit the user never made"
+    );
+    assert!(
+        !canvas.has_pending_live_adjustments(),
+        "a transform must not arm a preview out of nothing"
+    );
+    assert_eq!(
+        proxy_dims(&canvas),
+        None,
+        "no proxy surface may be allocated when nothing is pending"
+    );
 
     window.close();
     window.destroy();

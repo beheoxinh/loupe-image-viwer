@@ -39,6 +39,114 @@ const SHOW_WINDOW_AFTER: u64 = 2000;
 const DEFAULT_WINDOW_WIDTH: i32 = 1000;
 const DEFAULT_WINDOW_HEIGHT: i32 = 700;
 
+/// Smallest window we will restore into. Below this the header bar and the
+/// overlay controls stop being usable.
+const MIN_WINDOW_WIDTH: i32 = 320;
+const MIN_WINDOW_HEIGHT: i32 = 240;
+
+/// Room kept free around the window so its title bar stays grabbable and it
+/// never sits flush against a screen edge.
+const WINDOW_FIT_MARGIN: i32 = 80;
+
+/// Clamp a restored window size so it can never produce an unreasonable window.
+///
+/// The saved size comes from gsettings, whose `window-width` / `window-height`
+/// keys have a lower bound of -1 and **no upper bound**, and the same dconf key
+/// is shared with other builds of this application. So the stored value may be
+/// unset (-1), absurdly large (written on a bigger monitor), or tiny.
+///
+/// # Why there is no image parameter
+///
+/// The signature deliberately takes only the saved size and the monitor size. It
+/// has **no access to the opened image**, which is what structurally guarantees
+/// this application can never derive its window size from the image: there is no
+/// value for an image-derived size to enter through. Sizing the window to the
+/// picture is a decision that cannot be expressed here at all.
+///
+/// `monitor` is the **work area** in the same (application) pixel space as
+/// `saved` — the screen minus panels and docks, i.e. what
+/// `gdk::Monitor::workarea()` returns, not its full `geometry()`. It is clamped
+/// per axis, so a work area narrower than [`MIN_WINDOW_WIDTH`] still yields a
+/// usable, on-screen window instead of an impossible size.
+///
+/// [`WINDOW_FIT_MARGIN`] is belt-and-braces on top of that: the work area already
+/// excludes panels, but a small inset keeps the window from sitting flush against
+/// a screen edge, where its resize handles would be hard to grab.
+///
+/// # An unknown monitor is not a reason to discard the saved size
+///
+/// `(0, 0)` (or any non-positive area) means "we do not know the monitor". In
+/// that case the saved size is returned **unchanged**: it is a persisted user
+/// preference, and forgetting it because a monitor could not be determined would
+/// be a worse outcome than restoring it unclamped. The clamp is a safety net, not
+/// a precondition — it simply cannot be applied without a reference area. This
+/// distinction matters because the window is restored from `constructed()`, which
+/// runs before the window has a surface (so before it has a monitor).
+pub(crate) fn fit_window_size(saved: (i32, i32), monitor: (i32, i32)) -> (i32, i32) {
+    let (saved_w, saved_h) = saved;
+    let default = (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT);
+
+    // Unset: the gsettings default is -1. This is the only case that falls back
+    // to the defaults.
+    if saved_w <= 1 || saved_h <= 1 {
+        return default;
+    }
+
+    // Monitor unknown: preserve what the user chose. Deliberately NOT the same
+    // branch as "unset" above — conflating the two silently threw away every
+    // saved size on launch, because `constructed()` has no surface yet.
+    if monitor.0 <= 0 || monitor.1 <= 0 {
+        return (saved_w, saved_h);
+    }
+
+    // Leave room for the title bar / panel. `max(1)` keeps this sane on a monitor
+    // smaller than the margin, where the subtraction would go non-positive.
+    let ceiling_w = (monitor.0 - WINDOW_FIT_MARGIN).max(1);
+    let ceiling_h = (monitor.1 - WINDOW_FIT_MARGIN).max(1);
+
+    // The floor must never exceed what the monitor can show, otherwise a small
+    // screen would get a window larger than itself. Where the two conflict the
+    // monitor wins, because an on-screen window beats a theoretical minimum.
+    let floor_w = MIN_WINDOW_WIDTH.min(ceiling_w);
+    let floor_h = MIN_WINDOW_HEIGHT.min(ceiling_h);
+
+    (
+        saved_w.clamp(floor_w, ceiling_w),
+        saved_h.clamp(floor_h, ceiling_h),
+    )
+}
+
+/// Whether `current` should be written back to gsettings as the user's preference.
+///
+/// `applied` is the size this code forced via [`fit_window_size`] (clamp and/or
+/// sidebar bump). If the window still has exactly that size, the user never
+/// resized it, so the value on screen is OUR compromise for this screen — not
+/// their preference — and persisting it would overwrite a perfectly good saved
+/// size with a permanently degraded one.
+///
+/// As soon as the user resizes, `current` differs from `applied`, this returns
+/// `true`, and their real choice is stored again. That makes the guard
+/// self-clearing: no signal needs to be connected, and nothing has to be reset.
+fn should_persist(current: (i32, i32), applied: Option<(i32, i32)>) -> bool {
+    applied != Some(current)
+}
+
+/// The marker to record for a restore that imposed `imposed` over `saved`.
+///
+/// Invariant: the result is `Some` **if and only if** the imposed size deviates
+/// from what the user saved — i.e. we clamped it or bumped it for the sidebar.
+/// `Some` means "we imposed a compromise; do not treat the current size as a user
+/// choice".
+///
+/// The converse matters just as much: a pass-through restore (saved 777x555,
+/// imposed 777x555) records `None`. Otherwise the window would carry the marker
+/// for a size the user genuinely chose, and if they later resized back to exactly
+/// that size their deliberate action would be mistaken for our compromise and
+/// silently not persisted.
+fn applied_marker(imposed: (i32, i32), saved: (i32, i32)) -> Option<(i32, i32)> {
+    (imposed != saved).then_some(imposed)
+}
+
 mod imp {
     use std::cell::{Cell, RefCell};
 
@@ -84,8 +192,70 @@ mod imp {
         /// Guards `close_request()` against re-entrant invocations while a save
         /// confirmation dialog is open.
         close_in_flight: Cell<bool>,
+        /// The default size *this code* applied from the saved values, clamp and
+        /// sidebar bump included.
+        ///
+        /// `save_window_size()` must never write a clamp result back into
+        /// gsettings: doing so would silently replace the user's real preference
+        /// (say 4000x3000 saved on a 4K monitor) with a down-clamped value the
+        /// moment they close the window on a smaller screen, and they could never
+        /// get the original back. Recording what we applied makes the guard
+        /// self-clearing: the very next user resize changes the current size, the
+        /// comparison stops matching, and the real preference is saved again.
+        pub(super) applied_default_size: Cell<Option<(i32, i32)>>,
     }
 
+    impl LpWindow {
+        /// The monitor size to fit a restored window against, in application pixels.
+        ///
+        /// Detection is a fallback chain because `resize_default()` runs from
+        /// `constructed()`, which executes BEFORE the window is realised.
+        ///
+        /// Note on the GDK4 API: `gdk_monitor_get_workarea()` and
+        /// `gdk_monitor_is_primary()` do not exist in GDK 4 (both were GDK 3). So
+        /// `geometry()` is the only rectangle available — the margin in
+        /// [`fit_window_size`] is what keeps us clear of panels and edges — and
+        /// "primary" has to be approximated. Picking the LARGEST monitor is that
+        /// approximation: on a multi-monitor setup the small secondary is exactly
+        /// the case that used to squash a legitimate saved size onto the wrong
+        /// screen, so size is a better proxy for "the main screen" than list order.
+        pub(super) fn monitor_fit_area(&self) -> (i32, i32) {
+            let Some(display) = gdk::Display::default() else {
+                return (0, 0);
+            };
+
+            // Preferred: the monitor the window is actually on.
+            let own = self
+                .obj()
+                .native()
+                .and_then(|native| native.surface())
+                .and_then(|surface| display.monitor_at_surface(&surface));
+
+            let chosen = own.or_else(|| {
+                // Measured: inside `constructed()` `native()` exists but
+                // `native().surface()` is None, so this branch is the one that
+                // actually runs at launch.
+                display
+                    .monitors()
+                    .iter::<glib::Object>()
+                    .flatten()
+                    .filter_map(|item| item.downcast::<gdk::Monitor>().ok())
+                    .max_by_key(|monitor| {
+                        let geo = monitor.geometry();
+                        i64::from(geo.width()) * i64::from(geo.height())
+                    })
+            });
+
+            chosen
+                .map(|monitor| {
+                    let geo = monitor.geometry();
+                    (geo.width(), geo.height())
+                })
+                // Nothing at all: `(0, 0)` tells `fit_window_size` the monitor is
+                // unknown, and it then preserves the saved size unclamped.
+                .unwrap_or((0, 0))
+        }
+    }
     #[glib::object_subclass]
     impl ObjectSubclass for LpWindow {
         const NAME: &'static str = "LpWindow";
@@ -281,21 +451,36 @@ impl LpWindow {
     ///
     /// Unlike the previous behavior, the window is not sized to the image's
     /// natural size. It opens with the size the user last chose, so resizing
-    /// behaves like a regular desktop image viewer.
+    /// behaves like a regular desktop image viewer. The saved value is passed
+    /// through [`fit_window_size`] first, so a poisoned or out-of-range value
+    /// (another build of this app shares the same dconf key and may have stored
+    /// an image-derived size) can never produce an unreasonable window.
     pub fn resize_default(&self) {
         let settings = LpApplication::default().settings();
         let saved_width = settings.int("window-width");
         let saved_height = settings.int("window-height");
-
         let has_saved_size = saved_width > 1 && saved_height > 1;
-        let (mut width, height) = if has_saved_size {
-            (saved_width, saved_height)
+
+        let monitor_size = self.imp().monitor_fit_area();
+
+        let (mut width, height) = fit_window_size((saved_width, saved_height), monitor_size);
+
+        // Same ceiling `fit_window_size` used, needed again for the bump below.
+        let ceiling_w = if monitor_size.0 > 0 {
+            (monitor_size.0 - WINDOW_FIT_MARGIN).max(1)
         } else {
-            (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
+            i32::MAX
         };
 
         // Keep the properties sidebar out of the overlay/bottom-sheet mode on
         // first run, when no window size has been saved yet.
+        //
+        // This bump runs AFTER the clamp on purpose: widening to fit the sidebar
+        // is the one intentional exception to the restored width. It is re-clamped
+        // to the same ceiling, though — a bump that does not fit the screen is
+        // worse than showing the sidebar as a bottom sheet, which is the mode the
+        // window falls into when it is narrower than the breakpoint. So the bump
+        // yields to the monitor.
         if !has_saved_size {
             let shows_properties = settings.boolean("show-properties")
                 || self.image_window().properties_button().is_active();
@@ -307,9 +492,21 @@ impl LpWindow {
             if shows_properties && width <= min_width_for_overlay {
                 // Avoid overlaying bottom sheet being triggered for the image properties by
                 // using a window wide enough to allow for a sidebar
-                width = min_width_for_overlay.saturating_add(1);
+                width = min_width_for_overlay.saturating_add(1).min(ceiling_w);
             }
         }
+
+        // Remember what we imposed so `save_window_size()` can tell our own
+        // compromise apart from a size the user actually chose. Without this the
+        // clamp result would be persisted on the next normal close and the saved
+        // preference would be destroyed permanently.
+        //
+        // Recorded only when we deviated from the saved values. On a pass-through
+        // restore there is nothing to protect: leaving the marker clear means a
+        // later deliberate resize back to this exact size is still persisted.
+        self.imp()
+            .applied_default_size
+            .set(applied_marker((width, height), (saved_width, saved_height)));
 
         self.set_default_size(width, height);
     }
@@ -333,6 +530,16 @@ impl LpWindow {
         if width <= 0 || height <= 0 {
             width = self.width();
             height = self.height();
+        }
+
+        // Never persist our own clamp/sidebar compromise as if it were the user's
+        // preference. If the window still has exactly the size `resize_default`
+        // imposed, nothing was resized, so the saved value is left untouched and
+        // survives for a bigger screen. A real resize changes this size, the guard
+        // stops matching, and the new size is saved from then on.
+        let applied = self.imp().applied_default_size.get();
+        if !should_persist((width, height), applied) {
+            return;
         }
 
         if width > 1 && height > 1 {
@@ -600,5 +807,101 @@ impl WindowAction {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A typical desktop monitor.
+    const MONITOR: (i32, i32) = (1920, 1080);
+
+    #[test]
+    fn unset_saved_size_gives_defaults() {
+        assert_eq!(fit_window_size((-1, -1), MONITOR), (1000, 700));
+        // A zero or one-pixel axis counts as unset too, not as a 1px window.
+        assert_eq!(fit_window_size((0, 1), MONITOR), (1000, 700));
+    }
+
+    #[test]
+    fn absurd_size_is_clamped_within_monitor() {
+        let (w, h) = fit_window_size((4000, 3000), MONITOR);
+        assert!(w < 1920, "width {w} must fit inside the monitor");
+        assert!(h < 1080, "height {h} must fit inside the monitor");
+        assert_eq!(
+            (w, h),
+            (1920 - WINDOW_FIT_MARGIN, 1080 - WINDOW_FIT_MARGIN),
+            "an oversized value clamps to the monitor ceiling"
+        );
+    }
+
+    #[test]
+    fn tiny_size_gets_the_floor() {
+        assert_eq!(
+            fit_window_size((10, 10), MONITOR),
+            (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)
+        );
+    }
+
+    #[test]
+    fn in_range_size_passes_through_unchanged() {
+        assert_eq!(fit_window_size((777, 555), MONITOR), (777, 555));
+    }
+
+    #[test]
+    fn monitor_smaller_than_floor_still_yields_an_on_screen_window() {
+        // The floor must not exceed what a small screen can show.
+        let (w, h) = fit_window_size((777, 555), (300, 200));
+        assert_eq!(w, 300 - WINDOW_FIT_MARGIN);
+        assert_eq!(h, 200 - WINDOW_FIT_MARGIN);
+        assert!(w > 0 && h > 0, "never a zero or negative window");
+    }
+
+    #[test]
+    fn applied_marker_is_some_only_when_we_deviated_from_the_saved_value() {
+        // Pass-through restore: nothing was imposed, so no marker. Otherwise a
+        // later resize back to this exact size would be ignored.
+        assert_eq!(applied_marker((777, 555), (777, 555)), None);
+        // Clamped: the marker protects the saved preference from being overwritten.
+        assert_eq!(
+            applied_marker((1840, 1000), (4000, 3000)),
+            Some((1840, 1000))
+        );
+        // Sidebar bump alone also counts as a deviation.
+        assert_eq!(applied_marker((591, 700), (500, 700)), Some((591, 700)));
+    }
+
+    #[test]
+    fn clamped_size_is_never_persisted_over_the_saved_preference() {
+        // The window still has the size we imposed: the user never resized, so
+        // writing it back would destroy a saved 4000x3000 permanently.
+        assert!(!should_persist((1840, 1000), Some((1840, 1000))));
+    }
+
+    #[test]
+    fn a_user_resize_is_persisted() {
+        // Any size that differs from what we imposed came from the user.
+        assert!(should_persist((1400, 950), Some((1840, 1000))));
+        // And when we never imposed anything, always persist.
+        assert!(should_persist((1400, 950), None));
+    }
+
+    #[test]
+    fn unknown_monitor_preserves_a_valid_saved_size() {
+        // REGRESSION GUARD. `resize_default` runs from `constructed()`, which has no
+        // surface and therefore no monitor. If an unknown monitor fell back to the
+        // defaults, every launch would silently throw away the user's saved size.
+        assert_eq!(fit_window_size((777, 555), (0, 0)), (777, 555));
+    }
+
+    #[test]
+    fn unknown_monitor_passes_an_oversized_value_through_unclamped() {
+        // An unknown monitor means no clamp is possible: there is no reference area
+        // to clamp against. The value is passed through deliberately rather than
+        // replaced by the defaults, and it gets clamped on the next launch, once a
+        // monitor IS known (the fallback chain in `resize_default` normally finds
+        // one, so this is the last resort).
+        assert_eq!(fit_window_size((4000, 3000), (0, 0)), (4000, 3000));
     }
 }

@@ -1322,15 +1322,11 @@ fn apply_action_on_stack(
             ))
         }
         UndoAction::UndoLayerStack(mut prev_stack) => {
-            let Some(mut cur_stack) = stack.clone_stack() else {
-                return Err(Box::new(UndoAction::UndoLayerStack(prev_stack)));
-            };
             let dims_changed =
-                cur_stack.width != prev_stack.width || cur_stack.height != prev_stack.height;
+                stack.width != prev_stack.width || stack.height != prev_stack.height;
             std::mem::swap(stack, &mut prev_stack);
-            std::mem::swap(&mut cur_stack, &mut prev_stack);
             Ok((
-                UndoAction::UndoLayerStack(cur_stack),
+                UndoAction::UndoLayerStack(prev_stack),
                 dims_changed,
                 true,
                 None,
@@ -1378,17 +1374,11 @@ fn apply_action_on_stack(
                 ))
             }
             UndoTransform::StackSnapshot(mut prev_stack) => {
-                let Some(mut cur_stack) = stack.clone_stack() else {
-                    return Err(Box::new(UndoAction::Transform(UndoTransform::StackSnapshot(
-                        prev_stack,
-                    ))));
-                };
                 let dims_changed =
-                    cur_stack.width != prev_stack.width || cur_stack.height != prev_stack.height;
+                    stack.width != prev_stack.width || stack.height != prev_stack.height;
                 std::mem::swap(stack, &mut prev_stack);
-                std::mem::swap(&mut cur_stack, &mut prev_stack);
                 Ok((
-                    UndoAction::Transform(UndoTransform::StackSnapshot(cur_stack)),
+                    UndoAction::Transform(UndoTransform::StackSnapshot(prev_stack)),
                     dims_changed,
                     true,
                     None,

@@ -359,9 +359,9 @@ mod imp {
         #[template_child]
         draw_fill: TemplateChild<gtk::ToggleButton>,
         #[template_child]
-        draw_undo: TemplateChild<gtk::Button>,
+        pub(super) draw_undo: TemplateChild<gtk::Button>,
         #[template_child]
-        draw_redo: TemplateChild<gtk::Button>,
+        pub(super) draw_redo: TemplateChild<gtk::Button>,
         #[template_child]
         draw_copy: TemplateChild<gtk::Button>,
         #[template_child]
@@ -375,9 +375,9 @@ mod imp {
         #[template_child]
         filter_grid: TemplateChild<gtk::FlowBox>,
         #[template_child]
-        tool_select: TemplateChild<gtk::ToggleButton>,
+        pub(super) tool_select: TemplateChild<gtk::ToggleButton>,
         #[template_child]
-        tool_move: TemplateChild<gtk::ToggleButton>,
+        pub(super) tool_move: TemplateChild<gtk::ToggleButton>,
         #[template_child]
         draw_clear: TemplateChild<gtk::Button>,
         #[template_child]
@@ -403,70 +403,70 @@ mod imp {
         #[template_child]
         zoom_in_btn: TemplateChild<gtk::Button>,
         #[template_child]
-        tool_pencil: TemplateChild<gtk::ToggleButton>,
+        pub(super) tool_pencil: TemplateChild<gtk::ToggleButton>,
         #[template_child]
-        tool_brush: TemplateChild<gtk::ToggleButton>,
+        pub(super) tool_brush: TemplateChild<gtk::ToggleButton>,
         #[template_child]
-        tool_eraser: TemplateChild<gtk::ToggleButton>,
+        pub(super) tool_eraser: TemplateChild<gtk::ToggleButton>,
         #[template_child]
-        tool_highlight: TemplateChild<gtk::ToggleButton>,
+        pub(super) tool_highlight: TemplateChild<gtk::ToggleButton>,
         #[template_child]
-        tool_line: TemplateChild<gtk::ToggleButton>,
+        pub(super) tool_line: TemplateChild<gtk::ToggleButton>,
         #[template_child]
-        tool_arrow: TemplateChild<gtk::ToggleButton>,
+        pub(super) tool_arrow: TemplateChild<gtk::ToggleButton>,
         #[template_child]
-        tool_rectangle: TemplateChild<gtk::ToggleButton>,
+        pub(super) tool_rectangle: TemplateChild<gtk::ToggleButton>,
         #[template_child]
-        tool_round_rect: TemplateChild<gtk::ToggleButton>,
+        pub(super) tool_round_rect: TemplateChild<gtk::ToggleButton>,
         #[template_child]
-        tool_ellipse: TemplateChild<gtk::ToggleButton>,
+        pub(super) tool_ellipse: TemplateChild<gtk::ToggleButton>,
         #[template_child]
-        tool_text: TemplateChild<gtk::ToggleButton>,
+        pub(super) tool_text: TemplateChild<gtk::ToggleButton>,
         #[template_child]
-        tool_bucket: TemplateChild<gtk::ToggleButton>,
+        pub(super) tool_bucket: TemplateChild<gtk::ToggleButton>,
         #[template_child]
-        tool_picker: TemplateChild<gtk::ToggleButton>,
+        pub(super) tool_picker: TemplateChild<gtk::ToggleButton>,
         #[template_child]
-        tool_crop: TemplateChild<gtk::ToggleButton>,
+        pub(super) tool_crop: TemplateChild<gtk::ToggleButton>,
         #[template_child]
-        tool_redact: TemplateChild<gtk::ToggleButton>,
+        pub(super) tool_redact: TemplateChild<gtk::ToggleButton>,
         #[template_child]
-        tool_clone: TemplateChild<gtk::ToggleButton>,
+        pub(super) tool_clone: TemplateChild<gtk::ToggleButton>,
         #[template_child]
-        tool_callout: TemplateChild<gtk::ToggleButton>,
+        pub(super) tool_callout: TemplateChild<gtk::ToggleButton>,
 
         #[template_child]
         pub(super) compare_menu_btn: TemplateChild<gtk::MenuButton>,
         #[template_child]
-        compare_none_btn: TemplateChild<gtk::CheckButton>,
+        pub(super) compare_none_btn: TemplateChild<gtk::CheckButton>,
         #[template_child]
         pub(super) compare_vsplit_btn: TemplateChild<gtk::CheckButton>,
         #[template_child]
-        compare_hsplit_btn: TemplateChild<gtk::CheckButton>,
+        pub(super) compare_hsplit_btn: TemplateChild<gtk::CheckButton>,
         #[template_child]
-        compare_hold_btn: TemplateChild<gtk::CheckButton>,
+        pub(super) compare_hold_btn: TemplateChild<gtk::CheckButton>,
 
         #[template_child]
         pub(super) guides_menu_btn: TemplateChild<gtk::MenuButton>,
         #[template_child]
-        guide_none_btn: TemplateChild<gtk::CheckButton>,
+        pub(super) guide_none_btn: TemplateChild<gtk::CheckButton>,
         #[template_child]
-        guide_thirds_btn: TemplateChild<gtk::CheckButton>,
+        pub(super) guide_thirds_btn: TemplateChild<gtk::CheckButton>,
         #[template_child]
         pub(super) guide_golden_btn: TemplateChild<gtk::CheckButton>,
         #[template_child]
-        guide_grid_btn: TemplateChild<gtk::CheckButton>,
+        pub(super) guide_grid_btn: TemplateChild<gtk::CheckButton>,
         #[template_child]
-        guide_cross_btn: TemplateChild<gtk::CheckButton>,
+        pub(super) guide_cross_btn: TemplateChild<gtk::CheckButton>,
         #[template_child]
         guide_grid_spacing_spin: TemplateChild<gtk::SpinButton>,
 
         #[template_child]
-        export_jpeg_quality_scale: TemplateChild<gtk::Scale>,
+        pub(super) export_jpeg_quality_scale: TemplateChild<gtk::Scale>,
         #[template_child]
         export_jpeg_quality_label: TemplateChild<gtk::Label>,
         #[template_child]
-        export_png_compression_scale: TemplateChild<gtk::Scale>,
+        pub(super) export_png_compression_scale: TemplateChild<gtk::Scale>,
         #[template_child]
         export_png_compression_label: TemplateChild<gtk::Label>,
 
@@ -686,7 +686,8 @@ mod imp {
             self.palette_menu_btn.popdown();
             self.compare_menu_btn.popdown();
             self.guides_menu_btn.popdown();
-            *self.studio_panels.borrow_mut() = None;
+            let panels = self.studio_panels.borrow_mut().take();
+            drop(panels);
             if let Some(cancellable) = self.load_cancellable.take() {
                 cancellable.cancel();
             }
@@ -2023,7 +2024,7 @@ mod imp {
                 if let Some(obj) = weak_obj.upgrade() {
                     let imp = obj.imp();
                     if let Some(panels) = imp.studio_panels.borrow().as_ref() {
-                        panels.refresh_layers(&imp.draw_canvas);
+                        panels.schedule_refresh_layers(&obj, &imp.draw_canvas);
                         panels.refresh_dimensions(&imp.draw_canvas);
                         if imp.studio_split_view.shows_sidebar()
                             && imp.studio_stack.visible_child_name().as_deref() == Some("adjust")
@@ -3652,76 +3653,460 @@ pub(crate) mod tests {
         let imp = edit_win.imp();
 
         let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 120, 80).unwrap();
+        {
+            let cr = cairo::Context::new(&surf).unwrap();
+            cr.set_source_rgba(0.25, 0.55, 0.85, 1.0);
+            let _ = cr.paint();
+            cr.set_source_rgba(0.9, 0.35, 0.2, 1.0);
+            cr.rectangle(10.0, 10.0, 60.0, 40.0);
+            let _ = cr.fill();
+        }
         assert!(imp.draw_canvas.load_surface(surf));
         imp.loaded_dimensions.set(imp.draw_canvas.canvas_dimensions());
         imp.update_draw_buttons();
 
-        let ctx = glib::MainContext::default();
-        while ctx.pending() {
-            ctx.iteration(false);
-        }
+        let pump = || {
+            let ctx = glib::MainContext::default();
+            while ctx.pending() {
+                ctx.iteration(false);
+            }
+        };
+        pump();
 
-        // Check tool toggles including Crop, Redact, Clone, Callout
-        for tool in [
-            DrawTool::Crop,
-            DrawTool::Redact,
-            DrawTool::Clone,
-            DrawTool::Callout,
-            DrawTool::Brush,
-            DrawTool::Bucket,
-            DrawTool::Rectangle,
+        // Check all 18 tool toggles directly via widget buttons
+        for tool_btn in [
+            &*imp.tool_select,
+            &*imp.tool_move,
+            &*imp.tool_pencil,
+            &*imp.tool_brush,
+            &*imp.tool_eraser,
+            &*imp.tool_highlight,
+            &*imp.tool_clone,
+            &*imp.tool_line,
+            &*imp.tool_arrow,
+            &*imp.tool_rectangle,
+            &*imp.tool_round_rect,
+            &*imp.tool_ellipse,
+            &*imp.tool_text,
+            &*imp.tool_callout,
+            &*imp.tool_bucket,
+            &*imp.tool_redact,
+            &*imp.tool_picker,
+            &*imp.tool_crop,
         ] {
-            imp.draw_canvas.set_tool(tool);
-            imp.sync_tool_buttons(tool);
-            assert_eq!(imp.draw_canvas.tool(), tool);
+            tool_btn.set_active(true);
+            pump();
         }
+        imp.tool_brush.set_active(true);
+        pump();
 
-        // Check studio sidebar tabs
+        // ---------------------------------------------------------------------
+        // 1. Live Layers Panel Stress Test (rows, vis/lock, blend, opacity, ops)
+        // ---------------------------------------------------------------------
         imp.studio_layers_btn.set_active(true);
         assert!(imp.studio_split_view.shows_sidebar());
         assert_eq!(
             imp.studio_stack.visible_child_name().as_deref(),
             Some("layers")
         );
+        pump();
+
+        let (
+            layers_list,
+            layers_blend_dd,
+            layers_opacity,
+            layers_add,
+            layers_dup,
+            layers_del,
+            layers_up,
+            layers_down,
+            layers_merge,
+            layers_flatten,
+        ) = {
+            let panels_ref = imp.studio_panels.borrow();
+            let lp = panels_ref.as_ref().unwrap().layers_panel();
+            (
+                lp.list_box().clone(),
+                lp.blend_dropdown().clone(),
+                lp.opacity_scale().clone(),
+                lp.add_btn().clone(),
+                lp.dup_btn().clone(),
+                lp.delete_btn().clone(),
+                lp.up_btn().clone(),
+                lp.down_btn().clone(),
+                lp.merge_btn().clone(),
+                lp.flatten_btn().clone(),
+            )
+        };
+
+        layers_add.emit_clicked();
+        pump();
+        layers_add.emit_clicked();
+        pump();
+        layers_dup.emit_clicked();
+        pump();
+        assert_eq!(imp.draw_canvas.layer_count(), 4);
+
+        // Click/select every single row in layers_list (verifies Crash #1 fix)
+        for row_idx in 0..4 {
+            let row = layers_list
+                .row_at_index(row_idx)
+                .expect("layer row should exist");
+            layers_list.select_row(Some(&row));
+            row.activate();
+            pump();
+            assert_eq!(imp.draw_canvas.active_layer_index(), Some(3 - row_idx as usize));
+        }
+
+        // Toggle visibility and lock buttons inside row 0
+        let find_row_toggles = |row: &gtk::ListBoxRow| -> (gtk::ToggleButton, gtk::ToggleButton) {
+            let hbox = row.child().unwrap().downcast::<gtk::Box>().unwrap();
+            let mut toggles = Vec::new();
+            let mut child = hbox.first_child();
+            while let Some(w) = child {
+                if let Ok(tb) = w.clone().downcast::<gtk::ToggleButton>() {
+                    toggles.push(tb);
+                }
+                child = w.next_sibling();
+            }
+            assert_eq!(toggles.len(), 2);
+            (toggles[0].clone(), toggles[1].clone())
+        };
+
+        let first_row = layers_list.row_at_index(0).unwrap();
+        layers_list.select_row(Some(&first_row));
+        pump();
+        let first_row = layers_list.row_at_index(0).unwrap();
+        let (vis_btn, lock_btn) = find_row_toggles(&first_row);
+        vis_btn.emit_clicked();
+        pump();
+        vis_btn.emit_clicked();
+        pump();
+
+        // Lock active layer & exercise commit_active_text fail branch (verifies Crash #2 fix)
+        lock_btn.set_active(true);
+        pump();
+        imp.draw_canvas.begin_text_at(16.0, 16.0);
+        imp.draw_canvas.set_active_text_content("Locked fail branch");
+        assert!(!imp.draw_canvas.commit_active_text());
+        pump();
+
+        let first_row = layers_list.row_at_index(0).unwrap();
+        let (_, lock_btn2) = find_row_toggles(&first_row);
+        lock_btn2.set_active(false);
+        pump();
+        imp.draw_canvas.begin_text_at(16.0, 16.0);
+        imp.draw_canvas.set_active_text_content("Unlocked ok");
+        assert!(imp.draw_canvas.commit_active_text());
+        pump();
+
+        // Blend modes + debounced opacity slider
+        for blend_idx in 0..6u32 {
+            layers_blend_dd.set_selected(blend_idx);
+            pump();
+        }
+        layers_opacity.set_value(55.0);
+        for _ in 0..8 {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            pump();
+        }
+
+        layers_down.emit_clicked();
+        pump();
+        layers_up.emit_clicked();
+        pump();
+        layers_merge.emit_clicked();
+        pump();
+        layers_del.emit_clicked();
+        pump();
+        layers_flatten.emit_clicked();
+        pump();
+        assert_eq!(imp.draw_canvas.layer_count(), 1);
+
+        // ---------------------------------------------------------------------
+        // 2. Live Layout Studio Stress Test (Resize, Frame, All 9 Collage templates)
+        // ---------------------------------------------------------------------
         imp.studio_layout_btn.set_active(true);
         assert_eq!(
             imp.studio_stack.visible_child_name().as_deref(),
             Some("layout")
         );
+        pump();
+
+        let (
+            tab_resize,
+            tab_frame,
+            tab_collage,
+            resize_pct_buttons,
+            resize_lock_btn,
+            resize_apply_btn,
+            frame_anchor_buttons,
+            frame_aspect_dd,
+            frame_pad_scale,
+            frame_radius_scale,
+            frame_shadow_scale,
+            frame_backdrop_dd,
+            frame_solid_color,
+            frame_apply_btn,
+            collage_tmpl_buttons,
+            collage_w_spin,
+            collage_h_spin,
+            collage_gap_scale,
+            collage_margin_scale,
+            collage_radius_scale,
+            collage_fit_dd,
+            collage_backdrop_dd,
+            collage_slots_box,
+            collage_preview_da,
+            collage_apply_btn,
+        ) = {
+            let panels_ref = imp.studio_panels.borrow();
+            let lo = panels_ref.as_ref().unwrap().layout_panel();
+            (
+                lo.tab_resize().clone(),
+                lo.tab_frame().clone(),
+                lo.tab_collage().clone(),
+                lo.resize_pct_buttons().to_vec(),
+                lo.resize_lock_btn().clone(),
+                lo.resize_apply_btn().clone(),
+                lo.frame_anchor_buttons().to_vec(),
+                lo.frame_aspect_dd().clone(),
+                lo.frame_pad_scale().clone(),
+                lo.frame_radius_scale().clone(),
+                lo.frame_shadow_scale().clone(),
+                lo.frame_backdrop_dd().clone(),
+                lo.frame_solid_color().clone(),
+                lo.frame_apply_btn().clone(),
+                lo.collage_tmpl_buttons().to_vec(),
+                lo.collage_w_spin().clone(),
+                lo.collage_h_spin().clone(),
+                lo.collage_gap_scale().clone(),
+                lo.collage_margin_scale().clone(),
+                lo.collage_radius_scale().clone(),
+                lo.collage_fit_dd().clone(),
+                lo.collage_backdrop_dd().clone(),
+                lo.collage_slots_box().clone(),
+                lo.collage_preview_da().clone(),
+                lo.collage_apply_btn().clone(),
+            )
+        };
+
+        // Resize controls
+        tab_resize.set_active(true);
+        pump();
+        for pct_btn in &resize_pct_buttons {
+            pct_btn.emit_clicked();
+            pump();
+        }
+        resize_lock_btn.emit_clicked();
+        pump();
+        resize_lock_btn.emit_clicked();
+        pump();
+        resize_pct_buttons[0].emit_clicked(); // 50% -> 60x40
+        pump();
+        resize_apply_btn.emit_clicked();
+        pump();
+        assert_eq!(imp.draw_canvas.canvas_dimensions(), Some((60, 40)));
+        imp.draw_undo.emit_clicked();
+        pump();
+        assert_eq!(imp.draw_canvas.canvas_dimensions(), Some((120, 80)));
+
+        // Frame controls: all 9 anchors, all aspects, all backdrops
+        tab_frame.set_active(true);
+        pump();
+        for anchor_btn in &frame_anchor_buttons {
+            anchor_btn.set_active(true);
+            pump();
+            assert_eq!(anchor_btn.label().as_deref(), Some("●"));
+        }
+        for aspect_idx in 0..6u32 {
+            frame_aspect_dd.set_selected(aspect_idx);
+            pump();
+        }
+        for bd_idx in 0..5u32 {
+            frame_backdrop_dd.set_selected(bd_idx);
+            pump();
+        }
+        frame_backdrop_dd.set_selected(3);
+        pump();
+        assert!(frame_solid_color.is_visible());
+        frame_backdrop_dd.set_selected(4); // BlurredPhoto
+        pump();
+        frame_pad_scale.set_value(20.0);
+        frame_radius_scale.set_value(12.0);
+        frame_shadow_scale.set_value(8.0);
+        pump();
+        frame_apply_btn.emit_clicked();
+        pump();
+        imp.draw_undo.emit_clicked();
+        pump();
+        assert_eq!(imp.draw_canvas.canvas_dimensions(), Some((120, 80)));
+
+        // Collage controls: toggle ALL 9 templates forward & backward
+        tab_collage.set_active(true);
+        pump();
+        collage_w_spin.set_value(256.0);
+        collage_h_spin.set_value(256.0);
+        pump();
+        for (_, tmpl_btn) in &collage_tmpl_buttons {
+            tmpl_btn.set_active(true);
+            collage_preview_da.queue_draw();
+            pump();
+        }
+        for (_, tmpl_btn) in collage_tmpl_buttons.iter().rev() {
+            tmpl_btn.set_active(true);
+            collage_preview_da.queue_draw();
+            pump();
+        }
+        // Grid2x2 (index 3) + populate slots via buttons
+        collage_tmpl_buttons[3].1.set_active(true);
+        pump();
+        let slot_buttons_at = |slot_idx: usize| -> Vec<gtk::Button> {
+            let mut row = collage_slots_box.first_child();
+            for _ in 0..slot_idx {
+                row = row.and_then(|w| w.next_sibling());
+            }
+            let hbox = row.unwrap().downcast::<gtk::Box>().unwrap();
+            let mut btns = Vec::new();
+            let mut c = hbox.first_child();
+            while let Some(w) = c {
+                if let Ok(b) = w.clone().downcast::<gtk::Button>() {
+                    btns.push(b);
+                }
+                c = w.next_sibling();
+            }
+            btns
+        };
+        let s0_btns = slot_buttons_at(0);
+        let s1_btns = slot_buttons_at(1);
+        s0_btns[0].emit_clicked(); // Canvas -> slot 0
+        pump();
+        s1_btns[0].emit_clicked(); // Canvas -> slot 1
+        pump();
+        s0_btns[3].emit_clicked(); // Swap 0<->1
+        pump();
+        s0_btns[4].emit_clicked(); // Clear 0
+        pump();
+        s0_btns[0].emit_clicked(); // Canvas -> slot 0 again
+        pump();
+
+        for fit_idx in 0..2u32 {
+            collage_fit_dd.set_selected(fit_idx);
+            pump();
+        }
+        for bd_idx in 0..5u32 {
+            collage_backdrop_dd.set_selected(bd_idx);
+            pump();
+        }
+        collage_gap_scale.set_value(12.0);
+        collage_margin_scale.set_value(16.0);
+        collage_radius_scale.set_value(10.0);
+        pump();
+        collage_apply_btn.emit_clicked();
+        pump();
+        assert_eq!(imp.draw_canvas.canvas_dimensions(), Some((256, 256)));
+        imp.draw_undo.emit_clicked();
+        pump();
+        assert_eq!(imp.draw_canvas.canvas_dimensions(), Some((120, 80)));
+
+        // ---------------------------------------------------------------------
+        // 3. Live Adjustments Panel Stress Test
+        // ---------------------------------------------------------------------
         imp.studio_adjust_btn.set_active(true);
         assert_eq!(
             imp.studio_stack.visible_child_name().as_deref(),
             Some("adjust")
         );
+        pump();
+
+        let (adj_presets, adj_sliders, adj_auto, adj_reset, adj_apply) = {
+            let panels_ref = imp.studio_panels.borrow();
+            let ap = panels_ref.as_ref().unwrap().adjust_panel();
+            (
+                ap.preset_buttons().to_vec(),
+                ap.sliders().to_vec(),
+                ap.auto_btn().clone(),
+                ap.reset_btn().clone(),
+                ap.apply_btn().clone(),
+            )
+        };
+
+        for (_, p_btn) in &adj_presets {
+            p_btn.set_active(true);
+            pump();
+        }
+        for (sc, _) in &adj_sliders {
+            sc.set_value(0.15);
+            pump();
+        }
+        adj_auto.emit_clicked();
+        pump();
+        adj_reset.emit_clicked();
+        pump();
+        adj_presets[2].1.set_active(true);
+        pump();
+        adj_apply.emit_clicked();
+        pump();
+        imp.draw_undo.emit_clicked();
+        pump();
+        imp.draw_redo.emit_clicked();
+        pump();
+
         imp.studio_sidebar_toggle.set_active(false);
         assert!(!imp.studio_split_view.shows_sidebar());
+        pump();
 
-        // Check Compare & Guides
-        imp.compare_vsplit_btn.set_active(true);
-        assert_eq!(imp.draw_canvas.compare_mode(), CompareMode::VerticalSplit);
-        imp.guide_golden_btn.set_active(true);
-        assert_eq!(imp.draw_canvas.guide_overlay(), GuideOverlay::GoldenRatio);
+        // ---------------------------------------------------------------------
+        // 4. Compare (with mismatched dimensions), Guides, Popovers, Export, Dispose
+        // ---------------------------------------------------------------------
+        assert!(imp.draw_canvas.resize_image(90, 60).is_ok());
+        pump();
+        for cmp_btn in [
+            &*imp.compare_vsplit_btn,
+            &*imp.compare_hsplit_btn,
+            &*imp.compare_hold_btn,
+            &*imp.compare_none_btn,
+        ] {
+            cmp_btn.set_active(true);
+            pump();
+        }
+        for guide_btn in [
+            &*imp.guide_thirds_btn,
+            &*imp.guide_golden_btn,
+            &*imp.guide_grid_btn,
+            &*imp.guide_cross_btn,
+            &*imp.guide_none_btn,
+        ] {
+            guide_btn.set_active(true);
+            pump();
+        }
+
+        for menu_btn in [
+            &*imp.draw_filters,
+            &*imp.palette_menu_btn,
+            &*imp.compare_menu_btn,
+            &*imp.guides_menu_btn,
+            &*imp.save,
+        ] {
+            menu_btn.popup();
+            pump();
+            menu_btn.popdown();
+            pump();
+        }
+
+        imp.export_jpeg_quality_scale.set_value(82.0);
+        imp.export_png_compression_scale.set_value(4.0);
+        pump();
 
         // Check DPI swap helper on 90°/270° rotation
-        assert!(!imp.is_canvas_rotated_90_270(120, 80));
+        assert!(!imp.is_canvas_rotated_90_270(90, 60));
         imp.record_quarter_turn(true);
-        assert!(imp.is_canvas_rotated_90_270(80, 120));
+        assert!(imp.is_canvas_rotated_90_270(60, 90));
         imp.record_quarter_turn(true);
-        assert!(!imp.is_canvas_rotated_90_270(120, 80));
+        assert!(!imp.is_canvas_rotated_90_270(90, 60));
 
-        // Check Layers & Resize via canvas APIs while panels are wired
-        assert!(imp.draw_canvas.add_empty_layer(Some("Overlay".to_string())));
-        assert_eq!(imp.draw_canvas.layer_count(), 2);
-        assert!(imp.draw_canvas.flatten_layers());
-        assert_eq!(imp.draw_canvas.layer_count(), 1);
-        assert!(imp.draw_canvas.resize_image(60, 40).is_ok());
-
-        while ctx.pending() {
-            ctx.iteration(false);
-        }
         gtk_win.close();
-        while ctx.pending() {
-            ctx.iteration(false);
-        }
+        gtk_win.destroy();
+        pump();
     }
 }

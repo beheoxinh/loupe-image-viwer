@@ -660,14 +660,15 @@ mod imp {
                         let mut orig_slot = self.original_surface.borrow_mut();
                         let mut orig_cache = self.original_cache.borrow_mut();
                         if let Some(orig) = orig_slot.as_mut() {
-                            render_tiled_surface(
+                            render_original_surface_for_compare(
                                 snapshot,
                                 &mut orig_cache,
                                 orig,
-                                scale,
-                                offset_x,
-                                offset_y,
-                                vis_img,
+                                (width, height),
+                                (disp_width, disp_height),
+                                (scale, offset_x, offset_y),
+                                &image_rect,
+                                &visible_widget,
                                 filter,
                             );
                         }
@@ -685,14 +686,15 @@ mod imp {
                             let mut orig_slot = self.original_surface.borrow_mut();
                             let mut orig_cache = self.original_cache.borrow_mut();
                             if let Some(orig) = orig_slot.as_mut() {
-                                render_tiled_surface(
+                                render_original_surface_for_compare(
                                     snapshot,
                                     &mut orig_cache,
                                     orig,
-                                    scale,
-                                    offset_x,
-                                    offset_y,
-                                    vis_img,
+                                    (width, height),
+                                    (disp_width, disp_height),
+                                    (scale, offset_x, offset_y),
+                                    &image_rect,
+                                    &clip,
                                     filter,
                                 );
                             }
@@ -743,14 +745,15 @@ mod imp {
                             let mut orig_slot = self.original_surface.borrow_mut();
                             let mut orig_cache = self.original_cache.borrow_mut();
                             if let Some(orig) = orig_slot.as_mut() {
-                                render_tiled_surface(
+                                render_original_surface_for_compare(
                                     snapshot,
                                     &mut orig_cache,
                                     orig,
-                                    scale,
-                                    offset_x,
-                                    offset_y,
-                                    vis_img,
+                                    (width, height),
+                                    (disp_width, disp_height),
+                                    (scale, offset_x, offset_y),
+                                    &image_rect,
+                                    &clip,
                                     filter,
                                 );
                             }
@@ -852,6 +855,77 @@ mod imp {
             self.parent_realize();
             self.obj().set_cursor_from_name(Some("crosshair"));
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_original_surface_for_compare(
+        snapshot: &gtk::Snapshot,
+        cache: &mut TiledDisplayCache,
+        orig: &mut cairo::ImageSurface,
+        (cur_w, cur_h): (i32, i32),
+        (disp_width, disp_height): (f64, f64),
+        (scale, offset_x, offset_y): (f64, f64, f64),
+        image_rect: &graphene::Rect,
+        clip_widget: &graphene::Rect,
+        filter: gsk::ScalingFilter,
+    ) {
+        let orig_w = orig.width();
+        let orig_h = orig.height();
+        if orig_w < 1 || orig_h < 1 {
+            return;
+        }
+        if orig_w == cur_w && orig_h == cur_h {
+            let vis_img = (
+                (clip_widget.x() as f64 - offset_x) / scale,
+                (clip_widget.y() as f64 - offset_y) / scale,
+                ((clip_widget.x() + clip_widget.width()) as f64 - offset_x) / scale,
+                ((clip_widget.y() + clip_widget.height()) as f64 - offset_y) / scale,
+            );
+            render_tiled_surface(
+                snapshot,
+                cache,
+                orig,
+                scale,
+                offset_x,
+                offset_y,
+                vis_img,
+                filter,
+            );
+            return;
+        }
+
+        let orig_wf = orig_w as f64;
+        let orig_hf = orig_h as f64;
+        let orig_scale = (disp_width / orig_wf)
+            .min(disp_height / orig_hf)
+            .max(1e-6);
+        let orig_ox = offset_x + (disp_width - orig_wf * orig_scale) * 0.5;
+        let orig_oy = offset_y + (disp_height - orig_hf * orig_scale) * 0.5;
+        let orig_vis_img = (
+            ((clip_widget.x() as f64 - orig_ox) / orig_scale).clamp(0.0, orig_wf),
+            ((clip_widget.y() as f64 - orig_oy) / orig_scale).clamp(0.0, orig_hf),
+            (((clip_widget.x() + clip_widget.width()) as f64 - orig_ox) / orig_scale)
+                .clamp(0.0, orig_wf),
+            (((clip_widget.y() + clip_widget.height()) as f64 - orig_oy) / orig_scale)
+                .clamp(0.0, orig_hf),
+        );
+        let orig_filter = if orig_scale >= 2.0 {
+            gsk::ScalingFilter::Nearest
+        } else {
+            gsk::ScalingFilter::Linear
+        };
+        snapshot.push_clip(image_rect);
+        render_tiled_surface(
+            snapshot,
+            cache,
+            orig,
+            orig_scale,
+            orig_ox,
+            orig_oy,
+            orig_vis_img,
+            orig_filter,
+        );
+        snapshot.pop();
     }
 }
 
@@ -1559,40 +1633,35 @@ impl LpDrawCanvas {
             return false;
         }
 
-        {
+        let painted = {
             let mut slot = imp.layers.borrow_mut();
-            let Some(stack) = slot.as_mut() else {
-                imp.history.borrow_mut().discard_last();
-                self.queue_draw();
-                self.emit_by_name::<()>("text-editing-changed", &[&false]);
-                return false;
-            };
-            let Some(layer) = stack.active_layer_mut() else {
-                imp.history.borrow_mut().discard_last();
-                self.queue_draw();
-                self.emit_by_name::<()>("text-editing-changed", &[&false]);
-                return false;
-            };
-            let ox = layer.offset_x as f64;
-            let oy = layer.offset_y as f64;
-            let Ok(cr) = cairo::Context::new(&layer.surface) else {
-                imp.history.borrow_mut().discard_last();
-                self.queue_draw();
-                self.emit_by_name::<()>("text-editing-changed", &[&false]);
-                return false;
-            };
+            if let Some(stack) = slot.as_mut()
+                && let Some(layer) = stack.active_layer_mut()
+                && let Ok(cr) = cairo::Context::new(&layer.surface)
+            {
+                let ox = layer.offset_x as f64;
+                let oy = layer.offset_y as f64;
+                cr.translate(-ox, -oy);
+                if let Some(sel) = *imp.selection.borrow() {
+                    let (sx0, sy0, sx1, sy1) = normalized_selection(sel);
+                    cr.rectangle(sx0, sy0, sx1 - sx0, sy1 - sy0);
+                    cr.clip();
+                }
 
-            cr.translate(-ox, -oy);
-            if let Some(sel) = *imp.selection.borrow() {
-                let (sx0, sy0, sx1, sy1) = normalized_selection(sel);
-                cr.rectangle(sx0, sy0, sx1 - sx0, sy1 - sy0);
-                cr.clip();
+                let text_color = *imp.color.borrow();
+                render_text_box(&cr, &layout, &state, text_color, 1.0);
+                drop(cr);
+                layer.surface.flush();
+                true
+            } else {
+                false
             }
-
-            let text_color = *imp.color.borrow();
-            render_text_box(&cr, &layout, &state, text_color, 1.0);
-            drop(cr);
-            layer.surface.flush();
+        };
+        if !painted {
+            imp.history.borrow_mut().discard_last();
+            self.queue_draw();
+            self.emit_by_name::<()>("text-editing-changed", &[&false]);
+            return false;
         }
 
         imp.invalidate_display_dirty(dirty);
@@ -4707,7 +4776,8 @@ impl imp::LpDrawCanvas {
             self.obj().grab_focus();
         }
         let tool = self.tool.get();
-        if let Some(at) = self.active_text.borrow().as_ref().cloned()
+        let active_text = self.active_text.borrow().clone();
+        if let Some(at) = active_text
             && let Some((scale, ox, oy)) = self.fit()
         {
             let raw_ix = (x - ox) / scale;
@@ -5215,12 +5285,15 @@ impl imp::LpDrawCanvas {
                     }
                 }
             } else if self.stroke_tiles.borrow().is_some() {
-                if let Some(step) = self.smooth_stroke.borrow_mut().push_point(point.0, point.1) {
+                let step = self.smooth_stroke.borrow_mut().push_point(point.0, point.1);
+                if let Some(step) = step {
                     self.draw_tile_smooth_step(stroke.tool, &step);
                 }
-            } else if let Some(step) = self.smooth_stroke.borrow_mut().push_point(point.0, point.1)
-            {
-                self.apply_eraser_smooth_step(&step);
+            } else {
+                let step = self.smooth_stroke.borrow_mut().push_point(point.0, point.1);
+                if let Some(step) = step {
+                    self.apply_eraser_smooth_step(&step);
+                }
             }
             stroke.last_image = point;
             stroke.moved = true;

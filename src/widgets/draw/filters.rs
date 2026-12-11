@@ -191,6 +191,7 @@ impl Histogram {
     /// unpremultiplied before binning. `max_bin` is guaranteed `>= 1` whenever at least
     /// one visible pixel exists.
     pub fn from_surface(surface: &cairo::ImageSurface) -> Self {
+        surface.flush();
         let w = surface.width();
         let h = surface.height();
         if w <= 0 || h <= 0 {
@@ -1668,6 +1669,8 @@ pub fn apply_adjustments_to_surface(
     dst: &mut cairo::ImageSurface,
     adj: &Adjustments,
 ) {
+    src.flush();
+    dst.flush();
     let w = src.width();
     let h = src.height();
     if w <= 0 || h <= 0 || dst.width() != w || dst.height() != h {
@@ -1845,6 +1848,7 @@ pub fn create_proxy_surface(
     src: &cairo::ImageSurface,
     max_dim: i32,
 ) -> Option<cairo::ImageSurface> {
+    src.flush();
     let w = src.width();
     let h = src.height();
     if w <= 0 || h <= 0 {
@@ -2079,6 +2083,7 @@ pub fn preset_adjustments(preset: FilterPreset) -> Adjustments {
 /// `contrast`, `highlights`, `shadows`, and gentle `vibrance` adjustments.
 #[allow(dead_code)]
 pub fn auto_enhance_adjustments(surface: &cairo::ImageSurface) -> Adjustments {
+    surface.flush();
     let w = surface.width();
     let h = surface.height();
     if w <= 0 || h <= 0 {

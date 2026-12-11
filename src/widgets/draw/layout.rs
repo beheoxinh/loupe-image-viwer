@@ -1401,11 +1401,19 @@ pub fn apply_straighten_and_crop(
         None => (0, 0, src_w, src_h),
     };
 
+    let out_w_u = out_w as usize;
+    let out_h_u = out_h as usize;
+    let out_row_bytes = out_w_u
+        .checked_mul(4)
+        .ok_or_else(|| anyhow::anyhow!("Output row size overflow"))?;
+    let out_total_bytes = out_row_bytes
+        .checked_mul(out_h_u)
+        .ok_or_else(|| anyhow::anyhow!("Output buffer size overflow"))?;
+
     if clamped_deg.abs() < 1e-6 && rx >= 0 && ry >= 0 && rx + out_w <= src_w && ry + out_h <= src_h {
-        let mut out = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
+        let mut out = vec![0u8; out_total_bytes];
         let src_row_bytes = (src_w as usize) * 4;
-        let out_row_bytes = (out_w as usize) * 4;
-        for row in 0..out_h as usize {
+        for row in 0..out_h_u {
             let s_off = (ry as usize + row) * src_row_bytes + (rx as usize) * 4;
             let d_off = row * out_row_bytes;
             out[d_off..d_off + out_row_bytes]
@@ -1418,10 +1426,7 @@ pub fn apply_straighten_and_crop(
     let (sin_a, cos_a) = theta.sin_cos();
     let cx = src_w as f64 * 0.5;
     let cy = src_h as f64 * 0.5;
-    let out_w_u = out_w as usize;
-    let out_h_u = out_h as usize;
-    let out_row_bytes = out_w_u * 4;
-    let mut out = vec![0u8; out_row_bytes * out_h_u];
+    let mut out = vec![0u8; out_total_bytes];
 
     let render_rows = |y_start: usize, chunk: &mut [u8]| {
         for (local_y, row_buf) in chunk.chunks_exact_mut(out_row_bytes).enumerate() {
@@ -1564,7 +1569,20 @@ pub fn resize_image_lanczos3(
         v_acc_off += len;
     }
 
-    let mut temp = vec![0.0_f32; dw * sh * 4];
+    let temp_pixels = dw
+        .checked_mul(sh)
+        .ok_or_else(|| anyhow::anyhow!("Resize intermediate dimensions overflow"))?;
+    if temp_pixels > 128_000_000 {
+        anyhow::bail!("Resize intermediate dimensions too large ({dw}x{sh})");
+    }
+    let temp_floats = temp_pixels
+        .checked_mul(4)
+        .ok_or_else(|| anyhow::anyhow!("Resize intermediate buffer overflow"))?;
+    let out_bytes = dw
+        .checked_mul(dh)
+        .and_then(|p| p.checked_mul(4))
+        .ok_or_else(|| anyhow::anyhow!("Resize output buffer overflow"))?;
+    let mut temp = vec![0.0_f32; temp_floats];
     let horiz_row_pass = |y_start: usize, chunk: &mut [f32]| {
         let out_row_floats = dw * 4;
         for (local_y, dst_row) in chunk.chunks_exact_mut(out_row_floats).enumerate() {
@@ -1631,7 +1649,7 @@ pub fn resize_image_lanczos3(
         horiz_row_pass(0, &mut temp);
     }
 
-    let mut out = vec![0u8; dw * dh * 4];
+    let mut out = vec![0u8; out_bytes];
     let temp_stride = dw * 4;
     let out_row_bytes = dw * 4;
 
@@ -1719,10 +1737,13 @@ fn append_rounded_rect(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, radi
 
 /// Fast 3-pass separable box blur on tightly packed premultiplied BGRA bytes.
 fn box_blur_3pass_bgra(buf: &mut [u8], w: usize, h: usize, radius: usize) {
-    if radius == 0 || w == 0 || h == 0 || buf.len() < w * h * 4 {
+    let Some(total_bytes) = w.checked_mul(h).and_then(|p| p.checked_mul(4)) else {
+        return;
+    };
+    if radius == 0 || w == 0 || h == 0 || buf.len() < total_bytes {
         return;
     }
-    let mut tmp = vec![0u8; w * h * 4];
+    let mut tmp = vec![0u8; total_bytes];
     let window = (radius * 2 + 1) as u32;
     let half = window / 2;
     let max_x = w - 1;

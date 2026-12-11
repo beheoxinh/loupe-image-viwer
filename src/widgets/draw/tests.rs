@@ -2154,12 +2154,33 @@ fn run_live_gtk4_widgets_fatal_warnings_clean() {
     edit_host.destroy();
     flush_gtk_events();
 
-    // 4. LpImageWindow construction & presentation.
+    // 4. PreferencesGroup markup safety + LpImageWindow sort actions.
+    let prefs_group = adw::PreferencesGroup::new();
+    prefs_group.set_title(&glib::markup_escape_text(&gettextrs::gettext(
+        "Viewer & Shortcuts",
+    )));
+    assert!(!prefs_group.title().is_empty());
+
     let img_window = glib::Object::new::<crate::widgets::LpImageWindow>();
     let host = gtk::Window::new();
     host.set_default_size(800, 600);
     host.set_child(Some(&img_window));
     host.present();
+    flush_gtk_events();
+    for mode in ["name", "modified", "size", "type"] {
+        assert!(
+            gtk::prelude::WidgetExt::activate_action(
+                &img_window,
+                "win.sort-order",
+                Some(&mode.to_variant()),
+            )
+            .is_ok()
+        );
+        flush_gtk_events();
+    }
+    assert!(
+        gtk::prelude::WidgetExt::activate_action(&img_window, "win.sort-descending", None).is_ok()
+    );
     flush_gtk_events();
     host.close();
     host.destroy();

@@ -323,7 +323,7 @@ fn make_section_card(title: &str) -> gtk::Box {
     card
 }
 
-struct AdjustmentsPanel {
+pub(super) struct AdjustmentsPanel {
     root: gtk::ScrolledWindow,
     histogram: Rc<RefCell<Histogram>>,
     hist_da: gtk::DrawingArea,
@@ -741,7 +741,7 @@ impl AdjustmentsPanel {
     }
 }
 
-struct LayersPanel {
+pub(super) struct LayersPanel {
     root: gtk::Box,
     list_box: gtk::ListBox,
     row_layer_indices: Rc<RefCell<Vec<usize>>>,
@@ -749,6 +749,7 @@ struct LayersPanel {
     opacity_scale: gtk::Scale,
     opacity_label: gtk::Label,
     opacity_timeout: Rc<RefCell<Option<glib::SourceId>>>,
+    refresh_source: Rc<RefCell<Option<glib::SourceId>>>,
     add_btn: gtk::Button,
     dup_btn: gtk::Button,
     paste_btn: gtk::Button,
@@ -765,6 +766,9 @@ struct LayersPanel {
 impl Drop for LayersPanel {
     fn drop(&mut self) {
         if let Some(id) = self.opacity_timeout.borrow_mut().take() {
+            id.remove();
+        }
+        if let Some(id) = self.refresh_source.borrow_mut().take() {
             id.remove();
         }
     }
@@ -935,6 +939,7 @@ impl LayersPanel {
         let syncing = Rc::new(Cell::new(false));
         let row_layer_indices = Rc::new(RefCell::new(Vec::new()));
         let opacity_timeout = Rc::new(RefCell::new(None));
+        let refresh_source = Rc::new(RefCell::new(None));
 
         let panel = Self {
             root,
@@ -944,6 +949,7 @@ impl LayersPanel {
             opacity_scale,
             opacity_label,
             opacity_timeout,
+            refresh_source,
             add_btn,
             dup_btn,
             paste_btn,
@@ -981,9 +987,11 @@ impl LayersPanel {
                     return;
                 };
                 let row_idx = row.index();
-                if row_idx >= 0
-                    && let Some(&layer_idx) = indices.borrow().get(row_idx as usize)
-                {
+                // Copy layer index and drop the Ref before select_layer emits "layers-changed".
+                let layer_idx = (row_idx >= 0)
+                    .then(|| indices.borrow().get(row_idx as usize).copied())
+                    .flatten();
+                if let Some(layer_idx) = layer_idx {
                     canvas_c.select_layer(layer_idx);
                 }
             });
@@ -1021,12 +1029,14 @@ impl LayersPanel {
                     id.remove();
                 }
                 let slot_c = Rc::clone(&timeout_slot);
-                let canvas_inner = canvas_c.clone();
+                let weak_canvas = canvas_c.downgrade();
                 let source_id = glib::timeout_add_local_once(
                     std::time::Duration::from_millis(120),
                     move || {
                         *slot_c.borrow_mut() = None;
-                        if let Some(idx) = canvas_inner.active_layer_index() {
+                        if let Some(canvas_inner) = weak_canvas.upgrade()
+                            && let Some(idx) = canvas_inner.active_layer_index()
+                        {
                             canvas_inner.set_layer_opacity(idx, pct / 100.0);
                         }
                     },
@@ -1164,7 +1174,30 @@ impl LayersPanel {
         }
     }
 
+    fn schedule_refresh(&self, window: &super::LpEditWindow, canvas: &LpDrawCanvas) {
+        if self.refresh_source.borrow().is_some() {
+            return;
+        }
+        let slot = Rc::clone(&self.refresh_source);
+        let source_id = glib::idle_add_local_once(glib::clone!(
+            #[weak]
+            window,
+            #[weak]
+            canvas,
+            move || {
+                *slot.borrow_mut() = None;
+                if let Some(panels) = window.imp().studio_panels.borrow().as_ref() {
+                    panels.refresh_layers(&canvas);
+                }
+            }
+        ));
+        *self.refresh_source.borrow_mut() = Some(source_id);
+    }
+
     fn refresh(&self, canvas: &LpDrawCanvas) {
+        if let Some(id) = self.refresh_source.borrow_mut().take() {
+            id.remove();
+        }
         self.syncing.set(true);
         while let Some(child) = self.list_box.first_child() {
             self.list_box.remove(&child);
@@ -1262,7 +1295,11 @@ impl LayersPanel {
                 .build();
             vis_btn.add_css_class("flat");
             let canvas_v = canvas.clone();
+            let syncing_v = Rc::clone(&self.syncing);
             vis_btn.connect_toggled(move |b| {
+                if syncing_v.get() {
+                    return;
+                }
                 canvas_v.set_layer_visible(idx, b.is_active());
             });
             row_box.append(&vis_btn);
@@ -1279,7 +1316,11 @@ impl LayersPanel {
                 .build();
             lock_btn.add_css_class("flat");
             let canvas_l = canvas.clone();
+            let syncing_l = Rc::clone(&self.syncing);
             lock_btn.connect_toggled(move |b| {
+                if syncing_l.get() {
+                    return;
+                }
                 canvas_l.set_layer_locked(idx, b.is_active());
             });
             row_box.append(&lock_btn);
@@ -1302,7 +1343,9 @@ impl LayersPanel {
                 .unwrap_or(0) as u32;
             self.blend_dropdown.set_selected(blend_pos);
             let op_pct = (active.opacity * 100.0).round().clamp(0.0, 100.0);
-            self.opacity_scale.set_value(op_pct);
+            if (self.opacity_scale.value() - op_pct).abs() > 0.5 {
+                self.opacity_scale.set_value(op_pct);
+            }
             self.opacity_label.set_label(&format!("{op_pct:.0}%"));
             self.blend_dropdown.set_sensitive(true);
             self.opacity_scale.set_sensitive(true);
@@ -1379,16 +1422,26 @@ const COLLAGE_BACKDROPS: [(&str, BackdropChoice); 5] = [
     ("Blurred Photo", BackdropChoice::BlurredPhoto),
 ];
 
-struct LayoutPanel {
+pub(super) struct LayoutPanel {
     root: gtk::Box,
+    #[cfg(test)]
+    tab_resize: gtk::ToggleButton,
+    #[cfg(test)]
+    tab_frame: gtk::ToggleButton,
+    #[cfg(test)]
+    tab_collage: gtk::ToggleButton,
     // Resize
     resize_w_spin: gtk::SpinButton,
     resize_h_spin: gtk::SpinButton,
     resize_lock_btn: gtk::ToggleButton,
+    #[cfg(test)]
+    resize_pct_buttons: Vec<gtk::Button>,
     resize_apply_btn: gtk::Button,
     resize_syncing: Rc<Cell<bool>>,
     // Frame
     frame_anchor: Rc<Cell<Anchor9>>,
+    #[cfg(test)]
+    frame_anchor_buttons: Vec<gtk::ToggleButton>,
     frame_aspect_dd: gtk::DropDown,
     frame_pad_scale: gtk::Scale,
     frame_radius_scale: gtk::Scale,
@@ -1398,6 +1451,8 @@ struct LayoutPanel {
     frame_apply_btn: gtk::Button,
     // Collage
     collage_template: Rc<Cell<LayoutTemplate>>,
+    #[cfg(test)]
+    collage_tmpl_buttons: Vec<(LayoutTemplate, gtk::ToggleButton)>,
     collage_w_spin: gtk::SpinButton,
     collage_h_spin: gtk::SpinButton,
     collage_gap_scale: gtk::Scale,
@@ -1408,6 +1463,7 @@ struct LayoutPanel {
     collage_solid_color: gtk::ColorDialogButton,
     collage_preview_da: gtk::DrawingArea,
     collage_slots: Rc<RefCell<Vec<Option<cairo::ImageSurface>>>>,
+    collage_slots_gen: Rc<Cell<u64>>,
     collage_slots_box: gtk::Box,
     collage_apply_btn: gtk::Button,
 }
@@ -1452,6 +1508,8 @@ impl LayoutPanel {
         let sub_stack = gtk::Stack::builder()
             .vexpand(true)
             .hexpand(true)
+            .vhomogeneous(false)
+            .hhomogeneous(false)
             .transition_type(gtk::StackTransitionType::Crossfade)
             .build();
 
@@ -1516,6 +1574,8 @@ impl LayoutPanel {
             .homogeneous(true)
             .build();
         let resize_syncing = Rc::new(Cell::new(false));
+        #[cfg(test)]
+        let mut resize_pct_buttons = Vec::with_capacity(4);
         for pct in [50, 75, 150, 200] {
             let btn = gtk::Button::builder().label(format!("{pct}%")).build();
             let canvas_c = canvas.clone();
@@ -1531,6 +1591,8 @@ impl LayoutPanel {
                 h_spin.set_value(((ch as f64 * pct as f64) / 100.0).round().clamp(1.0, 32_767.0));
                 sync_c.set(false);
             });
+            #[cfg(test)]
+            resize_pct_buttons.push(btn.clone());
             pct_row.append(&btn);
         }
         resize_card.append(&pct_row);
@@ -1571,6 +1633,8 @@ impl LayoutPanel {
             .build();
         let frame_anchor = Rc::new(Cell::new(Anchor9::Center));
         let mut anchor_head: Option<gtk::ToggleButton> = None;
+        #[cfg(test)]
+        let mut frame_anchor_buttons = Vec::with_capacity(ANCHOR_ORDER.len());
         for (i, &anchor) in ANCHOR_ORDER.iter().enumerate() {
             let btn = gtk::ToggleButton::builder()
                 .label(if anchor == Anchor9::Center { "●" } else { "·" })
@@ -1584,10 +1648,13 @@ impl LayoutPanel {
             }
             let anchor_cell = Rc::clone(&frame_anchor);
             btn.connect_toggled(move |b| {
+                b.set_label(if b.is_active() { "●" } else { "·" });
                 if b.is_active() {
                     anchor_cell.set(anchor);
                 }
             });
+            #[cfg(test)]
+            frame_anchor_buttons.push(btn.clone());
             anchor_grid.attach(&btn, (i % 3) as i32, (i / 3) as i32, 1, 1);
         }
         anchor_row.append(&anchor_lbl);
@@ -1822,15 +1889,28 @@ impl LayoutPanel {
         }
 
         let collage_slots = Rc::new(RefCell::new(vec![None; 9]));
+        let collage_slots_gen = Rc::new(Cell::new(0));
+        #[cfg(test)]
+        let collage_tmpl_buttons = tmpl_buttons.clone();
 
         let panel = Self {
             root,
+            #[cfg(test)]
+            tab_resize,
+            #[cfg(test)]
+            tab_frame,
+            #[cfg(test)]
+            tab_collage,
             resize_w_spin,
             resize_h_spin,
             resize_lock_btn,
+            #[cfg(test)]
+            resize_pct_buttons,
             resize_apply_btn,
             resize_syncing,
             frame_anchor,
+            #[cfg(test)]
+            frame_anchor_buttons,
             frame_aspect_dd,
             frame_pad_scale,
             frame_radius_scale,
@@ -1839,6 +1919,8 @@ impl LayoutPanel {
             frame_solid_color,
             frame_apply_btn,
             collage_template,
+            #[cfg(test)]
+            collage_tmpl_buttons,
             collage_w_spin,
             collage_h_spin,
             collage_gap_scale,
@@ -1849,6 +1931,7 @@ impl LayoutPanel {
             collage_solid_color,
             collage_preview_da,
             collage_slots,
+            collage_slots_gen,
             collage_slots_box,
             collage_apply_btn,
         };
@@ -1859,237 +1942,15 @@ impl LayoutPanel {
     }
 
     fn rebuild_collage_slots(&self, window: &super::LpEditWindow, canvas: &LpDrawCanvas) {
-        while let Some(child) = self.collage_slots_box.first_child() {
-            self.collage_slots_box.remove(&child);
-        }
-
-        let count = self.collage_template.get().slot_count();
-        let slots_len = self.collage_slots.borrow().len();
-        if slots_len < count {
-            self.collage_slots.borrow_mut().resize_with(count, || None);
-        }
-
-        for i in 0..count {
-            let row = gtk::Box::builder()
-                .orientation(gtk::Orientation::Horizontal)
-                .spacing(4)
-                .build();
-            let dim_text = self
-                .collage_slots
-                .borrow()
-                .get(i)
-                .and_then(|s| s.as_ref())
-                .map(|s| format!("{}×{}", s.width(), s.height()))
-                .unwrap_or_else(|| gettext("Empty"));
-            let lbl = gtk::Label::builder()
-                .label(format!("{}: {}", i + 1, dim_text))
-                .xalign(0.0)
-                .hexpand(true)
-                .ellipsize(gtk::pango::EllipsizeMode::End)
-                .build();
-            lbl.add_css_class("caption");
-            row.append(&lbl);
-
-            let use_canvas_btn = gtk::Button::builder()
-                .label(gettext("Canvas"))
-                .tooltip_text(gettext("Use Current Canvas"))
-                .build();
-            use_canvas_btn.add_css_class("flat");
-
-            let file_btn = gtk::Button::builder()
-                .icon_name("document-open-symbolic")
-                .tooltip_text(gettext("Choose File…"))
-                .build();
-            file_btn.add_css_class("flat");
-
-            let paste_btn = gtk::Button::builder()
-                .icon_name("edit-paste-symbolic")
-                .tooltip_text(gettext("Paste Clipboard"))
-                .build();
-            paste_btn.add_css_class("flat");
-
-            let swap_btn = gtk::Button::builder()
-                .icon_name("go-down-symbolic")
-                .tooltip_text(gettext("Swap with Next Slot"))
-                .build();
-            swap_btn.add_css_class("flat");
-
-            let clear_btn = gtk::Button::builder()
-                .icon_name("edit-clear-symbolic")
-                .tooltip_text(gettext("Clear Slot"))
-                .build();
-            clear_btn.add_css_class("flat");
-
-            // Use Current Canvas
-            {
-                let slots_c = Rc::clone(&self.collage_slots);
-                let preview_c = self.collage_preview_da.clone();
-                let boxes_c = self.collage_slots_box.clone();
-                let lbl_c = lbl.clone();
-                let canvas_c = canvas.clone();
-                use_canvas_btn.connect_clicked(move |_| {
-                    if let Some(surf) = canvas_c.snapshot_active_or_composited_surface() {
-                        let txt = format!("{}: {}×{}", i + 1, surf.width(), surf.height());
-                        lbl_c.set_label(&txt);
-                        slots_c.borrow_mut()[i] = Some(surf);
-                        preview_c.queue_draw();
-                        let _ = &boxes_c;
-                    }
-                });
-            }
-
-            // Choose File
-            {
-                let slots_c = Rc::clone(&self.collage_slots);
-                let preview_c = self.collage_preview_da.clone();
-                let lbl_c = lbl.clone();
-                file_btn.connect_clicked(glib::clone!(
-                    #[weak]
-                    window,
-                    move |_| {
-                        let dialog = gtk::FileDialog::new();
-                        let filter = gtk::FileFilter::new();
-                        filter.set_name(Some(&gettext("Images")));
-                        filter.add_pixbuf_formats();
-                        let filters = gio::ListStore::new::<gtk::FileFilter>();
-                        filters.append(&filter);
-                        dialog.set_filters(Some(&filters));
-                        dialog.set_default_filter(Some(&filter));
-
-                        let slots_inner = Rc::clone(&slots_c);
-                        let preview_inner = preview_c.clone();
-                        let lbl_inner = lbl_c.clone();
-                        glib::spawn_future_local(glib::clone!(
-                            #[weak]
-                            window,
-                            async move {
-                                let Ok(file) =
-                                    dialog.open_future(window.try_window().as_ref()).await
-                                else {
-                                    return;
-                                };
-                                match load_file_as_surface(file).await {
-                                    Ok(surf) => {
-                                        let txt = format!(
-                                            "{}: {}×{}",
-                                            i + 1,
-                                            surf.width(),
-                                            surf.height()
-                                        );
-                                        lbl_inner.set_label(&txt);
-                                        if i < slots_inner.borrow().len() {
-                                            slots_inner.borrow_mut()[i] = Some(surf);
-                                        }
-                                        preview_inner.queue_draw();
-                                    }
-                                    Err(err) => {
-                                        window.window_show_toast(
-                                            &format!("{}: {err}", gettext("Failed to load image")),
-                                            adw::ToastPriority::Normal,
-                                        );
-                                    }
-                                }
-                            }
-                        ));
-                    }
-                ));
-            }
-
-            // Paste Clipboard
-            {
-                let slots_c = Rc::clone(&self.collage_slots);
-                let preview_c = self.collage_preview_da.clone();
-                let lbl_c = lbl.clone();
-                paste_btn.connect_clicked(glib::clone!(
-                    #[weak]
-                    window,
-                    move |_| {
-                        let clipboard = window.clipboard();
-                        let slots_inner = Rc::clone(&slots_c);
-                        let preview_inner = preview_c.clone();
-                        let lbl_inner = lbl_c.clone();
-                        glib::spawn_future_local(glib::clone!(
-                            #[weak]
-                            window,
-                            async move {
-                                let Ok(Some(tex)) = clipboard.read_texture_future().await else {
-                                    window.window_show_toast(
-                                        &gettext("No image on clipboard"),
-                                        adw::ToastPriority::Normal,
-                                    );
-                                    return;
-                                };
-                                if let Some(surf) = texture_to_surface(&tex) {
-                                    let txt =
-                                        format!("{}: {}×{}", i + 1, surf.width(), surf.height());
-                                    lbl_inner.set_label(&txt);
-                                    if i < slots_inner.borrow().len() {
-                                        slots_inner.borrow_mut()[i] = Some(surf);
-                                    }
-                                    preview_inner.queue_draw();
-                                }
-                            }
-                        ));
-                    }
-                ));
-            }
-
-            // Swap Next
-            {
-                let slots_c = Rc::clone(&self.collage_slots);
-                let preview_c = self.collage_preview_da.clone();
-                let boxes_c = self.collage_slots_box.clone();
-                swap_btn.connect_clicked(move |_| {
-                    let next = (i + 1) % count;
-                    {
-                        let mut s = slots_c.borrow_mut();
-                        if i < s.len() && next < s.len() {
-                            s.swap(i, next);
-                        }
-                    }
-                    // Update labels across all rows cleanly
-                    let mut child = boxes_c.first_child();
-                    let mut r_idx = 0usize;
-                    let s = slots_c.borrow();
-                    while let Some(w) = child {
-                        if let Some(hbox) = w.downcast_ref::<gtk::Box>()
-                            && let Some(lbl_w) = hbox.first_child().and_downcast::<gtk::Label>()
-                        {
-                            let txt = s
-                                .get(r_idx)
-                                .and_then(|opt| opt.as_ref())
-                                .map(|sf| format!("{}: {}×{}", r_idx + 1, sf.width(), sf.height()))
-                                .unwrap_or_else(|| format!("{}: {}", r_idx + 1, gettext("Empty")));
-                            lbl_w.set_label(&txt);
-                        }
-                        child = w.next_sibling();
-                        r_idx += 1;
-                    }
-                    preview_c.queue_draw();
-                });
-            }
-
-            // Clear
-            {
-                let slots_c = Rc::clone(&self.collage_slots);
-                let preview_c = self.collage_preview_da.clone();
-                let lbl_c = lbl.clone();
-                clear_btn.connect_clicked(move |_| {
-                    if i < slots_c.borrow().len() {
-                        slots_c.borrow_mut()[i] = None;
-                    }
-                    lbl_c.set_label(&format!("{}: {}", i + 1, gettext("Empty")));
-                    preview_c.queue_draw();
-                });
-            }
-
-            row.append(&use_canvas_btn);
-            row.append(&file_btn);
-            row.append(&paste_btn);
-            row.append(&swap_btn);
-            row.append(&clear_btn);
-            self.collage_slots_box.append(&row);
-        }
+        rebuild_collage_slots_into(
+            &self.collage_slots_box,
+            &self.collage_slots,
+            &self.collage_preview_da,
+            self.collage_template.get(),
+            window,
+            canvas,
+            &self.collage_slots_gen,
+        );
     }
 
     fn connect_signals(
@@ -2271,6 +2132,7 @@ impl LayoutPanel {
             let preview = self.collage_preview_da.clone();
             let slots_box = self.collage_slots_box.clone();
             let slots_rc = Rc::clone(&self.collage_slots);
+            let slots_gen = Rc::clone(&self.collage_slots_gen);
             let canvas_c = canvas.clone();
             btn.connect_toggled(glib::clone!(
                 #[weak]
@@ -2280,21 +2142,16 @@ impl LayoutPanel {
                         return;
                     }
                     tmpl_cell.set(tmpl);
-                    // Rebuild slot rows cleanly
-                    while let Some(child) = slots_box.first_child() {
-                        slots_box.remove(&child);
-                    }
-                    let count = tmpl.slot_count();
-                    let cur_len = slots_rc.borrow().len();
-                    if cur_len < count {
-                        slots_rc.borrow_mut().resize_with(count, || None);
-                    }
+                    rebuild_collage_slots_into(
+                        &slots_box,
+                        &slots_rc,
+                        &preview,
+                        tmpl,
+                        &window,
+                        &canvas_c,
+                        &slots_gen,
+                    );
                     preview.queue_draw();
-                    // Re-invoke via LayoutPanel helper if attached, else inline via window
-                    let _ = (&window, &canvas_c);
-                    if let Some(panels) = window.imp().studio_panels.borrow().as_ref() {
-                        panels.layout.rebuild_collage_slots(&window, &canvas_c);
-                    }
                 }
             ));
         }
@@ -2487,6 +2344,259 @@ impl LayoutPanel {
     }
 }
 
+fn rebuild_collage_slots_into(
+    slots_box: &gtk::Box,
+    collage_slots: &Rc<RefCell<Vec<Option<cairo::ImageSurface>>>>,
+    collage_preview_da: &gtk::DrawingArea,
+    template: LayoutTemplate,
+    window: &super::LpEditWindow,
+    canvas: &LpDrawCanvas,
+    slots_gen: &Rc<Cell<u64>>,
+) {
+    let my_gen = slots_gen.get().wrapping_add(1);
+    slots_gen.set(my_gen);
+
+    while let Some(child) = slots_box.first_child() {
+        slots_box.remove(&child);
+    }
+
+    let count = template.slot_count();
+    let slots_len = collage_slots.borrow().len();
+    if slots_len < count {
+        collage_slots.borrow_mut().resize_with(count, || None);
+    }
+
+    for i in 0..count {
+        let row = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(4)
+            .build();
+        let dim_text = collage_slots
+            .borrow()
+            .get(i)
+            .and_then(|s| s.as_ref())
+            .map(|s| format!("{}×{}", s.width(), s.height()))
+            .unwrap_or_else(|| gettext("Empty"));
+        let lbl = gtk::Label::builder()
+            .label(format!("{}: {}", i + 1, dim_text))
+            .xalign(0.0)
+            .hexpand(true)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .build();
+        lbl.add_css_class("caption");
+        row.append(&lbl);
+
+        let use_canvas_btn = gtk::Button::builder()
+            .label(gettext("Canvas"))
+            .tooltip_text(gettext("Use Current Canvas"))
+            .build();
+        use_canvas_btn.add_css_class("flat");
+
+        let file_btn = gtk::Button::builder()
+            .icon_name("document-open-symbolic")
+            .tooltip_text(gettext("Choose File…"))
+            .build();
+        file_btn.add_css_class("flat");
+
+        let paste_btn = gtk::Button::builder()
+            .icon_name("edit-paste-symbolic")
+            .tooltip_text(gettext("Paste Clipboard"))
+            .build();
+        paste_btn.add_css_class("flat");
+
+        let swap_btn = gtk::Button::builder()
+            .icon_name("go-down-symbolic")
+            .tooltip_text(gettext("Swap with Next Slot"))
+            .build();
+        swap_btn.add_css_class("flat");
+
+        let clear_btn = gtk::Button::builder()
+            .icon_name("edit-clear-symbolic")
+            .tooltip_text(gettext("Clear Slot"))
+            .build();
+        clear_btn.add_css_class("flat");
+
+        // Use Current Canvas
+        {
+            let slots_c = Rc::clone(collage_slots);
+            let preview_c = collage_preview_da.clone();
+            let lbl_c = lbl.clone();
+            let canvas_c = canvas.clone();
+            use_canvas_btn.connect_clicked(move |_| {
+                if let Some(surf) = canvas_c.snapshot_active_or_composited_surface() {
+                    let txt = format!("{}: {}×{}", i + 1, surf.width(), surf.height());
+                    lbl_c.set_label(&txt);
+                    if let Some(slot) = slots_c.borrow_mut().get_mut(i) {
+                        *slot = Some(surf);
+                    }
+                    preview_c.queue_draw();
+                }
+            });
+        }
+
+        // Choose File
+        {
+            let slots_c = Rc::clone(collage_slots);
+            let preview_c = collage_preview_da.clone();
+            let lbl_c = lbl.clone();
+            let gen_c = Rc::clone(slots_gen);
+            file_btn.connect_clicked(glib::clone!(
+                #[weak]
+                window,
+                move |_| {
+                    let dialog = gtk::FileDialog::new();
+                    let filter = gtk::FileFilter::new();
+                    filter.set_name(Some(&gettext("Images")));
+                    filter.add_pixbuf_formats();
+                    let filters = gio::ListStore::new::<gtk::FileFilter>();
+                    filters.append(&filter);
+                    dialog.set_filters(Some(&filters));
+                    dialog.set_default_filter(Some(&filter));
+
+                    let slots_inner = Rc::clone(&slots_c);
+                    let preview_inner = preview_c.clone();
+                    let lbl_inner = lbl_c.clone();
+                    let gen_inner = Rc::clone(&gen_c);
+                    glib::spawn_future_local(glib::clone!(
+                        #[weak]
+                        window,
+                        async move {
+                            let Ok(file) =
+                                dialog.open_future(window.try_window().as_ref()).await
+                            else {
+                                return;
+                            };
+                            match load_file_as_surface(file).await {
+                                Ok(surf) => {
+                                    if gen_inner.get() != my_gen {
+                                        return;
+                                    }
+                                    let txt =
+                                        format!("{}: {}×{}", i + 1, surf.width(), surf.height());
+                                    lbl_inner.set_label(&txt);
+                                    if let Some(slot) = slots_inner.borrow_mut().get_mut(i) {
+                                        *slot = Some(surf);
+                                    }
+                                    preview_inner.queue_draw();
+                                }
+                                Err(err) => {
+                                    window.window_show_toast(
+                                        &format!("{}: {err}", gettext("Failed to load image")),
+                                        adw::ToastPriority::Normal,
+                                    );
+                                }
+                            }
+                        }
+                    ));
+                }
+            ));
+        }
+
+        // Paste Clipboard
+        {
+            let slots_c = Rc::clone(collage_slots);
+            let preview_c = collage_preview_da.clone();
+            let lbl_c = lbl.clone();
+            let gen_c = Rc::clone(slots_gen);
+            paste_btn.connect_clicked(glib::clone!(
+                #[weak]
+                window,
+                move |_| {
+                    let clipboard = window.clipboard();
+                    let slots_inner = Rc::clone(&slots_c);
+                    let preview_inner = preview_c.clone();
+                    let lbl_inner = lbl_c.clone();
+                    let gen_inner = Rc::clone(&gen_c);
+                    glib::spawn_future_local(glib::clone!(
+                        #[weak]
+                        window,
+                        async move {
+                            let Ok(Some(tex)) = clipboard.read_texture_future().await else {
+                                window.window_show_toast(
+                                    &gettext("No image on clipboard"),
+                                    adw::ToastPriority::Normal,
+                                );
+                                return;
+                            };
+                            if gen_inner.get() != my_gen {
+                                return;
+                            }
+                            if let Some(surf) = texture_to_surface(&tex) {
+                                let txt =
+                                    format!("{}: {}×{}", i + 1, surf.width(), surf.height());
+                                lbl_inner.set_label(&txt);
+                                if let Some(slot) = slots_inner.borrow_mut().get_mut(i) {
+                                    *slot = Some(surf);
+                                }
+                                preview_inner.queue_draw();
+                            }
+                        }
+                    ));
+                }
+            ));
+        }
+
+        // Swap Next
+        {
+            let slots_c = Rc::clone(collage_slots);
+            let preview_c = collage_preview_da.clone();
+            let boxes_c = slots_box.clone();
+            swap_btn.connect_clicked(move |_| {
+                if count == 0 {
+                    return;
+                }
+                let next = (i + 1) % count;
+                {
+                    let mut s = slots_c.borrow_mut();
+                    if i < s.len() && next < s.len() {
+                        s.swap(i, next);
+                    }
+                }
+                // Update labels across all rows cleanly
+                let mut child = boxes_c.first_child();
+                let mut r_idx = 0usize;
+                let s = slots_c.borrow();
+                while let Some(w) = child {
+                    if let Some(hbox) = w.downcast_ref::<gtk::Box>()
+                        && let Some(lbl_w) = hbox.first_child().and_downcast::<gtk::Label>()
+                    {
+                        let txt = s
+                            .get(r_idx)
+                            .and_then(|opt| opt.as_ref())
+                            .map(|sf| format!("{}: {}×{}", r_idx + 1, sf.width(), sf.height()))
+                            .unwrap_or_else(|| format!("{}: {}", r_idx + 1, gettext("Empty")));
+                        lbl_w.set_label(&txt);
+                    }
+                    child = w.next_sibling();
+                    r_idx += 1;
+                }
+                preview_c.queue_draw();
+            });
+        }
+
+        // Clear
+        {
+            let slots_c = Rc::clone(collage_slots);
+            let preview_c = collage_preview_da.clone();
+            let lbl_c = lbl.clone();
+            clear_btn.connect_clicked(move |_| {
+                if let Some(slot) = slots_c.borrow_mut().get_mut(i) {
+                    *slot = None;
+                }
+                lbl_c.set_label(&format!("{}: {}", i + 1, gettext("Empty")));
+                preview_c.queue_draw();
+            });
+        }
+
+        row.append(&use_canvas_btn);
+        row.append(&file_btn);
+        row.append(&paste_btn);
+        row.append(&swap_btn);
+        row.append(&clear_btn);
+        slots_box.append(&row);
+    }
+}
+
 fn make_labeled_scale(
     label: &str,
     min: f64,
@@ -2583,6 +2693,14 @@ impl StudioPanels {
         self.layers.refresh(canvas);
     }
 
+    pub(super) fn schedule_refresh_layers(
+        &self,
+        window: &super::LpEditWindow,
+        canvas: &LpDrawCanvas,
+    ) {
+        self.layers.schedule_refresh(window, canvas);
+    }
+
     pub(super) fn refresh_dimensions(&self, canvas: &LpDrawCanvas) {
         self.layout.refresh_dimensions(canvas);
     }
@@ -2591,5 +2709,189 @@ impl StudioPanels {
         self.adjust.root.set_sensitive(has_image && !busy);
         self.layers.set_sensitive_busy(has_image, busy);
         self.layout.set_sensitive_busy(has_image, busy);
+    }
+
+    #[cfg(test)]
+    pub(super) fn adjust_panel(&self) -> &AdjustmentsPanel {
+        &self.adjust
+    }
+
+    #[cfg(test)]
+    pub(super) fn layers_panel(&self) -> &LayersPanel {
+        &self.layers
+    }
+
+    #[cfg(test)]
+    pub(super) fn layout_panel(&self) -> &LayoutPanel {
+        &self.layout
+    }
+}
+
+#[cfg(test)]
+impl AdjustmentsPanel {
+    pub(super) fn preset_buttons(&self) -> &[(FilterPreset, gtk::ToggleButton)] {
+        &self.preset_buttons
+    }
+
+    pub(super) fn sliders(&self) -> &[(gtk::Scale, gtk::Label)] {
+        &self.sliders
+    }
+
+    pub(super) fn auto_btn(&self) -> &gtk::Button {
+        &self.auto_btn
+    }
+
+    pub(super) fn reset_btn(&self) -> &gtk::Button {
+        &self.reset_btn
+    }
+
+    pub(super) fn apply_btn(&self) -> &gtk::Button {
+        &self.apply_btn
+    }
+}
+
+#[cfg(test)]
+impl LayersPanel {
+    pub(super) fn list_box(&self) -> &gtk::ListBox {
+        &self.list_box
+    }
+
+    pub(super) fn blend_dropdown(&self) -> &gtk::DropDown {
+        &self.blend_dropdown
+    }
+
+    pub(super) fn opacity_scale(&self) -> &gtk::Scale {
+        &self.opacity_scale
+    }
+
+    pub(super) fn add_btn(&self) -> &gtk::Button {
+        &self.add_btn
+    }
+
+    pub(super) fn dup_btn(&self) -> &gtk::Button {
+        &self.dup_btn
+    }
+
+    pub(super) fn delete_btn(&self) -> &gtk::Button {
+        &self.delete_btn
+    }
+
+    pub(super) fn up_btn(&self) -> &gtk::Button {
+        &self.up_btn
+    }
+
+    pub(super) fn down_btn(&self) -> &gtk::Button {
+        &self.down_btn
+    }
+
+    pub(super) fn merge_btn(&self) -> &gtk::Button {
+        &self.merge_btn
+    }
+
+    pub(super) fn flatten_btn(&self) -> &gtk::Button {
+        &self.flatten_btn
+    }
+}
+
+#[cfg(test)]
+impl LayoutPanel {
+    pub(super) fn tab_resize(&self) -> &gtk::ToggleButton {
+        &self.tab_resize
+    }
+
+    pub(super) fn tab_frame(&self) -> &gtk::ToggleButton {
+        &self.tab_frame
+    }
+
+    pub(super) fn tab_collage(&self) -> &gtk::ToggleButton {
+        &self.tab_collage
+    }
+
+    pub(super) fn resize_pct_buttons(&self) -> &[gtk::Button] {
+        &self.resize_pct_buttons
+    }
+
+    pub(super) fn resize_lock_btn(&self) -> &gtk::ToggleButton {
+        &self.resize_lock_btn
+    }
+
+    pub(super) fn resize_apply_btn(&self) -> &gtk::Button {
+        &self.resize_apply_btn
+    }
+
+    pub(super) fn frame_anchor_buttons(&self) -> &[gtk::ToggleButton] {
+        &self.frame_anchor_buttons
+    }
+
+    pub(super) fn frame_aspect_dd(&self) -> &gtk::DropDown {
+        &self.frame_aspect_dd
+    }
+
+    pub(super) fn frame_pad_scale(&self) -> &gtk::Scale {
+        &self.frame_pad_scale
+    }
+
+    pub(super) fn frame_radius_scale(&self) -> &gtk::Scale {
+        &self.frame_radius_scale
+    }
+
+    pub(super) fn frame_shadow_scale(&self) -> &gtk::Scale {
+        &self.frame_shadow_scale
+    }
+
+    pub(super) fn frame_backdrop_dd(&self) -> &gtk::DropDown {
+        &self.frame_backdrop_dd
+    }
+
+    pub(super) fn frame_solid_color(&self) -> &gtk::ColorDialogButton {
+        &self.frame_solid_color
+    }
+
+    pub(super) fn frame_apply_btn(&self) -> &gtk::Button {
+        &self.frame_apply_btn
+    }
+
+    pub(super) fn collage_tmpl_buttons(&self) -> &[(LayoutTemplate, gtk::ToggleButton)] {
+        &self.collage_tmpl_buttons
+    }
+
+    pub(super) fn collage_w_spin(&self) -> &gtk::SpinButton {
+        &self.collage_w_spin
+    }
+
+    pub(super) fn collage_h_spin(&self) -> &gtk::SpinButton {
+        &self.collage_h_spin
+    }
+
+    pub(super) fn collage_gap_scale(&self) -> &gtk::Scale {
+        &self.collage_gap_scale
+    }
+
+    pub(super) fn collage_margin_scale(&self) -> &gtk::Scale {
+        &self.collage_margin_scale
+    }
+
+    pub(super) fn collage_radius_scale(&self) -> &gtk::Scale {
+        &self.collage_radius_scale
+    }
+
+    pub(super) fn collage_fit_dd(&self) -> &gtk::DropDown {
+        &self.collage_fit_dd
+    }
+
+    pub(super) fn collage_backdrop_dd(&self) -> &gtk::DropDown {
+        &self.collage_backdrop_dd
+    }
+
+    pub(super) fn collage_slots_box(&self) -> &gtk::Box {
+        &self.collage_slots_box
+    }
+
+    pub(super) fn collage_preview_da(&self) -> &gtk::DrawingArea {
+        &self.collage_preview_da
+    }
+
+    pub(super) fn collage_apply_btn(&self) -> &gtk::Button {
+        &self.collage_apply_btn
     }
 }

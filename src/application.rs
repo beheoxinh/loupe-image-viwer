@@ -245,7 +245,7 @@ impl LpApplication {
         shortcuts_row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
 
         let viewer_group = adw::PreferencesGroup::new();
-        viewer_group.set_title(&gettext("Viewer & Shortcuts"));
+        viewer_group.set_title(&glib::markup_escape_text(&gettext("Viewer & Shortcuts")));
         viewer_group.set_description(Some(&gettext(
             "Quick access to viewer controls and keyboard shortcuts",
         )));

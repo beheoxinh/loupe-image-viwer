@@ -718,6 +718,7 @@ fn live_draw_canvas_text_apply_and_all_tools_no_crash() {
     run_live_studio_adjustments_layers_crop_resize_layout_collage();
     run_live_gtk4_widgets_fatal_warnings_clean();
     run_pending_live_adjustments_export_check();
+    run_drop_preview_contract_check();
     run_live_move_hand_and_transform_tests();
     crate::widgets::edit_window::tests::run_live_edit_window_tests();
 }
@@ -2182,6 +2183,31 @@ fn run_pending_live_adjustments_export_check() {
         "exporting must not silently consume the pending preview"
     );
 
+    // The clipboard paths (Copy/Cut) go through `cropped_texture`, which has to
+    // fold the same pending preview in. Otherwise Copy would put unadjusted
+    // pixels on the clipboard while the canvas and the saved file show the
+    // adjustment — a silent divergence between two exports of the same document.
+    let texture = canvas.cropped_texture().expect("cropped_texture");
+    assert_eq!((texture.width(), texture.height()), (40, 30));
+    let mut downloader = gdk::TextureDownloader::new(&texture);
+    downloader.set_format(gdk::MemoryFormat::B8g8r8a8Premultiplied);
+    let (clip_bytes, clip_stride) = downloader.download_bytes();
+    let off = 10 * clip_stride + 10 * 4;
+    assert!(
+        clip_bytes[off] > 150 && clip_bytes[off + 1] > 150 && clip_bytes[off + 2] > 150,
+        "copying must include the pending preview, got {:?}",
+        [
+            clip_bytes[off],
+            clip_bytes[off + 1],
+            clip_bytes[off + 2],
+            clip_bytes[off + 3]
+        ]
+    );
+    assert!(
+        canvas.has_pending_live_adjustments(),
+        "copying must not consume the pending preview"
+    );
+
     // Saving bakes the preview into the layer as one undoable step.
     assert!(canvas.commit_pending_live_adjustments());
     assert!(!canvas.has_pending_live_adjustments());
@@ -2207,9 +2233,71 @@ fn run_pending_live_adjustments_export_check() {
         "canvas pixels must stay untouched while only previewing"
     );
 
+    // A locked layer cannot take the edit. The commit must report failure so the
+    // save path can stop instead of writing pixels that differ from the preview,
+    // and it must drop the preview so the document is not "unsaved" forever.
+    assert!(canvas.set_layer_locked(0, true));
+    canvas.set_live_adjustments(
+        Adjustments {
+            exposure: 0.9,
+            ..Adjustments::default()
+        },
+        true,
+    );
+    flush_gtk_events();
+    assert!(
+        canvas.has_pending_live_adjustments(),
+        "a locked layer still previews what the slider does"
+    );
+    assert!(
+        !canvas.commit_pending_live_adjustments(),
+        "committing onto a locked layer must report failure"
+    );
+    assert!(
+        !canvas.has_pending_live_adjustments(),
+        "a rejected commit must drop the preview instead of staying pending"
+    );
+    assert!(canvas.set_layer_locked(0, false));
+
     window.close();
     window.destroy();
     flush_gtk_events();
+}
+
+/// A preview that cannot be rendered must not leave an invisible pending edit.
+///
+/// `set_live_adjustments(adj, true)` arms `imp.adjustments` *before* it tries to
+/// build the proxy surface/texture. When the canvas has no layers, that build
+/// bails out via `snapshot_active_or_composited_surface() -> None`, so the
+/// `drop_preview` path runs and has to un-arm the adjustment. Without that reset
+/// the canvas would report `has_changes() == true` forever on an empty document
+/// (enabling Save and the close-confirmation) and the save path would later bake
+/// an edit the user never saw.
+fn run_drop_preview_contract_check() {
+    let canvas = glib::Object::new::<LpDrawCanvas>();
+    assert!(!canvas.has_image());
+    assert!(!canvas.has_changes());
+
+    canvas.set_live_adjustments(
+        Adjustments {
+            exposure: 0.9,
+            ..Adjustments::default()
+        },
+        true,
+    );
+
+    assert!(
+        !canvas.has_pending_live_adjustments(),
+        "a preview that could not be rendered must not stay armed"
+    );
+    assert!(
+        !canvas.has_changes(),
+        "an unrenderable preview must not mark an empty document as modified"
+    );
+    assert!(
+        canvas.imp().adjustment_proxy_texture.borrow().is_none(),
+        "no proxy texture should survive a dropped preview"
+    );
 }
 
 fn run_live_gtk4_widgets_fatal_warnings_clean() {

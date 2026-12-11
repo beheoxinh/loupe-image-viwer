@@ -179,3 +179,33 @@
 - [x] **WS-10.3 Kiểm tra tĩnh & Build Meson**: Chạy `cargo clippy --all-targets -- -D warnings` (0 warnings), `meson compile -C build`, `meson test -C build`, và `ninja -C build loupe-pot`.
 - [x] **WS-10.4 Smoke Run ứng dụng thực tế**: Khởi chạy app thật dưới `dbus-run-session xvfb-run -a` với ảnh mẫu và kiểm tra exit sạch, log không chứa bất kỳ warning hay CSS error nào.
 - [x] **WS-10.5 Đánh dấu `[x]`, Commit trên `master`, Push & Redeploy**: Đánh dấu hoàn thành các mục trong `TODO.md`, stage đúng file thay đổi, commit sạch trên `master`, `git push origin master`, và chạy `./install.sh`.
+
+---
+
+## Phần IV: Hạn Chế Đã Biết (Đã Xác Minh)
+
+Các mục dưới đây đã được xác minh trực tiếp trong mã nguồn. **L2 và L4 đã được sửa** (ghi rõ ngay trong mục); **L1 và L3 là quyết định thiết kế có chủ ý** nên không sửa.
+
+### L1. Preview chỉnh màu lấy từ ảnh composite nhưng Apply chỉ nướng vào layer đang chọn
+- **Preview**: [`snapshot_active_or_composited_surface`](src/widgets/draw.rs) (draw.rs:2705-2711) chỉ trả về surface của một layer duy nhất khi rơi vào fast-path `composited_single_layer_mut()` (layers.rs:184-200) — tức đúng **1 layer** visible, `opacity == 1.0`, `BlendMode::Normal`, offset `(0,0)`, kích thước bằng canvas. Mọi trường hợp khác trả về `composite_full()` (layers.rs:335-337), tức **toàn bộ chồng layer**.
+- **Commit**: nhánh commit full-res (draw.rs:2616-2624) **luôn** chỉ áp `apply_adjustments_inplace` lên `stack.layers[active_index]`.
+- **Hệ quả**: trên tài liệu ≥2 layer, preview cho thấy màu đã chỉnh trên **toàn ảnh ghép**, nhưng Apply chỉ đổi **một layer**. Ảnh sau khi Apply không khớp với những gì người dùng vừa thấy.
+- **Vì sao chưa sửa**: hai hướng đều là quyết định sản phẩm — (a) giới hạn preview chỉ trên layer đang chọn (cần thêm đường snapshot theo từng layer), hoặc (b) đổi commit để nướng vào mọi layer. Chưa có đặc tả nào nói Apply trên tài liệu nhiều layer phải làm gì.
+
+### L2. Layer bị khoá vẫn hiện preview chỉnh màu, rồi Apply âm thầm bỏ — **đã sửa một nửa**
+- **Preview**: nhánh preview trong [`set_live_adjustments`](src/widgets/draw.rs) (draw.rs:2509-2600) **không** kiểm tra `active_layer_editable()`.
+- **Commit**: nhánh commit thoát sớm khi `!imp.active_layer_editable()` (draw.rs:2612-2614); `is_active_editable()` là layers.rs:158-160 (`active_layer` tồn tại và `!locked`).
+- **Hệ quả cũ**: người dùng kéo slider trên layer đã khoá, thấy ảnh đổi màu, bấm Apply và không có gì xảy ra — không thông báo, không undo step. Nếu lưu ở trạng thái đó thì `save_draw()` nướng preview (thất bại), rồi vẫn ghi file **không có** chỉnh màu nhưng vẫn báo thành công.
+- **Đã sửa**: `save_draw()` (edit_window.rs:3169-3183) giờ kiểm tra `has_pending_live_adjustments()` **trước** khi commit; nếu `commit_pending_live_adjustments()` trả `false` (layer khoá) thì dừng, hiện `window_show_error` giải thích phải mở khoá hoặc Reset, và trả `false` — không ghi file sai lệch với màn hình.
+- **Còn lại**: bấm **Apply** trên layer khoá vẫn không có phản hồi nào (không toast). Đây thuần tuý là quyết định UX, chưa sửa.
+
+### L3. Thả slider không tự commit (Apply là cố ý — **không phải bug**)
+- Không tồn tại plumbing drag-end nào trong `panels.rs` (không có `connect_change_value`, `GestureDrag`, `EventController`, `DragEnd`); chỉ có `connect_value_changed`.
+- Chi phí một lần commit full-res trên ảnh 24MP: `TiledUndoSnapshot::capture(Dirty::All)` ~98 MB (384 tile × 256 KB) + một lượt LUT song song 16 thread, ước tính **150–350 ms**; `push_action` (history.rs:990-1027) **không coalesce**, và ngân sách `MAX_UNDO_BYTES = 512 MB` (history.rs:37) sẽ đẩy mất lịch sử thật sau ~5 lần thả.
+- **Quyết định**: giữ nguyên Apply. Việc zero hoá 13 slider trong handler Apply (panels.rs:754-758) là **load-bearing**: proxy được dựng lại từ surface **đã nướng** (draw.rs:2546), nên nếu commit mà không reset slider thì tick kế tiếp sẽ áp lại lần nữa → **double-apply**.
+- Sau commit `c8585dd` **không còn bug mất dữ liệu**: `has_changes()` tính cả preview đang treo, `save_draw()` nướng preview trước khi lưu, `surface_snapshot()` áp preview lên **bản copy**, và hộp thoại đóng cửa sổ có nhánh Discard.
+- Nếu sau này bắt buộc phải commit khi thả slider, đó là thay đổi nhiều phần: debounce ~150–250 ms (theo tiền lệ opacity ở panels.rs:1057-1087), một biến thể commit **không** zero slider và rebase proxy, cùng việc **thay tại chỗ** một entry `UndoAdjustments` thay vì push thêm.
+
+### L4. Copy/Cut bỏ qua preview đang treo — **đã sửa**
+- **Trước**: [`cropped_texture`](src/widgets/draw.rs) (draw.rs:3484) và [`cropped_png`](src/widgets/draw.rs) (draw.rs:3838) dựng ảnh export trực tiếp từ layer stack, **không** đọc `imp.adjustments`. Copy/Cut trong lúc preview đang treo vì thế đưa lên clipboard pixel **chưa chỉnh**, trong khi `save_draw()` lại nướng preview — hai đường export của cùng một tài liệu cho hai kết quả khác nhau.
+- **Đã sửa**: cả hai đường dùng chung helper `with_export_surface()` (draw.rs:3854-3875): không có preview thì trả về fast-path layer đang mượn (không clone), có preview thì clone + `apply_adjustments_inplace()` trước khi cắt. Test trong `run_pending_live_adjustments_export_check()` đọc lại pixel từ texture clipboard, khẳng định preview đã được áp và vẫn không bị "tiêu thụ".

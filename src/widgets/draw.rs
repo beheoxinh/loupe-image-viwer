@@ -3489,6 +3489,7 @@ impl LpDrawCanvas {
             let (width, height) = self.imp().image_size()?;
             Some((0., 0., width, height))
         })?;
+        let pending = self.imp().adjustments.get();
         let mut stack_slot = self.imp().layers.borrow_mut();
         let stack = stack_slot.as_mut()?;
         let mut float_slot = self.imp().floating_selection.borrow_mut();
@@ -3496,18 +3497,10 @@ impl LpDrawCanvas {
             .as_mut()
             .map(|f| (&mut f.surface, f.current_pos));
 
-        let mut scratch_composite = if stack.composited_single_layer().is_some() {
-            None
-        } else {
-            stack.composite_full()
-        };
-        let surf_ref = if let Some(ref mut comp) = scratch_composite {
-            Some(comp)
-        } else {
-            stack.composited_single_layer_mut().map(|l| &mut l.surface)
-        };
-        let mut cropped = render_cropped_surface(surf_ref, float, selection)?;
-        build_memory_texture_from_surface(&mut cropped).map(Cast::upcast)
+        with_export_surface(stack, &pending, |surf_ref| {
+            let mut cropped = render_cropped_surface(surf_ref, float, selection)?;
+            build_memory_texture_from_surface(&mut cropped).map(Cast::upcast)
+        })
     }
 
     /// Paste a `gdk::Texture` directly into the active layer without PNG round-trip.
@@ -3843,18 +3836,41 @@ impl LpDrawCanvas {
             .as_mut()
             .map(|f| (&mut f.surface, f.current_pos));
 
-        let mut scratch_composite = if stack.composited_single_layer().is_some() {
-            None
-        } else {
-            stack.composite_full()
-        };
-        let surf_ref = if let Some(ref mut comp) = scratch_composite {
-            Some(comp)
-        } else {
-            stack.composited_single_layer_mut().map(|l| &mut l.surface)
-        };
-        encode_cropped_png(surf_ref, float, selection)
+        let pending = self.imp().adjustments.get();
+        with_export_surface(stack, &pending, |surf_ref| {
+            encode_cropped_png(surf_ref, float, selection)
+        })
     }
+}
+
+/// Run `consume` with a pixel source for the clipboard / PNG export paths that
+/// already contains a pending preview-only adjustment.
+///
+/// A preview is never baked into a layer, but Copy/Cut and the PNG exporters must
+/// not diverge from the save path ([`LpDrawCanvas::surface_snapshot`], which also
+/// folds the preview in) — otherwise the clipboard would receive the unadjusted
+/// pixels while the canvas and the saved file show the adjustment. When nothing is
+/// pending the borrowed single-layer fast path avoids a full-surface clone.
+fn with_export_surface<R>(
+    stack: &mut LayerStack,
+    pending: &Adjustments,
+    consume: impl FnOnce(Option<&mut cairo::ImageSurface>) -> Option<R>,
+) -> Option<R> {
+    if let Some(layer) = stack.composited_single_layer_mut() {
+        if pending.is_identity() {
+            return consume(Some(&mut layer.surface));
+        }
+        let mut copy = clone_surface(&mut layer.surface)?;
+        apply_adjustments_inplace(&mut copy, pending);
+        copy.flush();
+        return consume(Some(&mut copy));
+    }
+    let mut composited = stack.composite_full()?;
+    if !pending.is_identity() {
+        apply_adjustments_inplace(&mut composited, pending);
+        composited.flush();
+    }
+    consume(Some(&mut composited))
 }
 
 impl imp::LpDrawCanvas {

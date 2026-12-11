@@ -3162,7 +3162,25 @@ mod imp {
             // A slider preview that was never confirmed with "Apply" is still what
             // the user sees and expects to save. Bake it into the layer first so it
             // becomes a regular undoable edit instead of being silently dropped.
-            self.draw_canvas.commit_pending_live_adjustments();
+            //
+            // Check the pending state *before* committing: the failed-commit path
+            // drops the preview, so afterwards it would look like nothing was ever
+            // previewed.
+            let had_preview = self.draw_canvas.has_pending_live_adjustments();
+            if had_preview && !self.draw_canvas.commit_pending_live_adjustments() {
+                // The preview could not be baked in because the active layer is
+                // locked. Writing the file anyway would silently persist pixels
+                // that differ from what is on screen, so stop and say why.
+                obj.window_show_error(
+                    &gettext("Failed to save image."),
+                    &gettext(
+                        "The selected layer is locked, so the color adjustments on screen could not be applied. Unlock the layer or press Reset, then save again.",
+                    ),
+                    ErrorType::General,
+                );
+                self.set_saving_status(None);
+                return false;
+            }
 
             let Some((data, width, height, stride)) = self.draw_canvas.surface_snapshot() else {
                 return false;

@@ -338,6 +338,14 @@ pub(super) struct AdjustmentsPanel {
     syncing: Rc<Cell<bool>>,
 }
 
+impl Drop for AdjustmentsPanel {
+    fn drop(&mut self) {
+        if let Some(id) = self.hist_refresh_source.borrow_mut().take() {
+            id.remove();
+        }
+    }
+}
+
 impl AdjustmentsPanel {
     fn build(window: &super::LpEditWindow, canvas: &LpDrawCanvas) -> Self {
         let content = gtk::Box::builder()

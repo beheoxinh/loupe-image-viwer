@@ -63,15 +63,16 @@ const WINDOW_FIT_MARGIN: i32 = 80;
 /// value for an image-derived size to enter through. Sizing the window to the
 /// picture is a decision that cannot be expressed here at all.
 ///
-/// `monitor` is the **work area** in the same (application) pixel space as
-/// `saved` — the screen minus panels and docks, i.e. what
-/// `gdk::Monitor::workarea()` returns, not its full `geometry()`. It is clamped
-/// per axis, so a work area narrower than [`MIN_WINDOW_WIDTH`] still yields a
-/// usable, on-screen window instead of an impossible size.
+/// `monitor` is the monitor's **full geometry** in the same (application) pixel
+/// space as `saved`. GDK 4 has no work-area and no primary-monitor accessor
+/// (both were GDK 3 APIs), so panels and docks are accounted for by the
+/// [`WINDOW_FIT_MARGIN`] inset rather than by subtracting them from the monitor
+/// rectangle. Clamping is per axis, so a monitor narrower than
+/// [`MIN_WINDOW_WIDTH`] still yields a usable, on-screen window instead of an
+/// impossible size.
 ///
-/// [`WINDOW_FIT_MARGIN`] is belt-and-braces on top of that: the work area already
-/// excludes panels, but a small inset keeps the window from sitting flush against
-/// a screen edge, where its resize handles would be hard to grab.
+/// [`WINDOW_FIT_MARGIN`] also keeps the window from sitting flush against a
+/// screen edge, where its resize handles would be hard to grab.
 ///
 /// # An unknown monitor is not a reason to discard the saved size
 ///

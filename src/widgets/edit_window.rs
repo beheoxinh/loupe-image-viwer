@@ -552,7 +552,7 @@ mod imp {
         pub(super) studio_stack: TemplateChild<gtk::Stack>,
 
         #[template_child]
-        context_bar_stack: TemplateChild<gtk::Stack>,
+        pub(super) context_bar_stack: TemplateChild<gtk::Stack>,
         #[template_child]
         brush_softness_scale: TemplateChild<gtk::Scale>,
         #[template_child]
@@ -3902,6 +3902,15 @@ pub(crate) mod tests {
         provider.load_from_string(css);
         assert!(errors.borrow().is_empty(), "CSS errors: {:?}", *errors.borrow());
 
+        let registered_display = gdk::Display::default();
+        if let Some(ref display) = registered_display {
+            gtk::style_context_add_provider_for_display(
+                display,
+                &provider,
+                gtk::STYLE_PROVIDER_PRIORITY_USER + 1,
+            );
+        }
+
         crate::widgets::LpWindow::ensure_type();
         let image = LpImage::new_still();
         let edit_win = LpEditWindow::new(image);
@@ -3934,13 +3943,22 @@ pub(crate) mod tests {
         pump();
 
         assert!(imp.tool_move.is_active());
-        assert!(imp.studio_split_view.shows_sidebar());
+        assert!(!imp.studio_split_view.shows_sidebar());
+        assert!(!imp.studio_sidebar_toggle.is_active());
+        assert!(!imp.move_auto_select_btn.is_active());
         assert_eq!(
             imp.studio_stack.visible_child_name().as_deref(),
             Some("layers")
         );
 
-        // Check all 19 tool toggles directly via widget buttons
+        let topbar = imp
+            .context_bar_stack
+            .ancestor(gtk::ScrolledWindow::static_type())
+            .expect("topbar ScrolledWindow ancestor should exist");
+        let baseline_topbar_h = topbar.height();
+        assert!(baseline_topbar_h >= 40, "unexpected topbar height {baseline_topbar_h}");
+
+        // Check all 19 tool toggles directly via widget buttons and ensure zero topbar height jump
         for tool_btn in [
             &*imp.tool_move,
             &*imp.tool_select,
@@ -3964,6 +3982,12 @@ pub(crate) mod tests {
         ] {
             tool_btn.set_active(true);
             pump();
+            assert_eq!(
+                topbar.height(),
+                baseline_topbar_h,
+                "topbar height jumped on tool {:?}",
+                imp.draw_canvas.tool()
+            );
         }
 
         // Photoshop Move options + 6 Align buttons with smaller layer
@@ -4029,6 +4053,8 @@ pub(crate) mod tests {
         // ---------------------------------------------------------------------
         // 1. Live Layers Panel Stress Test (rows, vis/lock, blend, opacity, ops)
         // ---------------------------------------------------------------------
+        imp.studio_sidebar_toggle.set_active(true);
+        pump();
         imp.studio_layers_btn.set_active(true);
         assert!(imp.studio_split_view.shows_sidebar());
         assert_eq!(
@@ -4434,5 +4460,8 @@ pub(crate) mod tests {
         gtk_win.close();
         gtk_win.destroy();
         pump();
+        if let Some(ref display) = registered_display {
+            gtk::style_context_remove_provider_for_display(display, &provider);
+        }
     }
 }

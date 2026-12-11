@@ -15,10 +15,10 @@
   background-color: #1e1e24;
 }
 
-/* Compact 2-column Photoshop-style left tool dock */
+/* Compact 1-column left tool rail */
 .draw-sidebar {
   background-color: var(--sidebar-bg-color, var(--headerbar-bg-color));
-  min-width: 84px;
+  min-width: 48px;
 }
 
 .draw-sidebar:dir(ltr) {
@@ -58,24 +58,15 @@
   opacity: 0.22;
 }
 
-.tool-color-well {
-  padding: 8px 6px 10px 6px;
-  border-top: 1px solid var(--border-color, alpha(currentColor, 0.14));
-}
-
-.tool-color-well colordialogbutton,
-.tool-color-well colordialogbutton > button {
-  min-height: 28px;
-  min-width: 34px;
-  padding: 0;
-  border-radius: 7px;
-}
-
 /* Permanent zero-jump Top Tool Options Bar */
 .context-tool-bar {
   background-color: var(--sidebar-bg-color, var(--headerbar-bg-color));
   border-bottom: 1px solid var(--border-color, alpha(currentColor, 0.14));
-  min-height: 42px;
+  min-height: 46px;
+}
+
+.context-tool-bar-inner {
+  min-height: 38px;
 }
 
 .active-tool-pill {
@@ -101,10 +92,16 @@
 
 .context-tool-bar colordialogbutton,
 .context-tool-bar colordialogbutton > button {
-  min-height: 26px;
+  min-height: 28px;
   min-width: 30px;
-  padding: 0;
+  padding: 2px;
   border-radius: 7px;
+}
+
+.context-tool-bar colordialogbutton colorswatch,
+.context-tool-bar colordialogbutton colorswatch > overlay {
+  min-height: 20px;
+  min-width: 22px;
 }
 
 /* Right Studio Inspector Sidebar */
@@ -215,19 +212,25 @@
   color: var(--accent-color);
 }
 
-/* Slim Photoshop-style document status strip */
+/* Bottom color, zoom & status strip */
 .bottom-studio-bar {
   background-color: var(--sidebar-bg-color, var(--headerbar-bg-color));
   border-top: 1px solid var(--border-color, alpha(currentColor, 0.14));
-  min-height: 30px;
+  min-height: 38px;
 }
 
 .bottom-studio-bar colordialogbutton,
 .bottom-studio-bar colordialogbutton > button {
   min-height: 28px;
   min-width: 32px;
-  padding: 0;
+  padding: 2px;
   border-radius: 7px;
+}
+
+.bottom-studio-bar colordialogbutton colorswatch,
+.bottom-studio-bar colordialogbutton colorswatch > overlay {
+  min-height: 20px;
+  min-width: 22px;
 }
 
 button.recent-color-btn,

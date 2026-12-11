@@ -2272,6 +2272,7 @@ fn run_live_move_hand_and_transform_tests() {
     flush_gtk_events();
 
     assert_eq!(canvas.imp().pan.get(), (0.0, 0.0));
+    assert!(!canvas.auto_select_layer());
 
     // 1. Hand pan stays centered at (0, 0) when image fits viewport
     canvas.set_tool(DrawTool::Hand);
@@ -2279,6 +2280,7 @@ fn run_live_move_hand_and_transform_tests() {
     canvas.imp().handle_drag_update(120.0, 80.0, false);
     canvas.imp().handle_drag_end(120.0, 80.0, false);
     assert_eq!(canvas.imp().pan.get(), (0.0, 0.0));
+    assert!(!canvas.auto_select_layer());
 
     // 2. Hand pan works when zoomed in without moving layer offsets
     canvas.set_zoom(2.5);
@@ -2291,6 +2293,7 @@ fn run_live_move_hand_and_transform_tests() {
     canvas.zoom_actual_pixels();
     canvas.zoom_reset();
     assert_eq!(canvas.imp().pan.get(), (0.0, 0.0));
+    assert!(!canvas.auto_select_layer());
 
     // 3. Space+Drag pans from non-Hand tools without modifying layer offsets
     canvas.set_zoom(2.5);
@@ -2320,6 +2323,7 @@ fn run_live_move_hand_and_transform_tests() {
         .imp()
         .handle_drag_end(20.0 * scale, 15.0 * scale, false);
     assert_eq!(canvas.imp().pan.get(), (0.0, 0.0));
+    assert!(!canvas.auto_select_layer());
     assert_eq!(canvas.active_layer_bounds(), Some((30, 25, 40, 30)));
 
     canvas.undo();
@@ -2402,7 +2406,28 @@ fn run_live_move_hand_and_transform_tests() {
     canvas.redo();
     assert_eq!(canvas.active_layer_bounds(), Some(resized));
 
-    // 9. Thumbnail rendering
+    // 9. Direct selection corner-handle resize from Move tool
+    canvas.set_tool(DrawTool::Move);
+    canvas.imp().selection.replace(Some((20.0, 20.0, 60.0, 50.0)));
+    assert!(canvas.imp().floating_selection.borrow().is_none());
+    let sel_hx = ox + 60.0 * scale;
+    let sel_hy = oy + 50.0 * scale;
+    canvas.imp().handle_drag_begin(sel_hx, sel_hy);
+    canvas
+        .imp()
+        .handle_drag_update(12.0 * scale, 10.0 * scale, false);
+    canvas
+        .imp()
+        .handle_drag_end(12.0 * scale, 10.0 * scale, false);
+    let sel_after = *canvas.imp().selection.borrow();
+    assert!(sel_after.is_some());
+    let sa = sel_after.unwrap();
+    assert!(sa.2 > 65.0 && sa.3 > 55.0);
+    canvas.undo();
+    assert_eq!(*canvas.imp().selection.borrow(), Some((20.0, 20.0, 60.0, 50.0)));
+    canvas.clear_selection();
+
+    // 10. Thumbnail rendering
     let t0 = canvas.layer_thumbnail(0, 36).unwrap();
     let t1 = canvas.layer_thumbnail(1, 36).unwrap();
     assert!(t0.width() <= 36 && t0.height() <= 36);

@@ -279,7 +279,7 @@ mod imp {
                 layer_move_orig: Cell::new(None),
                 layer_resize_orig: RefCell::new(None),
                 smart_guides: Cell::new((None, None)),
-                auto_select_layer: Cell::new(true),
+                auto_select_layer: Cell::new(false),
                 show_transform_controls: Cell::new(true),
                 space_pan_active: Cell::new(false),
                 last_pointer_img: Cell::new((-1, -1)),
@@ -5382,7 +5382,35 @@ impl imp::LpDrawCanvas {
             if let Some((sx0, sy0, sx1, sy1)) = *self.selection.borrow()
                 && self.active_layer_editable()
             {
-                let (x0, y0, x1, y1) = normalized_selection((sx0, sy0, sx1, sy1));
+                let norm = normalized_selection((sx0, sy0, sx1, sy1));
+                if let Some((scale, _, _)) = self.fit()
+                    && let Some(handle) =
+                        hit_test_selection_handle(norm, (image_x, image_y), scale)
+                    && handle != SelectionHandle::Move
+                    && self.lift_selection_rect((sx0, sy0, sx1, sy1))
+                {
+                    let orig_data = self
+                        .floating_selection
+                        .borrow_mut()
+                        .as_mut()
+                        .and_then(|f| {
+                            let rect = (
+                                f.current_pos.0,
+                                f.current_pos.1,
+                                f.current_pos.0 + f.width,
+                                f.current_pos.1 + f.height,
+                            );
+                            clone_surface(&mut f.surface).map(|s| (s, rect))
+                        });
+                    if let Some((orig_surf, rect)) = orig_data {
+                        *self.floating_resize_orig.borrow_mut() =
+                            Some((orig_surf, rect, handle, (image_x, image_y)));
+                        self.obj().set_cursor_from_name(Some(handle.cursor_name()));
+                        return;
+                    }
+                }
+
+                let (x0, y0, x1, y1) = norm;
                 let (img_w, img_h) = self.image_size().unwrap_or((0., 0.));
                 let x0 = x0.floor().clamp(0., img_w);
                 let y0 = y0.floor().clamp(0., img_h);

@@ -486,7 +486,7 @@
             <child type="end">
               <object class="GtkToggleButton" id="studio_sidebar_toggle">
                 <property name="icon-name">sidebar-show-right-symbolic</property>
-                <property name="active">true</property>
+                <property name="active">false</property>
                 <property name="tooltip-text" translatable="yes">Toggle Studio Panel</property>
                 <style>
                   <class name="flat" />
@@ -509,12 +509,15 @@
                 </style>
                 <property name="child">
                   <object class="GtkBox">
+                    <style>
+                      <class name="context-tool-bar-inner" />
+                    </style>
                     <property name="orientation">horizontal</property>
                     <property name="spacing">8</property>
                     <property name="margin-start">10</property>
                     <property name="margin-end">10</property>
-                    <property name="margin-top">5</property>
-                    <property name="margin-bottom">5</property>
+                    <property name="margin-top">4</property>
+                    <property name="margin-bottom">4</property>
                     <property name="valign">center</property>
                     <child>
                       <object class="GtkBox">
@@ -576,6 +579,7 @@
                         </child>
                         <child>
                           <object class="GtkSpinButton" id="draw_width">
+                            <property name="valign">center</property>
                             <property name="width-chars">3</property>
                             <property name="max-width-chars">4</property>
                             <property name="numeric">true</property>
@@ -651,7 +655,7 @@
                                 <child>
                                   <object class="GtkToggleButton" id="move_auto_select_btn">
                                     <property name="label" translatable="yes">Auto-Select</property>
-                                    <property name="active">true</property>
+                                    <property name="active">false</property>
                                     <property name="tooltip-text" translatable="yes">Click canvas pixel to select top non-transparent layer</property>
                                   </object>
                                 </child>
@@ -859,12 +863,15 @@
                                   </object>
                                 </child>
                                 <child>
-                                  <object class="GtkDropDown" id="shape_stroke_style_dropdown" />
+                                  <object class="GtkDropDown" id="shape_stroke_style_dropdown">
+                                    <property name="valign">center</property>
+                                  </object>
                                 </child>
                                 <child>
                                   <object class="GtkBox" id="shape_fill_options_box">
                                     <property name="orientation">horizontal</property>
                                     <property name="spacing">6</property>
+                                    <property name="valign">center</property>
                                     <child>
                                       <object class="GtkLabel">
                                         <property name="label" translatable="yes">Fill</property>
@@ -874,15 +881,19 @@
                                       </object>
                                     </child>
                                     <child>
-                                      <object class="GtkDropDown" id="shape_fill_mode_dropdown" />
+                                      <object class="GtkDropDown" id="shape_fill_mode_dropdown">
+                                        <property name="valign">center</property>
+                                      </object>
                                     </child>
                                     <child>
                                       <object class="GtkColorDialogButton" id="shape_fill_color">
+                                        <property name="valign">center</property>
                                         <property name="tooltip-text" translatable="yes">Shape Fill Color</property>
                                       </object>
                                     </child>
                                     <child>
                                       <object class="GtkToggleButton" id="draw_fill">
+                                        <property name="valign">center</property>
                                         <property name="label" translatable="yes">Fill</property>
                                         <property name="tooltip-text" translatable="yes">Fill Shape</property>
                                       </object>
@@ -902,6 +913,7 @@
                                     </child>
                                     <child>
                                       <object class="GtkSpinButton" id="shape_polygon_sides_spin">
+                                        <property name="valign">center</property>
                                         <property name="width-chars">2</property>
                                         <property name="numeric">true</property>
                                         <property name="adjustment">
@@ -1003,7 +1015,9 @@
                                   </object>
                                 </child>
                                 <child>
-                                  <object class="GtkDropDown" id="redact_mode_dropdown" />
+                                  <object class="GtkDropDown" id="redact_mode_dropdown">
+                                    <property name="valign">center</property>
+                                  </object>
                                 </child>
                               </object>
                             </property>
@@ -1040,6 +1054,7 @@
                                 <property name="valign">center</property>
                                 <child>
                                   <object class="GtkEntry" id="callout_caption_entry">
+                                    <property name="valign">center</property>
                                     <property name="width-chars">18</property>
                                     <property name="placeholder-text" translatable="yes">Speech bubble caption…</property>
                                   </object>
@@ -1078,7 +1093,9 @@
                                   </object>
                                 </child>
                                 <child>
-                                  <object class="GtkDropDown" id="crop_aspect_dropdown" />
+                                  <object class="GtkDropDown" id="crop_aspect_dropdown">
+                                    <property name="valign">center</property>
+                                  </object>
                                 </child>
                                 <child>
                                   <object class="GtkLabel">
@@ -1255,7 +1272,7 @@
                 <child>
                   <object class="GtkBox" id="draw_toolbar">
                     <property name="orientation">vertical</property>
-                    <property name="width-request">86</property>
+                    <property name="width-request">48</property>
                     <style>
                       <class name="draw-sidebar" />
                     </style>
@@ -1265,10 +1282,10 @@
                         <property name="hscrollbar-policy">never</property>
                         <property name="vscrollbar-policy">automatic</property>
                         <property name="child">
-                          <object class="GtkGrid" id="draw_toolbar_box">
-                            <property name="row-spacing">3</property>
-                            <property name="column-spacing">3</property>
-                            <property name="column-homogeneous">true</property>
+                          <object class="GtkBox" id="draw_toolbar_box">
+                            <property name="orientation">vertical</property>
+                            <property name="spacing">3</property>
+                            <property name="halign">center</property>
                             <property name="margin-top">6</property>
                             <property name="margin-bottom">6</property>
                             <property name="margin-start">6</property>
@@ -1284,10 +1301,6 @@
                                 <style>
                                   <class name="flat" />
                                 </style>
-                                <layout>
-                                  <property name="column">0</property>
-                                  <property name="row">0</property>
-                                </layout>
                               </object>
                             </child>
                             <child>
@@ -1297,10 +1310,6 @@
                                 <style>
                                   <class name="flat" />
                                 </style>
-                                <layout>
-                                  <property name="column">1</property>
-                                  <property name="row">0</property>
-                                </layout>
                               </object>
                             </child>
                             <child>
@@ -1310,10 +1319,6 @@
                                 <style>
                                   <class name="flat" />
                                 </style>
-                                <layout>
-                                  <property name="column">0</property>
-                                  <property name="row">1</property>
-                                </layout>
                               </object>
                             </child>
                             <child>
@@ -1323,20 +1328,11 @@
                                 <style>
                                   <class name="flat" />
                                 </style>
-                                <layout>
-                                  <property name="column">1</property>
-                                  <property name="row">1</property>
-                                </layout>
                               </object>
                             </child>
                             <child>
                               <object class="GtkSeparator">
                                 <property name="orientation">horizontal</property>
-                                <layout>
-                                  <property name="column">0</property>
-                                  <property name="row">2</property>
-                                  <property name="column-span">2</property>
-                                </layout>
                               </object>
                             </child>
                             <child>
@@ -1346,10 +1342,6 @@
                                 <style>
                                   <class name="flat" />
                                 </style>
-                                <layout>
-                                  <property name="column">0</property>
-                                  <property name="row">3</property>
-                                </layout>
                               </object>
                             </child>
                             <child>
@@ -1359,10 +1351,6 @@
                                 <style>
                                   <class name="flat" />
                                 </style>
-                                <layout>
-                                  <property name="column">1</property>
-                                  <property name="row">3</property>
-                                </layout>
                               </object>
                             </child>
                             <child>
@@ -1372,10 +1360,6 @@
                                 <style>
                                   <class name="flat" />
                                 </style>
-                                <layout>
-                                  <property name="column">0</property>
-                                  <property name="row">4</property>
-                                </layout>
                               </object>
                             </child>
                             <child>
@@ -1385,10 +1369,6 @@
                                 <style>
                                   <class name="flat" />
                                 </style>
-                                <layout>
-                                  <property name="column">1</property>
-                                  <property name="row">4</property>
-                                </layout>
                               </object>
                             </child>
                             <child>
@@ -1398,10 +1378,6 @@
                                 <style>
                                   <class name="flat" />
                                 </style>
-                                <layout>
-                                  <property name="column">0</property>
-                                  <property name="row">5</property>
-                                </layout>
                               </object>
                             </child>
                             <child>
@@ -1411,20 +1387,11 @@
                                 <style>
                                   <class name="flat" />
                                 </style>
-                                <layout>
-                                  <property name="column">1</property>
-                                  <property name="row">5</property>
-                                </layout>
                               </object>
                             </child>
                             <child>
                               <object class="GtkSeparator">
                                 <property name="orientation">horizontal</property>
-                                <layout>
-                                  <property name="column">0</property>
-                                  <property name="row">6</property>
-                                  <property name="column-span">2</property>
-                                </layout>
                               </object>
                             </child>
                             <child>
@@ -1434,10 +1401,6 @@
                                 <style>
                                   <class name="flat" />
                                 </style>
-                                <layout>
-                                  <property name="column">0</property>
-                                  <property name="row">7</property>
-                                </layout>
                               </object>
                             </child>
                             <child>
@@ -1447,10 +1410,6 @@
                                 <style>
                                   <class name="flat" />
                                 </style>
-                                <layout>
-                                  <property name="column">1</property>
-                                  <property name="row">7</property>
-                                </layout>
                               </object>
                             </child>
                             <child>
@@ -1460,10 +1419,6 @@
                                 <style>
                                   <class name="flat" />
                                 </style>
-                                <layout>
-                                  <property name="column">0</property>
-                                  <property name="row">8</property>
-                                </layout>
                               </object>
                             </child>
                             <child>
@@ -1473,10 +1428,6 @@
                                 <style>
                                   <class name="flat" />
                                 </style>
-                                <layout>
-                                  <property name="column">1</property>
-                                  <property name="row">8</property>
-                                </layout>
                               </object>
                             </child>
                             <child>
@@ -1486,10 +1437,6 @@
                                 <style>
                                   <class name="flat" />
                                 </style>
-                                <layout>
-                                  <property name="column">0</property>
-                                  <property name="row">9</property>
-                                </layout>
                               </object>
                             </child>
                             <child>
@@ -1499,20 +1446,11 @@
                                 <style>
                                   <class name="flat" />
                                 </style>
-                                <layout>
-                                  <property name="column">1</property>
-                                  <property name="row">9</property>
-                                </layout>
                               </object>
                             </child>
                             <child>
                               <object class="GtkSeparator">
                                 <property name="orientation">horizontal</property>
-                                <layout>
-                                  <property name="column">0</property>
-                                  <property name="row">10</property>
-                                  <property name="column-span">2</property>
-                                </layout>
                               </object>
                             </child>
                             <child>
@@ -1522,10 +1460,6 @@
                                 <style>
                                   <class name="flat" />
                                 </style>
-                                <layout>
-                                  <property name="column">0</property>
-                                  <property name="row">11</property>
-                                </layout>
                               </object>
                             </child>
                             <child>
@@ -1535,10 +1469,6 @@
                                 <style>
                                   <class name="flat" />
                                 </style>
-                                <layout>
-                                  <property name="column">1</property>
-                                  <property name="row">11</property>
-                                </layout>
                               </object>
                             </child>
                             <child>
@@ -1548,126 +1478,10 @@
                                 <style>
                                   <class name="flat" />
                                 </style>
-                                <layout>
-                                  <property name="column">0</property>
-                                  <property name="row">12</property>
-                                </layout>
                               </object>
                             </child>
                           </object>
                         </property>
-                      </object>
-                    </child>
-                    <child>
-                      <object class="GtkBox">
-                        <property name="orientation">vertical</property>
-                        <property name="spacing">6</property>
-                        <style>
-                          <class name="tool-color-well" />
-                        </style>
-                        <child>
-                          <object class="GtkBox">
-                            <property name="orientation">horizontal</property>
-                            <property name="spacing">4</property>
-                            <property name="halign">center</property>
-                            <child>
-                              <object class="GtkColorDialogButton" id="draw_color">
-                                <property name="tooltip-text" translatable="yes">Foreground Color</property>
-                              </object>
-                            </child>
-                            <child>
-                              <object class="GtkMenuButton" id="palette_menu_btn">
-                                <property name="direction">right</property>
-                                <property name="icon-name">pan-end-symbolic</property>
-                                <property name="tooltip-text" translatable="yes">Color Palette</property>
-                                <style>
-                                  <class name="bar-icon-btn" />
-                                  <class name="flat" />
-                                </style>
-                                <property name="popover">
-                                  <object class="GtkPopover">
-                                    <property name="child">
-                                      <object class="GtkBox">
-                                        <property name="orientation">vertical</property>
-                                        <property name="spacing">8</property>
-                                        <property name="margin-top">10</property>
-                                        <property name="margin-bottom">10</property>
-                                        <property name="margin-start">10</property>
-                                        <property name="margin-end">10</property>
-                                        <child>
-                                          <object class="GtkBox">
-                                            <property name="orientation">horizontal</property>
-                                            <property name="spacing">8</property>
-                                            <child>
-                                              <object class="GtkLabel">
-                                                <property name="label" translatable="yes">Palette</property>
-                                                <property name="hexpand">true</property>
-                                                <property name="xalign">0</property>
-                                                <style>
-                                                  <class name="heading" />
-                                                </style>
-                                              </object>
-                                            </child>
-                                            <child>
-                                              <object class="GtkLabel" id="color_hex_label">
-                                                <property name="label">#000000</property>
-                                                <style>
-                                                  <class name="monospace" />
-                                                  <class name="caption" />
-                                                  <class name="dimmed" />
-                                                </style>
-                                              </object>
-                                            </child>
-                                          </object>
-                                        </child>
-                                        <child>
-                                          <object class="GtkBox" id="palette_box">
-                                            <property name="orientation">vertical</property>
-                                            <property name="spacing">6</property>
-                                          </object>
-                                        </child>
-                                      </object>
-                                    </property>
-                                  </object>
-                                </property>
-                              </object>
-                            </child>
-                          </object>
-                        </child>
-                        <child>
-                          <object class="GtkBox">
-                            <property name="orientation">horizontal</property>
-                            <property name="spacing">4</property>
-                            <property name="halign">center</property>
-                            <child>
-                              <object class="GtkButton" id="recent_color_1">
-                                <property name="valign">center</property>
-                                <property name="tooltip-text" translatable="yes">Recent Color 1</property>
-                                <style>
-                                  <class name="recent-color-btn" />
-                                </style>
-                              </object>
-                            </child>
-                            <child>
-                              <object class="GtkButton" id="recent_color_2">
-                                <property name="valign">center</property>
-                                <property name="tooltip-text" translatable="yes">Recent Color 2</property>
-                                <style>
-                                  <class name="recent-color-btn" />
-                                </style>
-                              </object>
-                            </child>
-                            <child>
-                              <object class="GtkButton" id="recent_color_3">
-                                <property name="valign">center</property>
-                                <property name="tooltip-text" translatable="yes">Recent Color 3</property>
-                                <style>
-                                  <class name="recent-color-btn" />
-                                </style>
-                              </object>
-                            </child>
-                          </object>
-                        </child>
                       </object>
                     </child>
                   </object>
@@ -1678,7 +1492,7 @@
                     <property name="vexpand">true</property>
                     <property name="sidebar-position">end</property>
                     <property name="collapsed">false</property>
-                    <property name="show-sidebar">true</property>
+                    <property name="show-sidebar">false</property>
                     <property name="enable-show-gesture">false</property>
                     <property name="enable-hide-gesture">false</property>
                     <property name="min-sidebar-width">300</property>
@@ -2019,9 +1833,108 @@
                 <property name="spacing">6</property>
                 <property name="margin-start">8</property>
                 <property name="margin-end">10</property>
-                <property name="margin-top">2</property>
-                <property name="margin-bottom">2</property>
+                <property name="margin-top">4</property>
+                <property name="margin-bottom">4</property>
                 <property name="valign">center</property>
+                <child>
+                  <object class="GtkColorDialogButton" id="draw_color">
+                    <property name="valign">center</property>
+                    <property name="tooltip-text" translatable="yes">Foreground Color</property>
+                  </object>
+                </child>
+                <child>
+                  <object class="GtkButton" id="recent_color_1">
+                    <property name="valign">center</property>
+                    <property name="tooltip-text" translatable="yes">Recent Color 1</property>
+                    <style>
+                      <class name="recent-color-btn" />
+                    </style>
+                  </object>
+                </child>
+                <child>
+                  <object class="GtkButton" id="recent_color_2">
+                    <property name="valign">center</property>
+                    <property name="tooltip-text" translatable="yes">Recent Color 2</property>
+                    <style>
+                      <class name="recent-color-btn" />
+                    </style>
+                  </object>
+                </child>
+                <child>
+                  <object class="GtkButton" id="recent_color_3">
+                    <property name="valign">center</property>
+                    <property name="tooltip-text" translatable="yes">Recent Color 3</property>
+                    <style>
+                      <class name="recent-color-btn" />
+                    </style>
+                  </object>
+                </child>
+                <child>
+                  <object class="GtkMenuButton" id="palette_menu_btn">
+                    <property name="valign">center</property>
+                    <property name="direction">up</property>
+                    <property name="icon-name">pan-up-symbolic</property>
+                    <property name="tooltip-text" translatable="yes">Color Palette</property>
+                    <style>
+                      <class name="bar-icon-btn" />
+                      <class name="flat" />
+                    </style>
+                    <property name="popover">
+                      <object class="GtkPopover">
+                        <property name="child">
+                          <object class="GtkBox">
+                            <property name="orientation">vertical</property>
+                            <property name="spacing">8</property>
+                            <property name="margin-top">10</property>
+                            <property name="margin-bottom">10</property>
+                            <property name="margin-start">10</property>
+                            <property name="margin-end">10</property>
+                            <child>
+                              <object class="GtkBox">
+                                <property name="orientation">horizontal</property>
+                                <property name="spacing">8</property>
+                                <child>
+                                  <object class="GtkLabel">
+                                    <property name="label" translatable="yes">Palette</property>
+                                    <property name="hexpand">true</property>
+                                    <property name="xalign">0</property>
+                                    <style>
+                                      <class name="heading" />
+                                    </style>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="GtkLabel" id="color_hex_label">
+                                    <property name="label">#000000</property>
+                                    <style>
+                                      <class name="monospace" />
+                                      <class name="caption" />
+                                      <class name="dimmed" />
+                                    </style>
+                                  </object>
+                                </child>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="GtkBox" id="palette_box">
+                                <property name="orientation">vertical</property>
+                                <property name="spacing">6</property>
+                              </object>
+                            </child>
+                          </object>
+                        </property>
+                      </object>
+                    </property>
+                  </object>
+                </child>
+                <child>
+                  <object class="GtkSeparator">
+                    <property name="orientation">vertical</property>
+                    <style>
+                      <class name="bar-separator" />
+                    </style>
+                  </object>
+                </child>
                 <child>
                   <object class="GtkButton" id="zoom_out_btn">
                     <property name="icon-name">zoom-out-symbolic</property>

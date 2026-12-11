@@ -759,6 +759,21 @@ impl AdjustmentsPanel {
                     }
                     canvas_c.set_live_adjustments(adj, false);
 
+                    // The canvas keeps a preview armed only when the active layer
+                    // refused the edit (it is locked). Zeroing the sliders there
+                    // would leave the panel claiming "no adjustment" while the
+                    // canvas still shows one, with Reset already insensitive — so
+                    // report it and keep both the sliders and the preview intact.
+                    if canvas_c.has_pending_live_adjustments() {
+                        window.window_show_toast(
+                            &gettext(
+                                "The selected layer is locked. Unlock it to apply the adjustment.",
+                            ),
+                            adw::ToastPriority::Normal,
+                        );
+                        return;
+                    }
+
                     syncing_c.set(true);
                     for (spec, (sc, lbl)) in SLIDER_SPECS.iter().zip(sliders_c.iter()) {
                         sc.set_value(0.0);

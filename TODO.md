@@ -192,12 +192,12 @@ Các mục dưới đây đã được xác minh trực tiếp trong mã nguồn
 - **Hệ quả**: trên tài liệu ≥2 layer, preview cho thấy màu đã chỉnh trên **toàn ảnh ghép**, nhưng Apply chỉ đổi **một layer**. Ảnh sau khi Apply không khớp với những gì người dùng vừa thấy.
 - **Vì sao chưa sửa**: hai hướng đều là quyết định sản phẩm — (a) giới hạn preview chỉ trên layer đang chọn (cần thêm đường snapshot theo từng layer), hoặc (b) đổi commit để nướng vào mọi layer. Chưa có đặc tả nào nói Apply trên tài liệu nhiều layer phải làm gì.
 
-### L2. Layer bị khoá vẫn hiện preview chỉnh màu, rồi Apply âm thầm bỏ — **đã sửa một nửa**
+### L2. Apply trên layer khoá — **đã sửa**
 - **Preview**: nhánh preview trong [`set_live_adjustments`](src/widgets/draw.rs) (draw.rs:2509-2600) **không** kiểm tra `active_layer_editable()`.
 - **Commit**: nhánh commit thoát sớm khi `!imp.active_layer_editable()` (draw.rs:2612-2614); `is_active_editable()` là layers.rs:158-160 (`active_layer` tồn tại và `!locked`).
 - **Hệ quả cũ**: người dùng kéo slider trên layer đã khoá, thấy ảnh đổi màu, bấm Apply và không có gì xảy ra — không thông báo, không undo step. Nếu lưu ở trạng thái đó thì `save_draw()` nướng preview (thất bại), rồi vẫn ghi file **không có** chỉnh màu nhưng vẫn báo thành công.
-- **Đã sửa**: `save_draw()` (edit_window.rs:3169-3183) giờ kiểm tra `has_pending_live_adjustments()` **trước** khi commit; nếu `commit_pending_live_adjustments()` trả `false` (layer khoá) thì dừng, hiện `window_show_error` giải thích phải mở khoá hoặc Reset, và trả `false` — không ghi file sai lệch với màn hình.
-- **Còn lại**: bấm **Apply** trên layer khoá vẫn không có phản hồi nào (không toast). Đây thuần tuý là quyết định UX, chưa sửa.
+- **Đã sửa (lưu)**: `save_draw()` (edit_window.rs:3169-3185) kiểm tra `has_pending_live_adjustments()` **trước** khi commit; nếu `commit_pending_live_adjustments()` trả `false` (layer khoá) thì dừng, hiện `window_show_error` giải thích phải mở khoá hoặc Reset, và trả `false` — không ghi file sai lệch với màn hình.
+- **Đã sửa (Apply)**: handler Apply (panels.rs) kiểm tra `has_pending_live_adjustments()` **sau** khi commit; nếu preview vẫn còn treo thì layer đã từ chối chỉnh sửa, nên nó hiện toast "layer đang khoá" và **giữ nguyên** cả slider lẫn preview, thay vì zero slider (khi đó panel sẽ nói "không có chỉnh màu" trong khi màn hình vẫn đang hiện chỉnh màu, và Reset đã bị làm mờ).
 
 ### L3. Thả slider không tự commit (Apply là cố ý — **không phải bug**)
 - Không tồn tại plumbing drag-end nào trong `panels.rs` (không có `connect_change_value`, `GestureDrag`, `EventController`, `DragEnd`); chỉ có `connect_value_changed`.

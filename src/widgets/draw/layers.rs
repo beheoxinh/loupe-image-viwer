@@ -361,6 +361,19 @@ pub struct Layer {
     /// copy here would blow the 512 MB budget by an order of magnitude. Cloning the
     /// `Rc` is a refcount bump and zero bytes.
     pub base: Option<std::rc::Rc<cairo::ImageSurface>>,
+    /// Index of an object the next [`Layer::rebake`] must SKIP painting.
+    ///
+    /// Transient display state, never part of the document: it exists so re-editing a
+    /// Text object does not draw it twice — the object is still in `objects`, so a
+    /// rebake paints it, and the interactive editor overlays the same content on top,
+    /// which reads as a bolder/darker glyph while the user is typing.
+    ///
+    /// Skipping the PAINT is deliberately safer than removing the object from the
+    /// list: a stale index here merely fails to draw something for one frame, whereas
+    /// a stale index into a list that shrank could drop the user's content. Nothing
+    /// serialises this and `clone_layer` does not need to carry it, so it is cleared
+    /// by the callers that own the editing session.
+    pub hidden_object: Option<usize>,
 }
 
 impl Layer {
@@ -403,6 +416,7 @@ impl Layer {
             offset_y: 0,
             objects: Vec::new(),
             base: None,
+            hidden_object: None,
         }
     }
 
@@ -424,6 +438,12 @@ impl Layer {
             offset_y: self.offset_y,
             objects: self.objects.clone(),
             base: self.base.clone(),
+            // Deliberately NOT copied: `hidden_object` is transient display state for
+            // the live editing session, not part of the document. Carrying it into a
+            // snapshot would make an undo restore a layer whose object is still
+            // suppressed, so the user's content would stay invisible with no gesture
+            // that brings it back.
+            hidden_object: None,
         })
     }
 }
@@ -455,6 +475,7 @@ impl LayerStack {
                 offset_y: 0,
                 objects: Vec::new(),
                 base: None,
+                hidden_object: None,
             }],
             active_index: 0,
             next_id: 2,
@@ -870,6 +891,7 @@ impl LayerStack {
                 offset_y: 0,
                 objects: Vec::new(),
                 base: None,
+                hidden_object: None,
             },
         );
         self.active_index = insert_idx;
@@ -1053,6 +1075,7 @@ impl LayerStack {
             offset_y: 0,
             objects: Vec::new(),
             base: None,
+            hidden_object: None,
         }];
         self.active_index = 0;
         true
@@ -1166,6 +1189,7 @@ impl LayerStack {
                 offset_y,
                 objects: Vec::new(),
                 base: None,
+                hidden_object: None,
             },
         );
         self.active_index = insert_idx;

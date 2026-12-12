@@ -40,11 +40,21 @@
 
 use super::layers::{Layer, clone_surface};
 use super::text::{
-    TextAlign, TextBoxState, TextBoxStyle, configure_text_box_layout,
+    CalloutState, TextAlign, TextBoxState, TextBoxStyle, configure_text_box_layout,
     configure_text_layout, render_text_box,
 };
-use super::tools::{DrawTool, FillMode, StrokeStyle, paint_shape, paint_shape_styled};
+use super::tools::{
+    DrawTool, FillMode, SelectionHandle, SmoothStep, SmoothStroke, StrokeStyle, paint_shape,
+    paint_shape_styled,
+};
 use crate::deps::*;
+
+/// An axis-aligned box in layer-local coordinates: `(x0, y0, x1, y1)`.
+///
+/// A named alias rather than the bare tuple because resize geometry passes two of
+/// these around at once, and `((f64,f64,f64,f64), (f64,f64,f64,f64))` in a signature
+/// says nothing about which is the "from" and which is the "to".
+pub(super) type Rect = (f64, f64, f64, f64);
 
 /// A re-editable piece of content on a layer, in layer-local coordinates.
 ///
@@ -84,6 +94,67 @@ pub enum DrawObject {
         /// Commit-time marquee clip, layer-local. See [`DrawObject::Shape::clip`].
         clip: Option<(f64, f64, f64, f64)>,
     },
+    /// A speech/annotation bubble, re-editable like any other object.
+    ///
+    /// This variant is what stops a callout from being baked into pixels at commit
+    /// time. `CalloutState` is pure data and its painter (`draw_callout_bubble`)
+    /// needs only a Cairo context, so a callout can be replayed by a rebake exactly
+    /// like a shape or a text box. Geometry is layer-local, so both `bubble_rect` and
+    /// `tail_tip` are stored after subtracting the layer offset.
+    Callout {
+        state: CalloutState,
+        /// Commit-time marquee clip, layer-local. See [`DrawObject::Shape::clip`].
+        clip: Option<(f64, f64, f64, f64)>,
+    },
+    /// A freehand stroke, re-editable by REPLAYING its stored points.
+    ///
+    /// Only the three tools whose commit is a pure function of the point sequence are
+    /// stored this way: Pencil, Brush and Highlight. They never wrote `layer.surface`
+    /// during the drag (the preview lives in `stroke_tiles`), so the commit was the
+    /// only raster step and replacing it with an object loses nothing.
+    ///
+    /// The other three raster tools stay pixels on purpose, and cannot be replayed
+    /// from a point list:
+    ///
+    /// - **Eraser** composites with `Operator::Clear`, so the result depends on what
+    ///   was already underneath — replaying it over a different base erases something
+    ///   else.
+    /// - **Bucket** is defined by the SEED PIXEL's colour and its flood region, which
+    ///   is a property of the surface, not of the click point.
+    /// - **Clone** reads `src_snap`, a snapshot of the surface taken at drag start.
+    ///
+    /// Redact is a rectangle of pixel maths (mosaic/bar) and also stays raster.
+    ///
+    /// Points are stored in LAYER-LOCAL coordinates (the canvas works in image
+    /// coordinates and the layer is translated by `offset_x`/`offset_y`), for the same
+    /// reason every other variant's geometry is: the Move tool changes only the offset
+    /// and must not have to touch a single object.
+    Stroke {
+        tool: DrawTool,
+        points: Vec<(f64, f64)>,
+        /// Stroke width in layer units, already resolved through
+        /// `tools::stroke_line_width` — the same value the drag preview used.
+        width: f64,
+        /// Brush feather, 0.0 for a hard pencil. Captured so a later change to the
+        /// brush-softness slider cannot retroactively restyle this stroke.
+        softness: f64,
+        /// RGB plus the colour's own alpha. The preview painted segments at full
+        /// alpha when `grouped`, so the object must keep the rgb *and* the alpha
+        /// separately to replay it identically.
+        stroke_color: [f64; 4],
+        /// The alpha the finished stroke is composited with, i.e. `target_alpha`.
+        alpha: f64,
+        /// `true` when the stroke must composite ONCE as a group.
+        ///
+        /// This is not cosmetic. A translucent stroke that crosses itself paints the
+        /// crossing twice if its segments are painted one by one, so a self-overlap
+        /// visibly darkens. Grouping renders the whole path at full alpha into an
+        /// intermediate surface and composites that once, which is what makes the
+        /// crossing look like a single stroke.
+        grouped: bool,
+        /// Commit-time marquee clip, layer-local. See [`DrawObject::Shape::clip`].
+        clip: Option<(f64, f64, f64, f64)>,
+    },
 }
 
 impl DrawObject {
@@ -114,6 +185,68 @@ impl DrawObject {
                 )
             }
             DrawObject::Text { state, .. } => text_estimate_bounds(state),
+            DrawObject::Callout { state, .. } => super::text::callout_dirty_bounds(state),
+            DrawObject::Stroke { points, width, .. } => stroke_bounds(points, *width),
+        }
+    }
+
+    /// The box a RESIZE remap must use: [`DrawObject::bounds`] without the
+    /// display-only stroke margin.
+    ///
+    /// `bounds()` pads a shape by `shape_margin` on every side. That padding is an
+    /// affordance — it makes a hairline clickable and gives the selection outline
+    /// breathing room — and it is NOT geometry, so a remap must not scale it.
+    ///
+    /// Remapping padded→padded scales the margin itself by `to_w / from_w`, and the
+    /// residual `margin * (ratio - 1)` survives on top of an otherwise correct remap.
+    /// Measured: an object with a padded width of 108 px dragged by dx 10/20/30 landed
+    /// 0.370 / 0.741 / 1.111 px too wide (~3.7 % at dx 30). The drawn stroke grew
+    /// further than the handle moved, and the error grew with the drag.
+    ///
+    /// Resizing this box instead leaves the margin constant, so the padded box lands
+    /// exactly where the handle went and the stroke width does not change.
+    ///
+    /// For a callout the pad is `stroke_width + 4`, also constant during a drag, so it
+    /// gets the same treatment: the raw box is the union of the bubble and the tail,
+    /// which still maps both through one affine map.
+    pub fn raw_bounds(&self) -> (f64, f64, f64, f64) {
+        match self {
+            DrawObject::Shape { start, end, .. } => (
+                start.0.min(end.0),
+                start.1.min(end.1),
+                start.0.max(end.0),
+                start.1.max(end.1),
+            ),
+            // A text box's estimate is already unpadded: it starts at the anchor and
+            // extends by the measured width and height.
+            DrawObject::Text { .. } => self.bounds(),
+            DrawObject::Callout { state, .. } => {
+                let (x0, y0, x1, y1) = super::tools::normalized_selection(state.bubble_rect);
+                (
+                    x0.min(state.tail_tip.0),
+                    y0.min(state.tail_tip.1),
+                    x1.max(state.tail_tip.0),
+                    y1.max(state.tail_tip.1),
+                )
+            }
+            // A stroke's `bounds()` adds a CONSTANT margin (width/2 + 2), so the raw
+            // box is the point extrema alone. Feeding the padded box to a remap would
+            // scale that margin by the resize ratio — the same defect the shape path
+            // had.
+            DrawObject::Stroke { points, .. } => {
+                let Some(&first) = points.first() else {
+                    return (0., 0., 0., 0.);
+                };
+                let (mut x0, mut y0) = first;
+                let (mut x1, mut y1) = first;
+                for &(x, y) in &points[1..] {
+                    x0 = x0.min(x);
+                    y0 = y0.min(y);
+                    x1 = x1.max(x);
+                    y1 = y1.max(y);
+                }
+                (x0, y0, x1, y1)
+            }
         }
     }
 
@@ -214,6 +347,40 @@ impl DrawObject {
                 render_text_box(cr, &layout, state, *color, 1.0);
                 let _ = cr.restore();
             }
+            DrawObject::Callout { state, clip } => {
+                let _ = cr.save();
+                if let Some((x0, y0, x1, y1)) = *clip {
+                    cr.rectangle(x0, y0, x1 - x0, y1 - y0);
+                    cr.clip();
+                }
+                // Same painter the interactive overlay uses, so a committed callout
+                // is pixel-identical to the one the user was dragging. Re-implementing
+                // the bubble here would be a second source of truth for its shape.
+                super::text::draw_callout_bubble(cr, state);
+                let _ = cr.restore();
+            }
+            DrawObject::Stroke {
+                tool,
+                points,
+                width,
+                softness,
+                stroke_color,
+                alpha,
+                grouped,
+                clip,
+            } => {
+                paint_stroke(
+                    cr,
+                    *tool,
+                    points,
+                    *width,
+                    *softness,
+                    *stroke_color,
+                    *alpha,
+                    *grouped,
+                    *clip,
+                );
+            }
         }
     }
 
@@ -237,6 +404,106 @@ impl DrawObject {
                 state.x += dx;
                 state.y += dy;
             }
+            DrawObject::Callout { state, .. } => {
+                // Both the bubble and the tail move, or the tail would stay pinned to
+                // the old spot and the bubble would point at nothing.
+                state.bubble_rect = (
+                    state.bubble_rect.0 + dx,
+                    state.bubble_rect.1 + dy,
+                    state.bubble_rect.2 + dx,
+                    state.bubble_rect.3 + dy,
+                );
+                state.tail_tip = (state.tail_tip.0 + dx, state.tail_tip.1 + dy);
+            }
+            DrawObject::Stroke { points, .. } => {
+                // Every point moves: the stroke is nothing but its points.
+                for p in points.iter_mut() {
+                    p.0 += dx;
+                    p.1 += dy;
+                }
+            }
+        }
+    }
+
+    /// Remap this object so that the box `from` becomes the box `to`, both in
+    /// layer-local coordinates.
+    ///
+    /// This is the ONE primitive object resizing needs: the 8 handles produce a new
+    /// bounds, and this maps the object's own anchor points into it. Keeping it here
+    /// (rather than teaching the canvas about `Shape` vs `Text` internals) is what
+    /// stops the resize path from growing a second copy of each variant's geometry.
+    ///
+    /// Each axis is mapped affinely: `t = (p - from0) / from_size`, then
+    /// `p' = to0 + t * to_size`. For an axis whose `from` extent is ~0 the scale
+    /// falls back to 1.0, which makes that axis reduce exactly to the translate
+    /// delta `to0 - from0` — so a zero-height horizontal line still slides with the
+    /// handle instead of dividing by zero and producing `NaN` geometry.
+    pub fn remap_bounds(&mut self, from: (f64, f64, f64, f64), to: (f64, f64, f64, f64)) {
+        let (fx0, fy0, fx1, fy1) = super::tools::normalized_selection(from);
+        let (tx0, ty0, tx1, ty1) = super::tools::normalized_selection(to);
+        let fw = fx1 - fx0;
+        let fh = fy1 - fy0;
+        // Threshold rather than `== 0.0`: a degenerate extent arrives as a rounding
+        // artifact far more often than as an exact zero.
+        const EPS: f64 = 1e-9;
+        let sx = if fw.abs() > EPS { (tx1 - tx0) / fw } else { 1.0 };
+        let sy = if fh.abs() > EPS { (ty1 - ty0) / fh } else { 1.0 };
+        let map_x = |x: f64| tx0 + (x - fx0) * sx;
+        let map_y = |y: f64| ty0 + (y - fy0) * sy;
+
+        match self {
+            DrawObject::Shape { start, end, .. } => {
+                *start = (map_x(start.0), map_y(start.1));
+                *end = (map_x(end.0), map_y(end.1));
+            }
+            DrawObject::Text { state, .. } => {
+                state.x = map_x(state.x);
+                state.y = map_y(state.y);
+                // A text box with an explicit width is what "resize" can act on, so
+                // scale it with the horizontal extent. `None` means the box is sized
+                // by its own content, and there is no width to scale.
+                if let Some(w) = state.box_width {
+                    state.box_width = Some((w * sx).max(1.0));
+                }
+                // `font_size` is deliberately NOT scaled. Dragging a handle resizes
+                // the BOX, which re-wraps the text; it is not a font-size control.
+                // Scaling it here would also fight the style setters, which own
+                // font size.
+            }
+            DrawObject::Callout { state, .. } => {
+                // Remap the bubble's two corners, then the tail tip with the SAME
+                // affine map so the pointer stays attached to the bubble it belongs
+                // to. Mapping only the rect would leave the tail behind.
+                state.bubble_rect = (
+                    map_x(state.bubble_rect.0),
+                    map_y(state.bubble_rect.1),
+                    map_x(state.bubble_rect.2),
+                    map_y(state.bubble_rect.3),
+                );
+                state.tail_tip = (map_x(state.tail_tip.0), map_y(state.tail_tip.1));
+                // `font_size` and `stroke_width` are NOT scaled, for the same reason
+                // as a text box's: they are style, not geometry.
+            }
+            DrawObject::Stroke {
+                points, width, ..
+            } => {
+                // Every point goes through the same affine map as the other variants,
+                // so a resized stroke keeps its shape.
+                for p in points.iter_mut() {
+                    p.0 = map_x(p.0);
+                    p.1 = map_y(p.1);
+                }
+                // The WIDTH is scaled too, by the geometric mean of the two axis
+                // scales. Leaving it constant would make a stroke stretched to twice
+                // its length look untouched: the path would spread out while the ink
+                // stayed thin. The mean is the right single number because a stroke has
+                // one width but two scales — it keeps the ink's visual weight equal
+                // under a non-uniform resize instead of picking one axis arbitrarily.
+                let mean = (sx.abs() * sy.abs()).sqrt();
+                if mean.is_finite() && mean > 0.0 {
+                    *width *= mean;
+                }
+            }
         }
     }
 
@@ -251,6 +518,16 @@ impl DrawObject {
             DrawObject::Shape { .. } => inline,
             DrawObject::Text { state, .. } => {
                 inline + state.text.capacity() as u64 + state.family.capacity() as u64
+            }
+            DrawObject::Callout { state, .. } => {
+                inline + state.caption.capacity() as u64 + state.font_family.capacity() as u64
+            }
+            DrawObject::Stroke { points, .. } => {
+                // A stroke's only heap allocation is its point vector. Reporting just
+                // the inline size would let a long freehand stroke cost nothing against
+                // the 512 MB undo guard, and strokes are the one variant where the
+                // point count is effectively unbounded.
+                inline + (points.capacity() * std::mem::size_of::<(f64, f64)>()) as u64
             }
         }
     }
@@ -278,6 +555,29 @@ pub(super) fn objects_bytes(objects: &[DrawObject]) -> u64 {
     objects.iter().map(DrawObject::heap_bytes).sum()
 }
 
+/// Insert `new_object` into `objects`, REPLACING `replace_idx` when it is still valid.
+///
+/// This is the rule behind double-click-to-re-edit: committing an edit must not append
+/// a second copy of the text box the user was only trying to fix, so the object COUNT
+/// is unchanged across an edit->commit.
+///
+/// A `replace_idx` that is out of range — the object was deleted, or the list was
+/// reordered, while the editor was open — degrades to an append. It must never index
+/// out of bounds, and it must never overwrite whatever object slid into that slot.
+///
+/// Extracted from `commit_active_text` so the rule is unit-testable without a GTK
+/// canvas: GTK allows only one `init` per process and `tests.rs` owns that slot.
+pub(super) fn place_text_object(
+    objects: &mut Vec<DrawObject>,
+    replace_idx: Option<usize>,
+    new_object: DrawObject,
+) {
+    match replace_idx {
+        Some(idx) if idx < objects.len() => objects[idx] = new_object,
+        _ => objects.push(new_object),
+    }
+}
+
 /// Topmost-first hit test. Iterates in reverse because paint order is insertion
 /// order, so the last-painted object is the one the user sees on top.
 pub(super) fn hit_test_topmost(objects: &[DrawObject], p: (f64, f64), slack: f64) -> Option<usize> {
@@ -293,6 +593,197 @@ fn shape_margin(tool: DrawTool, width: f64) -> f64 {
         }
         _ => width / 2. + 2.,
     }
+}
+
+/// The `(from, to)` pair a resize of `original` by `(dx, dy)` on `handle` must remap.
+///
+/// **This is the function that keeps a resize from scaling its own display padding.**
+///
+/// The 8 handles are drawn on [`DrawObject::bounds`], which pads a shape by
+/// `shape_margin` on every edge. The pointer delta therefore applies to the PADDED
+/// edge, while the object's geometry is unpadded. Feeding the padded boxes to
+/// [`DrawObject::remap_bounds`] scales the margin by `to_w / from_w` and leaves a
+/// residual `margin * (ratio - 1)`: measured 0.370 / 0.741 / 1.111 px too wide at
+/// dx 10 / 20 / 30 for a 108 px padded box, i.e. the drawn stroke grew ~3.7 % further
+/// than the handle moved, and worse the further the drag went.
+///
+/// So the drag is re-expressed as a per-EDGE delta and applied to the RAW box. A
+/// handle moves exactly one or two edges; the other edges get a delta of exactly
+/// zero, so the object resizes rather than shifting. Expressing it this way needs no
+/// knowledge of any variant's padding, which is why it is exact for shapes, text
+/// boxes and callouts alike.
+///
+/// The edge deltas are derived from the handle DIRECTLY rather than by diffing
+/// [`super::tools::resize_selection_bounds`]. That function normalizes its result, so a
+/// handle dragged past the opposite edge silently swaps which edge is which: diffing it
+/// would then feed both edges the wrong sign and the object would jump instead of
+/// collapsing. Deriving the deltas here keeps "which edge is being dragged" intact
+/// until the clamp runs.
+///
+/// Keeping this out of the widget is deliberate: it is the whole arithmetic of a
+/// resize tick and it is testable with no GTK and no canvas.
+pub(super) fn raw_resize_boxes(
+    original: &DrawObject,
+    handle: SelectionHandle,
+    dx: f64,
+    dy: f64,
+) -> (Rect, Rect) {
+    let raw_from = original.raw_bounds();
+    let (rx0, ry0, rx1, ry1) = super::tools::normalized_selection(raw_from);
+    // Which signed delta each of the four edges receives. `Move` is not reachable from
+    // the resize path (the caller filters it out) but is handled as a translate so this
+    // function has no panicking arm.
+    let (dx0, dy0, dx1, dy1) = match handle {
+        SelectionHandle::Move => (dx, dy, dx, dy),
+        SelectionHandle::TopLeft => (dx, dy, 0., 0.),
+        SelectionHandle::Top => (0., dy, 0., 0.),
+        SelectionHandle::TopRight => (0., dy, dx, 0.),
+        SelectionHandle::Left => (dx, 0., 0., 0.),
+        SelectionHandle::Right => (0., 0., dx, 0.),
+        SelectionHandle::BottomLeft => (dx, 0., 0., dy),
+        SelectionHandle::Bottom => (0., 0., 0., dy),
+        SelectionHandle::BottomRight => (0., 0., dx, dy),
+    };
+    let mut raw_to = (rx0 + dx0, ry0 + dy0, rx1 + dx1, ry1 + dy1);
+    // Clamp in RAW space: a handle dragged past the opposite edge must shrink the object
+    // to its minimum rather than invert it. The edge the handle does NOT own stays
+    // exactly where it was, so this grows away from the handle -- the same behaviour the
+    // padded-space clamp had, expressed on the box that is actually remapped.
+    const MIN_EXTENT: f64 = 1.0;
+    if raw_to.2 - raw_to.0 < MIN_EXTENT {
+        if dx0 != 0. {
+            raw_to.0 = raw_to.2 - MIN_EXTENT;
+        } else {
+            raw_to.2 = raw_to.0 + MIN_EXTENT;
+        }
+    }
+    if raw_to.3 - raw_to.1 < MIN_EXTENT {
+        if dy0 != 0. {
+            raw_to.1 = raw_to.3 - MIN_EXTENT;
+        } else {
+            raw_to.3 = raw_to.1 + MIN_EXTENT;
+        }
+    }
+    (raw_from, raw_to)
+}
+
+/// Replay a freehand stroke by regenerating its [`SmoothStep`] sequence and painting it.
+///
+/// This is the whole of "freehand is re-editable": the points are the document, and
+/// every repaint derives the pixels from them. `SmoothStroke::push_point` is a pure
+/// function of the point sequence — its 0.25 px de-dupe compares against the last
+/// ACCEPTED point, which makes it idempotent on an already-filtered list — so replaying
+/// a stored list reproduces the identical step sequence the drag produced, including
+/// the leading `Dot` and the trailing half-segment from `finish()`.
+///
+/// `grouped` must composite ONCE. Painting a translucent stroke segment-by-segment
+/// composites each segment over the previous one, so a stroke that crosses itself
+/// darkens visibly at the crossing. Grouping renders the whole path at full alpha into
+/// an intermediate surface and composites that once, which is why the translucent and
+/// Highlight cases look like a single stroke.
+///
+/// An empty point list paints nothing at all: there is no geometry to replay, and a
+/// stroke object is only ever created from a non-empty drag.
+#[allow(clippy::too_many_arguments)]
+fn paint_stroke(
+    cr: &cairo::Context,
+    tool: DrawTool,
+    points: &[(f64, f64)],
+    width: f64,
+    softness: f64,
+    stroke_color: [f64; 4],
+    alpha: f64,
+    grouped: bool,
+    clip: Option<(f64, f64, f64, f64)>,
+) {
+    let Some(&first) = points.first() else {
+        return;
+    };
+    let _ = cr.save();
+    if let Some((x0, y0, x1, y1)) = clip {
+        cr.rectangle(x0, y0, x1 - x0, y1 - y0);
+        cr.clip();
+    }
+    // A grouped stroke paints its segments at FULL alpha inside the group and applies
+    // the stroke's alpha once, when the group is composited. An ungrouped (opaque)
+    // stroke has nothing to composite, so it paints at its own alpha directly.
+    let seg_alpha = if grouped { 1.0 } else { alpha };
+    let color = [stroke_color[0], stroke_color[1], stroke_color[2], seg_alpha];
+
+    if grouped {
+        cr.push_group();
+    }
+
+    let paint_step = |step: &SmoothStep| match tool {
+        DrawTool::Brush => {
+            // The DRAG path, deliberately: a soft brush dab stamped along the step.
+            // The click path builds a radial alpha MASK instead (see
+            // `create_radial_alpha_mask`), so a one-point replay will not byte-match a
+            // single click on this tool. That asymmetry is pre-existing and is kept
+            // rather than papered over, because changing the click path would change
+            // the look of a dab the user already knows.
+            if let SmoothStep::Dot(p) = *step {
+                super::tools::paint_soft_brush_stroke(cr, p, p, width, softness, color);
+            } else {
+                super::tools::paint_soft_brush_step(cr, step, width, softness, color);
+            }
+        }
+        DrawTool::Pencil => {
+            super::tools::paint_pencil_step(cr, step, width, color);
+        }
+        _ => {
+            // Highlight (and any future solid stroke): the same round-capped stroke the
+            // drag preview used.
+            cr.set_line_cap(cairo::LineCap::Round);
+            cr.set_line_join(cairo::LineJoin::Round);
+            cr.set_line_width(width);
+            cr.set_operator(cairo::Operator::Over);
+            cr.set_source_rgba(color[0], color[1], color[2], color[3]);
+            step.stroke_to(cr);
+        }
+    };
+
+    // Replay: the leading dot, then one step per accepted point, then the trailing
+    // half-segment. Same order the drag emitted them in.
+    let mut smooth = SmoothStroke::with_start(first.0, first.1);
+    paint_step(&SmoothStep::Dot(first));
+    for &(x, y) in &points[1..] {
+        if let Some(step) = smooth.push_point(x, y) {
+            paint_step(&step);
+        }
+    }
+    if let Some(step) = smooth.finish() {
+        paint_step(&step);
+    }
+
+    if grouped && cr.pop_group_to_source().is_ok() {
+        cr.set_operator(cairo::Operator::Over);
+        let _ = cr.paint_with_alpha(alpha);
+    }
+    let _ = cr.restore();
+}
+
+/// Bounds of a freehand stroke: the point extrema expanded by `width / 2 + 2`.
+///
+/// The `+ 2` matches [`shape_margin`]'s constant so a stroke and a shape of the same
+/// width get the same breathing room in the selection affordance. An EMPTY point list
+/// returns a zero-size box at the origin rather than `inf`/`NaN` or a panic: a stroke
+/// with no points paints nothing and is only reachable through a corrupt or
+/// unresolvable replay, so it must be harmless, not fatal.
+fn stroke_bounds(points: &[(f64, f64)], width: f64) -> (f64, f64, f64, f64) {
+    let Some(&first) = points.first() else {
+        return (0., 0., 0., 0.);
+    };
+    let (mut x0, mut y0) = first;
+    let (mut x1, mut y1) = first;
+    for &(x, y) in &points[1..] {
+        x0 = x0.min(x);
+        y0 = y0.min(y);
+        x1 = x1.max(x);
+        y1 = y1.max(y);
+    }
+    let margin = (width / 2.0).max(0.0) + 2.0;
+    (x0 - margin, y0 - margin, x1 + margin, y1 + margin)
 }
 
 /// Rough text bounds; see [`DrawObject::bounds`] for why this is an estimate.
@@ -385,7 +876,20 @@ impl Layer {
         cr.set_operator(cairo::Operator::Over);
         cr.set_antialias(cairo::Antialias::Default);
         let image_width = width as f64;
-        for obj in &self.objects {
+        let skip = self.hidden_object;
+        for (idx, obj) in self.objects.iter().enumerate() {
+            // A TRANSIENT skip, used by the live text editor: the object being
+            // re-edited is still in this list (which keeps its index stable and makes
+            // the commit a replace), but the editor draws the same content on top of
+            // it. Painting both makes the text look bolder while it is being edited.
+            //
+            // Skipping the PAINT — rather than removing the object from the list — is
+            // the deliberately safe direction: a stale `hidden_object` index merely
+            // fails to draw something for one frame, whereas dropping the object could
+            // lose the user's content.
+            if Some(idx) == skip {
+                continue;
+            }
             // Each object clips itself to its own commit-time marquee.
             obj.paint(&cr, image_width);
         }
@@ -423,6 +927,646 @@ impl Layer {
 mod tests {
     use super::*;
     use crate::widgets::draw::text::ActiveText;
+
+    /// A shape object with explicit start/end, so a remap can be checked exactly.
+    fn rect_object(start: (f64, f64), end: (f64, f64)) -> DrawObject {
+        DrawObject::Shape {
+            tool: DrawTool::Rectangle,
+            start,
+            end,
+            width: 0.0,
+            stroke_color: [1., 0., 0., 1.],
+            fill_color: [0., 0., 0., 0.],
+            stroke_style: StrokeStyle::Solid,
+            // StrokeOnly with width 0 makes `bounds()` equal start/end exactly, so the
+            // assertions below are about the remap and not about stroke margins.
+            fill_mode: FillMode::StrokeOnly,
+            clip: None,
+        }
+    }
+
+    /// A text object with the given box width (or `None` for content-sized).
+    fn text_object(x: f64, y: f64, box_width: Option<f64>) -> DrawObject {
+        let mut state = TextBoxState::from_active_text(
+            &ActiveText {
+                x,
+                y,
+                text: "hello".into(),
+                family: "Sans".into(),
+                font_size: 20.0,
+                bold: false,
+                italic: false,
+                wrap: box_width.is_some(),
+            },
+            &TextBoxStyle::default(),
+            box_width,
+        );
+        state.box_width = box_width;
+        DrawObject::Text {
+            state,
+            color: gdk::RGBA::new(1., 1., 1., 1.),
+            clip: None,
+        }
+    }
+
+    /// The raw `(start, end)` of a shape, which is what `remap_bounds` actually
+    /// rewrites. Deliberately NOT `bounds()`: that adds `shape_margin` (width/2 + 2),
+    /// so asserting on it would test the margin as much as the remap.
+    fn shape_points(obj: &DrawObject) -> ((f64, f64), (f64, f64)) {
+        match obj {
+            DrawObject::Shape { start, end, .. } => (*start, *end),
+            _ => unreachable!("not a shape"),
+        }
+    }
+
+    /// **Object resize is LINEAR per tick — the Wave 2 regression, pinned.**
+    ///
+    /// The bug: `resize_active_object` remapped the object AS IT CURRENTLY STOOD while
+    /// passing the PRESS-TIME bounds as `from`. Tick 2 therefore scaled geometry that
+    /// tick 1 had already scaled, using a scale factor derived from the original frame,
+    /// so the error compounded instead of tracking the pointer.
+    ///
+    /// The fix is the reset this test encodes: each tick starts from a clone of the
+    /// press-time original and remaps THAT. The measured consequence, for a 10x10 rect
+    /// at the origin dragged by the Right handle, was width 27 -> 37 -> 47 instead of
+    /// 22.88 -> 41.57 -> 102.57.
+    ///
+    /// The second half of the test replays the OLD non-resetting sequence and asserts it
+    /// DIVERGES, so this cannot pass against a re-broken implementation: a test that only
+    /// checked the good path would still be green if the reset were deleted and the
+    /// numbers happened to agree on tick 1.
+    #[test]
+    fn unit_resize_drag_is_linear_per_tick_not_compounding() {
+        // Press-time geometry: a 10x10 box. `bounds()` is what the drag uses as `from`,
+        // and it includes the 2px shape margin, which does NOT scale.
+        let original = rect_object((0., 0.), (10., 10.));
+        let from = original.bounds();
+        let original_width = from.2 - from.0;
+        assert!(original_width > 0., "fixture must have a positive width");
+
+        // Three ticks of a rightward drag, cumulative dx.
+        let mut widths = Vec::new();
+        for dx in [10., 20., 30.] {
+            // THE FIX: reset to press-time geometry, then remap from the press-time box.
+            let mut obj = original.clone();
+            obj.remap_bounds(from, (from.0, from.1, from.2 + dx, from.3));
+            let b = obj.bounds();
+            widths.push(b.2 - b.0);
+        }
+
+        // The stroke margin is a constant that does not scale, so the measured width is
+        // `original_width + dx * scale` where the remap's scale applies only to the
+        // anchor points. What must hold is that growth is LINEAR in dx.
+        let d1 = widths[1] - widths[0];
+        let d2 = widths[2] - widths[1];
+        assert!(
+            (d1 - d2).abs() < 1e-9,
+            "width growth must be LINEAR per tick, got steps {d1} then {d2} (widths {widths:?})"
+        );
+        assert!(
+            widths[0] < widths[1] && widths[1] < widths[2],
+            "widths must grow monotonically, got {widths:?}"
+        );
+
+        // And the OLD, broken sequence must NOT be linear — proving the test discriminates.
+        let mut compounding = original.clone();
+        let mut broken = Vec::new();
+        for dx in [10., 20., 30.] {
+            // No reset: remap the already-mutated object, still using the press-time box.
+            compounding.remap_bounds(from, (from.0, from.1, from.2 + dx, from.3));
+            let b = compounding.bounds();
+            broken.push(b.2 - b.0);
+        }
+        let b1 = broken[1] - broken[0];
+        let b2 = broken[2] - broken[1];
+        assert!(
+            (b1 - b2).abs() > 1e-6,
+            "the OLD non-resetting sequence must diverge for this test to mean anything, \
+             but its steps were {b1} then {b2} (widths {broken:?})"
+        );
+    }
+
+    /// **Wave 2 follow-up: a resize must not scale the object's DISPLAY margin.**
+    ///
+    /// `bounds()` pads a shape by `shape_margin` on every edge so a hairline stays
+    /// clickable. The handles are drawn on that padded box, so the pointer delta applies
+    /// to a padded edge — but the padding is an affordance, not geometry. Remapping
+    /// padded→padded scales the margin by `to_w / from_w` and leaves a residual
+    /// `margin * (ratio - 1)`, so the drawn stroke outgrows the handle by a growing
+    /// amount: the lead measured 0.370 / 0.741 / 1.111 px at dx 10 / 20 / 30 on a
+    /// 108 px padded box (~3.7 % at dx 30).
+    ///
+    /// `raw_resize_boxes` removes it by converting the drag into a per-edge delta on the
+    /// RAW box. The property asserted here is the one a user can see: the dragged edge
+    /// of the PADDED box lands exactly where the pointer went, for every tick, and the
+    /// stroke width never changes.
+    ///
+    /// The last block replays the padded→padded remap and asserts it FAILS that
+    /// property, so the test cannot pass against the old arithmetic.
+    #[test]
+    fn unit_resize_remaps_raw_geometry_so_the_margin_never_scales() {
+        // A 100x100 rect with the DEFAULT stroke width (4.0), so the margin is real:
+        // shape_margin(Rectangle, 4.0) = 4.0, giving a 108 px padded box — the exact
+        // fixture the lead's 0.370 / 0.741 / 1.111 px measurements were taken on.
+        let mut original = rect_object((0., 0.), (100., 100.));
+        if let DrawObject::Shape { width, fill_mode, .. } = &mut original {
+            *width = 4.0;
+            *fill_mode = FillMode::StrokeOnly;
+        }
+        let padded_from = original.bounds();
+        let padded_width = padded_from.2 - padded_from.0;
+        assert!(
+            (padded_width - 108.).abs() < 1e-9,
+            "fixture must have the 108 px padded width the lead measured, got {padded_width}"
+        );
+        let stroke_width = 4.0;
+
+        for dx in [10., 20., 30.] {
+            let (from, to) = raw_resize_boxes(&original, SelectionHandle::Right, dx, 0.);
+            // The remap the resize tick performs.
+            let mut obj = original.clone();
+            obj.remap_bounds(from, to);
+            // Stroke width is style, not geometry, and must be untouched.
+            match &obj {
+                DrawObject::Shape { width, .. } => assert!(
+                    (*width - stroke_width).abs() < 1e-12,
+                    "stroke width must not change on resize: {stroke_width} -> {width}"
+                ),
+                _ => unreachable!(),
+            }
+            let padded_to = obj.bounds();
+            // THE PROPERTY: the dragged (right) edge of the padded box is exactly where
+            // the pointer put it, and the opposite edge did not move.
+            assert!(
+                (padded_to.2 - (padded_from.2 + dx)).abs() < 1e-9,
+                "dx={dx}: dragged edge must land exactly at {} but was {}",
+                padded_from.2 + dx,
+                padded_to.2
+            );
+            assert!(
+                (padded_to.0 - padded_from.0).abs() < 1e-9,
+                "dx={dx}: the undragged left edge must not move, {} -> {}",
+                padded_from.0,
+                padded_to.0
+            );
+            // And therefore the padded width is exactly original + dx, with no margin
+            // residual at all.
+            let padded_width_now = padded_to.2 - padded_to.0;
+            assert!(
+                (padded_width_now - (padded_width + dx)).abs() < 1e-9,
+                "dx={dx}: padded width must be {padded_width} + {dx}, got {padded_width_now} \
+                 (residual {} px)",
+                padded_width_now - (padded_width + dx)
+            );
+        }
+
+        // DISCRIMINATION: the old padded→padded remap must FAIL that exactness, otherwise
+        // this test would be green for the buggy implementation too.
+        let mut old_style_residuals = Vec::new();
+        for dx in [10., 20., 30.] {
+            let padded_to_proposed = crate::widgets::draw::tools::resize_selection_bounds(
+                padded_from,
+                SelectionHandle::Right,
+                dx,
+                0.,
+            );
+            let mut obj = original.clone();
+            obj.remap_bounds(padded_from, padded_to_proposed);
+            let b = obj.bounds();
+            old_style_residuals.push((b.2 - (padded_from.2 + dx)).abs());
+        }
+        assert!(
+            old_style_residuals.iter().all(|r| *r > 0.1),
+            "the OLD padded remap must leave a visible residual for this test to mean \
+             anything, but the residuals were {old_style_residuals:?}"
+        );
+        // The lead measured ~0.370 / 0.741 / 1.111; assert the shape of that growth so a
+        // regression that merely halves it still fails.
+        assert!(
+            old_style_residuals[2] > old_style_residuals[0] * 2.5,
+            "the old residual must GROW with the drag, got {old_style_residuals:?}"
+        );
+    }
+
+    /// A resize must still be LINEAR per tick once the boxes are raw: the raw fix must
+    /// not reintroduce the compounding bug it was layered on top of.
+    #[test]
+    fn unit_resize_raw_boxes_are_linear_per_tick_too() {
+        let mut original = rect_object((0., 0.), (100., 100.));
+        if let DrawObject::Shape { width, fill_mode, .. } = &mut original {
+            *width = 4.0;
+            *fill_mode = FillMode::StrokeOnly;
+        }
+        let mut widths = Vec::new();
+        for dx in [10., 20., 30.] {
+            let (from, to) = raw_resize_boxes(&original, SelectionHandle::Right, dx, 0.);
+            let mut obj = original.clone();
+            obj.remap_bounds(from, to);
+            let b = obj.bounds();
+            widths.push(b.2 - b.0);
+        }
+        let d1 = widths[1] - widths[0];
+        let d2 = widths[2] - widths[1];
+        assert!(
+            (d1 - d2).abs() < 1e-9,
+            "raw resize must stay linear per tick, got steps {d1} then {d2} (widths {widths:?})"
+        );
+        assert!(
+            (widths[0] - 118.).abs() < 1e-9
+                && (widths[1] - 128.).abs() < 1e-9
+                && (widths[2] - 138.).abs() < 1e-9,
+            "widths must be exactly padded_width + dx (118/128/138), got {widths:?}"
+        );
+    }
+
+    /// **A corner handle moves two edges and nothing else.** Guards against the wrong fix
+    /// for the margin bug: shrinking `to` on all four sides would translate the object
+    /// instead of resizing it.
+    #[test]
+    fn unit_resize_corner_handle_moves_only_its_two_edges() {
+        let mut original = rect_object((10., 20.), (110., 120.));
+        if let DrawObject::Shape { width, fill_mode, .. } = &mut original {
+            *width = 4.0;
+            *fill_mode = FillMode::StrokeOnly;
+        }
+        let (from, to) = raw_resize_boxes(&original, SelectionHandle::BottomRight, 15., 25.);
+        // Raw geometry unchanged on the untouchable top-left corner.
+        assert!((from.0 - 10.).abs() < 1e-9 && (from.1 - 20.).abs() < 1e-9);
+        assert!(
+            (to.0 - from.0).abs() < 1e-9 && (to.1 - from.1).abs() < 1e-9,
+            "BottomRight must not move the top-left corner: {from:?} -> {to:?}"
+        );
+        // Raw geometry of the dragged corner moves by exactly the pointer delta.
+        assert!(
+            (to.2 - (from.2 + 15.)).abs() < 1e-9,
+            "right edge must move by dx=15: {} -> {}",
+            from.2,
+            to.2
+        );
+        assert!(
+            (to.3 - (from.3 + 25.)).abs() < 1e-9,
+            "bottom edge must move by dy=25: {} -> {}",
+            from.3,
+            to.3
+        );
+    }
+
+    /// A handle dragged past the opposite edge clamps to a 1 px extent instead of
+    /// inverting, now that the clamp happens in raw space.
+    #[test]
+    fn unit_resize_raw_clamp_prevents_inversion() {
+        let mut original = rect_object((0., 0.), (100., 100.));
+        if let DrawObject::Shape { width, fill_mode, .. } = &mut original {
+            *width = 4.0;
+            *fill_mode = FillMode::StrokeOnly;
+        }
+        // Drag the RIGHT handle far past the left edge. The left edge is not being
+        // dragged, so it must stay at 0 and the right edge must clamp to 1.
+        let (from, to) = raw_resize_boxes(&original, SelectionHandle::Right, -500., 0.);
+        assert!((from.0 - 0.).abs() < 1e-9, "raw from must be the raw box, got {from:?}");
+        assert!(
+            (to.0 - 0.).abs() < 1e-9,
+            "the undragged left edge must not move, got {}",
+            to.0
+        );
+        assert!(
+            (to.2 - to.0 - 1.0).abs() < 1e-9,
+            "a collapsed axis must clamp to the 1 px minimum, got box {to:?}"
+        );
+        // The same from the other side: dragging LEFT past the right edge pins the left
+        // edge 1 px to the LEFT of the fixed right edge; it must not flip the box.
+        let (_, to) = raw_resize_boxes(&original, SelectionHandle::Left, 500., 0.);
+        assert!(
+            (to.2 - 100.).abs() < 1e-9,
+            "the undragged right edge must not move, got {}",
+            to.2
+        );
+        assert!(
+            (to.2 - to.0 - 1.0).abs() < 1e-9,
+            "a collapsed axis must clamp to the 1 px minimum, got box {to:?}"
+        );
+    }
+
+    /// A `DrawObject::Stroke` fixture with explicit points and a known width.
+    fn stroke_object(points: Vec<(f64, f64)>, width: f64) -> DrawObject {
+        DrawObject::Stroke {
+            tool: DrawTool::Pencil,
+            points,
+            width,
+            softness: 0.5,
+            stroke_color: [1., 0., 0., 1.],
+            alpha: 1.0,
+            grouped: false,
+            clip: None,
+        }
+    }
+
+    /// **A stroke with NO points must be harmless.**
+    ///
+    /// It is only reachable through a corrupt or unresolvable replay, so it must paint
+    /// nothing and report a degenerate-but-finite bounds — never `inf`, `NaN` or a
+    /// panic. `f64::MAX`/`NaN` leaking into a bounds would poison the selection
+    /// affordance and the dirty rect of every following repaint.
+    #[test]
+    fn unit_stroke_with_no_points_paints_nothing_and_has_safe_bounds() {
+        let obj = stroke_object(Vec::new(), 4.0);
+        let (x0, y0, x1, y1) = obj.bounds();
+        assert!(
+            [x0, y0, x1, y1].iter().all(|v| v.is_finite()),
+            "empty-stroke bounds must be finite, got {x0}, {y0}, {x1}, {y1}"
+        );
+        assert_eq!(
+            (x0, y0, x1, y1),
+            (0., 0., 0., 0.),
+            "an empty stroke must report the zero box at the origin"
+        );
+        // Painting it must not panic and must leave the surface untouched.
+        let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 16, 16).expect("surface");
+        {
+            let cr = cairo::Context::new(&surf).expect("cr");
+            cr.set_source_rgba(0., 0., 0., 0.);
+            let _ = cr.paint();
+        }
+        surf.flush();
+        let snapshot = |surface: &mut cairo::ImageSurface| -> Vec<u8> {
+            surface.flush();
+            let stride = surface.stride() as usize;
+            let height = surface.height() as usize;
+            let data = surface.data().expect("surface readable");
+            data[..stride * height].to_vec()
+        };
+        let before = snapshot(&mut surf);
+        {
+            let cr = cairo::Context::new(&surf).expect("cr");
+            obj.paint(&cr, 16.0);
+        }
+        assert_eq!(
+            snapshot(&mut surf),
+            before,
+            "an empty stroke must paint nothing"
+        );
+        // And a hit test must not panic.
+        assert!(!obj.hit_test((5., 5.), 3.0));
+    }
+
+    /// Bounds grow monotonically with the point set, and cover every point.
+    #[test]
+    fn unit_stroke_bounds_cover_every_point() {
+        let two = stroke_object(vec![(10., 10.), (30., 50.)], 4.0);
+        let (x0, y0, x1, y1) = two.bounds();
+        // width/2 + 2 = 4.0 margin on every side.
+        assert!((x0 - 6.).abs() < 1e-9, "x0 must be 10 - 4, got {x0}");
+        assert!((y0 - 6.).abs() < 1e-9, "y0 must be 10 - 4, got {y0}");
+        assert!((x1 - 34.).abs() < 1e-9, "x1 must be 30 + 4, got {x1}");
+        assert!((y1 - 54.).abs() < 1e-9, "y1 must be 50 + 4, got {y1}");
+
+        // A 5-point stroke that reaches further must strictly contain the 2-point one.
+        let five = stroke_object(
+            vec![(10., 10.), (20., 20.), (30., 50.), (0., 70.), (-10., 40.)],
+            4.0,
+        );
+        let (fx0, fy0, fx1, fy1) = five.bounds();
+        assert!(
+            fx0 < x0 && fy1 > y1,
+            "the 5-point box must extend past the 2-point one: {fx0} < {x0}, {fy1} > {y1}"
+        );
+        // Containment must hold on BOTH axes. Checking only the horizontal pair left
+        // the vertical claim untested — and with it the case that matters here: the
+        // 5-point set's bottom (y=70) is well past the 2-point set's (y=50), so the
+        // box has to have grown downwards. On this fixture `fy0` happens to equal
+        // `y0`, so these are containment checks rather than strict ones; that is the
+        // correct property, since a bounds() must never shrink a superset. The
+        // negative extrema (x=-10) are covered by the horizontal strict check above.
+        assert!(
+            fx1 >= x1 && fx0 <= x0,
+            "the 5-point box must contain the 2-point box horizontally: {fx0} <= {x0}, \
+             {fx1} >= {x1}"
+        );
+        assert!(
+            fy0 <= y0 && fy1 >= y1,
+            "the 5-point box must contain the 2-point box vertically: {fy0} <= {y0}, \
+             {fy1} >= {y1}"
+        );
+    }
+
+    /// A remap moves every point AND scales the width, so a stretched stroke does not
+    /// keep hairline ink.
+    #[test]
+    fn unit_stroke_remap_scales_points_and_width() {
+        let mut obj = stroke_object(vec![(0., 0.), (10., 10.)], 4.0);
+        // Double on both axes: scale 2.0 each, geometric mean 2.0.
+        obj.remap_bounds((0., 0., 10., 10.), (0., 0., 20., 20.));
+        let DrawObject::Stroke { points, width, .. } = &obj else {
+            unreachable!()
+        };
+        assert_eq!(points.as_slice(), &[(0., 0.), (20., 20.)], "points must scale");
+        assert!(
+            (*width - 8.0).abs() < 1e-9,
+            "width must scale by the geometric mean (2.0), got {width}"
+        );
+    }
+
+    /// A stroke's points vector is its only heap allocation, and it must be charged.
+    #[test]
+    fn unit_stroke_heap_bytes_counts_the_point_vector() {
+        let small = stroke_object(vec![(0., 0.)].into_iter().cycle().take(1).collect(), 4.0);
+        let mut big_points: Vec<(f64, f64)> = Vec::with_capacity(1000);
+        big_points.push((0., 0.));
+        let big = stroke_object(big_points, 4.0);
+        assert!(
+            big.heap_bytes() > small.heap_bytes() + 1000,
+            "a 1000-point stroke must cost far more than a 1-point one: {} vs {}",
+            big.heap_bytes(),
+            small.heap_bytes()
+        );
+    }
+
+    /// Translate moves every point, which is what lets the Move tool shift a layer
+    /// without touching its objects.
+    #[test]
+    fn unit_stroke_translate_moves_every_point() {
+        let mut obj = stroke_object(vec![(0., 0.), (10., 20.), (30., 40.)], 4.0);
+        obj.translate(5., -7.);
+        let DrawObject::Stroke { points, .. } = &obj else {
+            unreachable!()
+        };
+        assert_eq!(points.as_slice(), &[(5., -7.), (15., 13.), (35., 33.)]);
+    }
+
+    /// **Wave 2 acceptance: committing a re-edited Text REPLACES it, never appends.**
+    ///
+    /// `place_text_object` is the extracted rule behind double-click-to-re-edit. The
+    /// property that matters to the user is the OBJECT COUNT: editing an existing text
+    /// box and pressing Enter must leave the count unchanged, because appending would
+    /// leave a duplicate of the old content stacked underneath the new one.
+    #[test]
+    fn unit_place_text_object_replaces_and_keeps_the_count() {
+        let mut objects = vec![text_object(0., 0., None), text_object(30., 30., None)];
+        let before_count = objects.len();
+
+        let replacement = text_object(0., 0., Some(120.));
+        place_text_object(&mut objects, Some(0), replacement);
+
+        assert_eq!(
+            objects.len(),
+            before_count,
+            "committing an edit must not change the object count: {before_count} -> {}",
+            objects.len()
+        );
+        // The replacement really landed at index 0, not appended at the end.
+        match &objects[0] {
+            DrawObject::Text { state, .. } => assert_eq!(
+                state.box_width,
+                Some(120.),
+                "the edited object must be the one at the edited index"
+            ),
+            _ => unreachable!(),
+        }
+        // The sibling object is untouched.
+        match &objects[1] {
+            DrawObject::Text { state, .. } => {
+                assert_eq!((state.x, state.y), (30., 30.), "the other object moved");
+                assert_eq!(state.box_width, None, "the other object was overwritten");
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    /// A STALE `replace_idx` — the object was deleted or the list shortened while the
+    /// editor was open — must degrade to an append rather than panicking on an
+    /// out-of-bounds index or overwriting an unrelated object.
+    #[test]
+    fn unit_place_text_object_stale_index_appends_instead_of_panicking() {
+        let mut objects = vec![text_object(0., 0., None)];
+        let replacement = text_object(50., 50., None);
+        // Index 7 is far past the end: exactly what a deleted-object edit looks like.
+        place_text_object(&mut objects, Some(7), replacement);
+
+        assert_eq!(objects.len(), 2, "a stale index must append, not panic");
+        match &objects[1] {
+            DrawObject::Text { state, .. } => {
+                assert_eq!((state.x, state.y), (50., 50.), "the new object did not append")
+            }
+            _ => unreachable!(),
+        }
+        // Nothing was overwritten at index 0.
+        match &objects[0] {
+            DrawObject::Text { state, .. } => assert_eq!((state.x, state.y), (0., 0.)),
+            _ => unreachable!(),
+        }
+    }
+
+    /// A fresh text commit has no `replace_idx`, so it appends — the plain creation path
+    /// must keep working.
+    #[test]
+    fn unit_place_text_object_none_appends() {
+        let mut objects = Vec::new();
+        place_text_object(&mut objects, None, text_object(0., 0., None));
+        assert_eq!(objects.len(), 1, "a new text object must append");
+    }
+
+    /// **Object resize — a shape's geometry maps affinely into the new box.**
+    ///
+    /// This is the core of the 8-handle resize: the handle produces a new bounds and
+    /// `remap_bounds` moves the object's own anchor points into it. Doubling a 10x10
+    /// box at the origin must double both endpoints, which a translate could not do.
+    #[test]
+    fn unit_remap_shape_scales_both_endpoints() {
+        let mut obj = rect_object((0., 0.), (10., 10.));
+        obj.remap_bounds((0., 0., 10., 10.), (0., 0., 20., 20.));
+        assert_eq!(
+            shape_points(&obj),
+            ((0., 0.), (20., 20.)),
+            "doubling the box must double both anchor points"
+        );
+    }
+
+    /// A pure move — same extents, shifted — must translate and not scale. This is the
+    /// case a "scale by to/from" implementation gets right by accident, so it is
+    /// pinned separately from the scaling case above.
+    #[test]
+    fn unit_remap_shape_with_equal_extents_translates() {
+        let mut obj = rect_object((5., 5.), (15., 15.));
+        obj.remap_bounds((5., 5., 15., 15.), (105., 45., 115., 55.));
+        assert_eq!(
+            shape_points(&obj),
+            ((105., 45.), (115., 55.)),
+            "equal extents must be a pure translate, not a scale"
+        );
+    }
+
+    /// **Degenerate source extent must fall back to a translate, not divide by zero.**
+    ///
+    /// A perfectly horizontal line has zero height. The scale for that axis is
+    /// undefined, so the implementation substitutes 1.0, which makes the axis reduce
+    /// to the translate delta. Without the guard this yields NaN coordinates and the
+    /// object vanishes from every bounds check and every paint.
+    #[test]
+    fn unit_remap_zero_extent_axis_translates_instead_of_nan() {
+        let mut obj = rect_object((0., 7.), (10., 7.));
+        // Both the object's y extent and the `from` box's y extent are zero.
+        obj.remap_bounds((0., 7., 10., 7.), (0., 47., 10., 47.));
+        let ((sx, sy), (ex, ey)) = shape_points(&obj);
+        assert!(
+            [sx, sy, ex, ey].iter().all(|v| v.is_finite()),
+            "degenerate axis produced a non-finite coordinate: {sx},{sy},{ex},{ey}"
+        );
+        assert_eq!(
+            (sy, ey),
+            (47., 47.),
+            "a zero-height object must move by the delta, not stay put or become NaN"
+        );
+        assert_eq!(
+            (sx, ex),
+            (0., 10.),
+            "the non-degenerate axis must be unaffected"
+        );
+    }
+
+    /// **A text box's width scales with the horizontal extent; font size does not.**
+    ///
+    /// Resizing a text BOX re-wraps its content. Treating the drag as a font-size
+    /// control would be a different feature, and would fight the style setters that
+    /// own font size — hence the explicit comment in `remap_bounds`.
+    #[test]
+    fn unit_remap_text_scales_box_width_but_never_font_size() {
+        let mut obj = text_object(10., 20., Some(100.));
+        let font_before = match &obj {
+            DrawObject::Text { state, .. } => state.font_size,
+            _ => unreachable!(),
+        };
+        obj.remap_bounds((10., 20., 110., 40.), (10., 20., 210., 40.));
+        match &obj {
+            DrawObject::Text { state, .. } => {
+                assert_eq!(
+                    state.box_width,
+                    Some(200.),
+                    "a 100px box stretched to 200px wide must become a 200px box"
+                );
+                assert_eq!(
+                    state.font_size, font_before,
+                    "resizing a text box must not change the font size"
+                );
+                assert_eq!((state.x, state.y), (10., 20.));
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    /// A content-sized text box (`box_width: None`) has no width to scale, and must
+    /// stay `None` rather than silently acquiring one — acquiring a width would switch
+    /// the box from the plain layout path to the boxed one and change its wrapping.
+    #[test]
+    fn unit_remap_text_without_box_width_keeps_it_none() {
+        let mut obj = text_object(0., 0., None);
+        obj.remap_bounds((0., 0., 50., 20.), (0., 0., 150., 60.));
+        match &obj {
+            DrawObject::Text { state, .. } => {
+                assert_eq!(state.box_width, None, "a content-sized box must stay content-sized");
+            }
+            _ => unreachable!(),
+        }
+    }
 
     /// A layer with a painted base and one shape on top, as the canvas would leave
     /// it after `commit_shape`.

@@ -1082,14 +1082,80 @@ mod imp {
                 );
             }
 
+            // Object z-order. `bracketleft`/`bracketright` are the real gdk4 names for
+            // `[` and `]` (verified against gdk4-0.11.4/src/keys.rs: `GDK_KEY_bracketleft`
+            // and `GDK_KEY_bracketright`; there is no `bracket_left` spelling).
+            //
+            // Paint order is object-list order, so these are pure list moves followed by
+            // a rebake. They are bound next to Delete because that is the other
+            // object-structural command, and like Delete they call
+            // `update_draw_buttons()` so the toolbar reflects the new state at once.
+            //
+            // Written as four explicit binds rather than a loop over a lookup table:
+            // each one calls a differently-named method, so a table would need a small
+            // enum purely to dispatch four arms back into those same methods.
+            for (key, mods, raise) in [
+                (
+                    gdk::Key::bracketright,
+                    gdk::ModifierType::CONTROL_MASK,
+                    true,
+                ),
+                (
+                    gdk::Key::bracketleft,
+                    gdk::ModifierType::CONTROL_MASK,
+                    false,
+                ),
+            ] {
+                bind(
+                    key,
+                    mods,
+                    Box::new(move |window, _| {
+                        let canvas = &*window.imp().draw_canvas;
+                        let moved = if raise {
+                            canvas.raise_active_object()
+                        } else {
+                            canvas.lower_active_object()
+                        };
+                        if moved {
+                            window.imp().update_draw_buttons();
+                        }
+                        // Stop regardless: `Ctrl+]` must not fall through to a
+                        // window-level shortcut even when no object is selected.
+                        glib::Propagation::Stop
+                    }),
+                );
+            }
+
+            let front_back = gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK;
+            for (key, mods, to_front) in [
+                (gdk::Key::bracketright, front_back, true),
+                (gdk::Key::bracketleft, front_back, false),
+            ] {
+                bind(
+                    key,
+                    mods,
+                    Box::new(move |window, _| {
+                        let canvas = &*window.imp().draw_canvas;
+                        let moved = if to_front {
+                            canvas.bring_active_object_to_front()
+                        } else {
+                            canvas.send_active_object_to_back()
+                        };
+                        if moved {
+                            window.imp().update_draw_buttons();
+                        }
+                        glib::Propagation::Stop
+                    }),
+                );
+            }
+
             for (key, mods) in [
                 (gdk::Key::Return, gdk::ModifierType::CONTROL_MASK),
                 (
                     gdk::Key::x,
                     gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK,
                 ),
-            ] {
-                bind(
+            ] {                bind(
                     key,
                     mods,
                     Box::new(move |window, _| {

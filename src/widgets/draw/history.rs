@@ -891,6 +891,31 @@ fn layer_stack_bytes(stack: &LayerStack) -> u64 {
         .sum()
 }
 
+/// The `base` surface an [`UndoAction::UndoObjects`] entry must install when applied.
+///
+/// # Why this is ONE field and not a three-way choice
+///
+/// Every entry stores, at PUSH time, the exact base it has to be baked against.
+/// Applying it is then always the same operation — install that base — and the reverse
+/// entry is derived from whatever was live just before, so N undo/redo cycles are safe.
+///
+/// This replaced a `Keep | Restore(rc) | Drop` enum, and then an `Option`, both of which
+/// let an entry INHERIT the base the previous entry happened to leave behind. Two data
+/// -loss bugs came from that:
+///
+/// - Undo of an ordinary object edit installed `None` over the live base, so `rebake`
+///   skipped the base blit and repainted only the surviving objects: the photo
+///   underneath was erased.
+/// - Redo across a flatten ran with `base == None` for the same reason, i.e. the same
+///   wipe reached through the other direction. `rebake` is clear-then-rebuild, so an
+///   entry that installs objects while no base is present has nothing to rebuild FROM.
+///
+/// Carrying the base per entry removes the state that made both possible: an entry no
+/// longer depends on what ran before it. The cost is one `Rc` refcount bump per entry,
+/// never a pixel copy.
+#[derive(Clone, Debug)]
+pub(super) struct BaseChange(pub(super) Option<std::rc::Rc<cairo::ImageSurface>>);
+
 /// Unified undo payload covering pixels, layer stack mutations, transforms, and adjustments.
 pub(super) enum UndoAction {
     Pixels {
@@ -909,21 +934,28 @@ pub(super) enum UndoAction {
     /// entry that claims an edit which never reached the surface. The surface is
     /// re-derivable from `before`/`after`, which is why no pixels are stored.
     ///
-    /// `base_before` carries the `Rc` base that was live before a flatten, for the
-    /// flatten-for-raster-edit entries where the base is DROPPED (see
-    /// `Layer::flatten_objects`). Restoring the list alone is NOT enough there: with
-    /// no base, the rebake would clear the surface and paint the objects onto
-    /// nothing, losing the photo. It is `None` for ordinary restyle/move entries,
-    /// which never touch the base.
+    /// `base_change` carries the EXACT base this entry must be baked against, captured
+    /// when the entry was pushed. Applying the entry installs it, unconditionally, and
+    /// the reverse entry is derived from whatever was live just beforehand.
     ///
-    /// Cloning the `Rc` is a refcount bump, not a pixel copy, and the pixel cost is
+    /// Carrying the base per entry is what makes an entry replayable on its own. The
+    /// two obvious alternative encodings both let an entry INHERIT whatever a previous
+    /// undo/redo left in `layer.base`, and both produced the same data loss in opposite
+    /// directions: undo of an ordinary edit installed `None` over the live base, and
+    /// redo across a flatten ran with `None` for the same reason. `Layer::rebake` is
+    /// clear-then-rebuild, so "objects with no base" is a state it cannot paint — it
+    /// clears the surface and repaints only the objects, erasing the photo.
+    ///
+    /// The cost of carrying it is one `Rc` refcount bump per entry, never a pixel copy.
+    ///
+    /// Cloning an `Rc` base is a refcount bump, not a pixel copy, and the pixel cost is
     /// NOT counted here (see `byte_len`) so a shared base is never double-charged
     /// against `MAX_UNDO_BYTES`.
     UndoObjects {
         layer_index: usize,
         before: Vec<crate::widgets::draw::objects::DrawObject>,
         after: Vec<crate::widgets::draw::objects::DrawObject>,
-        base_before: Option<std::rc::Rc<cairo::ImageSurface>>,
+        base_change: BaseChange,
     },
     #[allow(dead_code)]
     UndoAdjustments {
@@ -948,10 +980,10 @@ impl UndoAction {
                 // structs, and reporting pixels here would over-charge the budget and
                 // evict history for a few hundred bytes of text.
                 //
-                // `base_before` is deliberately NOT charged: its allocation is shared
-                // by every entry that references it via `Rc`, so counting it per entry
-                // would multiply one real allocation by the history depth and evict
-                // legitimate steps.
+                // The captured base is deliberately NOT
+                // charged: its allocation is shared by every entry that references it
+                // via `Rc`, so counting it per entry would multiply one real allocation
+                // by the history depth and evict legitimate steps.
                 super::objects::objects_bytes(before) + super::objects::objects_bytes(after)
             }
             UndoAction::UndoAdjustments { pixels, .. } => {
@@ -1514,33 +1546,57 @@ fn apply_action_on_stack(
             layer_index,
             before,
             after,
-            base_before,
+            base_change,
         } => {
             let Some(layer) = stack.layers.get_mut(layer_index) else {
                 return Err(Box::new(UndoAction::UndoObjects {
                     layer_index,
                     before,
                     after,
-                    base_before,
+                    base_change,
                 }));
             };
-            // Install the wanted list AND the base together: a flatten entry dropped
-            // the base, so restoring the list alone would rebake the objects onto an
-            // empty surface. `base_before` is the exact `Rc` that was live before the
-            // flatten, so `base_before + objects` reproduces the pre-flatten pixels.
+            // Install the object list, then the base this entry carries.
+            //
+            // The arm used to install `base_before` unconditionally while every
+            // ordinary object edit carried `None`, so undoing a shape installed `None`
+            // as the base, `Layer::rebake` skipped the base blit, and the photo
+            // underneath was replaced by whatever objects survived. That is why the
+            // base is now CAPTURED AT PUSH TIME and carried on the entry instead of
+            // recomputed here.
+            //
+            // Clone the entry's own target list up front. `before` is moved INTO the
+            // layer immediately below, so the rollback path can no longer read it.
+            let target_objects = before.clone();
             let wanted = std::mem::replace(&mut layer.objects, before);
-            let wanted_base = std::mem::replace(&mut layer.base, base_before);
+            // Install the base this entry carries, whatever it is.
+            //
+            // Always installing — rather than "leave it alone" for ordinary edits — is
+            // what makes an entry independent of what ran before it. Two data-loss bugs
+            // came from the opposite: undo of an ordinary edit installing `None` over
+            // the live base, and redo across a flatten inheriting `None`. `rebake` is
+            // clear-then-rebuild, so "objects with no base" is a state it cannot paint.
+            let previous = layer.base.clone();
+            layer.base = base_change.0.clone();
+            // The reverse is derived from the LIVE value, never stored precomputed, so
+            // any number of undo/redo cycles stays correct.
+            let reverse_change = BaseChange(previous.clone());
             if !layer.rebake() {
                 // Put both back and report the action unchanged, so the history
                 // stacks keep whatever they had instead of silently losing a step.
+                //
+                // The re-pushed entry must carry the ORIGINAL target list, not
+                // `layer.objects`: after the restore that is what `wanted` holds, so
+                // re-pushing it would make a retried undo replace the list with itself,
+                // rebake, and report success while undoing nothing.
                 layer.objects = wanted;
-                layer.base = wanted_base;
+                layer.base = previous;
                 let _ = layer.rebake();
                 return Err(Box::new(UndoAction::UndoObjects {
                     layer_index,
-                    before: layer.objects.clone(),
+                    before: target_objects,
                     after,
-                    base_before: layer.base.clone(),
+                    base_change,
                 }));
             }
             let dirty = layer_bounds_dirty(layer);
@@ -1549,7 +1605,7 @@ fn apply_action_on_stack(
                     layer_index,
                     before: wanted,
                     after,
-                    base_before: wanted_base,
+                    base_change: reverse_change,
                 },
                 false,
                 true,
@@ -1605,5 +1661,461 @@ impl UndoPixels {
                 clockwise: *clockwise,
             },
         }
+    }
+}
+
+// Model-level tests for the `UndoObjects` base handling.
+//
+// These exist because the destructive bug was INVISIBLE to every pixel-free test: the
+// object list was restored correctly, so geometry assertions passed while the photo
+// underneath had been erased. The only property that separates "the undo worked" from
+// "the undo ate the image" is what the BASE surface contains, so that is what these
+// assert.
+//
+// They drive `apply_action_on_stack` directly rather than a `LpDrawCanvas`: that is the
+// exact code the widget's Ctrl+Z reaches, so the real arm is under test, and it keeps
+// the assertion on `base` instead of on whatever the widget happened to paint.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::widgets::draw::objects::DrawObject;
+    use crate::widgets::draw::tools::{DrawTool, FillMode, StrokeStyle};
+
+    /// A single-layer stack whose surface is filled with a known colour.
+    fn stack_with_photo(width: i32, height: i32, rgb: (f64, f64, f64)) -> LayerStack {
+        let surface =
+            cairo::ImageSurface::create(cairo::Format::ARgb32, width, height).expect("surface");
+        {
+            let cr = cairo::Context::new(&surface).expect("context");
+            cr.set_source_rgb(rgb.0, rgb.1, rgb.2);
+            let _ = cr.paint();
+        }
+        surface.flush();
+        LayerStack::from_surface(surface, "Photo")
+    }
+
+    /// Read one pixel of a layer's surface as `(r, g, b, a)` bytes.
+    fn px(surface: &mut cairo::ImageSurface, x: i32, y: i32) -> [u8; 4] {
+        surface.flush();
+        let stride = surface.stride() as usize;
+        let data = surface.data().expect("surface readable");
+        let off = (y as usize) * stride + (x as usize) * 4;
+        // Cairo is little-endian ARGB32 on every platform this app ships to.
+        [data[off + 2], data[off + 1], data[off], data[off + 3]]
+    }
+
+    fn rect(start: (f64, f64), end: (f64, f64)) -> DrawObject {
+        DrawObject::Shape {
+            tool: DrawTool::Rectangle,
+            start,
+            end,
+            width: 4.0,
+            stroke_color: [1., 0., 0., 1.],
+            fill_color: [1., 0., 0., 1.],
+            stroke_style: StrokeStyle::Solid,
+            // FILLED, so the object definitely writes inside its own box: a probe can
+            // then tell "shape present" from "shape gone", which a stroke-only outline
+            // would not allow at the point these tests sample.
+            fill_mode: FillMode::FillAndStroke,
+            clip: None,
+        }
+    }
+
+    fn adjustments() -> (Adjustments, FilterPreset) {
+        (Adjustments::default(), FilterPreset::default())
+    }
+
+    /// **THE DESTRUCTIVE DIRECTION: undoing an ordinary object edit must keep the base.**
+    ///
+    /// The bug: `UndoObjects` installed `base_before` unconditionally and every ordinary
+    /// object edit carries none, so undo of a shape commit nulled the base. `rebake`
+    /// then skipped the base blit and repainted only the surviving objects, replacing
+    /// the photo with whatever remained.
+    ///
+    /// Asserted on the BASE, which is what was destroyed, and on a pixel far outside the
+    /// objects, which is what the user sees vanish.
+    #[test]
+    fn unit_ordinary_object_undo_keeps_the_base_and_the_photo() {
+        let mut stack = stack_with_photo(64, 64, (0.2, 0.6, 0.9));
+        let (mut adj, mut preset) = adjustments();
+
+        {
+            let layer = stack.layers.get_mut(0).expect("layer");
+            assert!(layer.ensure_base(), "the first object must capture a base");
+            layer.objects = vec![rect((10., 10.), (30., 30.))];
+            assert!(layer.rebake());
+        }
+        let photo_px = {
+            let layer = stack.layers.get_mut(0).expect("layer");
+            px(&mut layer.surface, 2, 2)
+        };
+        // An ordinary object edit captures the base live at PUSH time and carries it.
+        let (before_second, base_before_second) = {
+            let layer = stack.layers.get_mut(0).expect("layer");
+            (
+                layer.objects.clone(),
+                layer.base.clone().expect("the live base is the one to carry"),
+            )
+        };
+        {
+            let layer = stack.layers.get_mut(0).expect("layer");
+            layer.objects.push(rect((40., 40.), (58., 58.)));
+            assert!(layer.rebake());
+        }
+        let after = {
+            let layer = stack.layers.get_mut(0).expect("layer");
+            layer.objects.clone()
+        };
+
+        let action = UndoAction::UndoObjects {
+            layer_index: 0,
+            before: before_second,
+            after,
+            base_change: BaseChange(Some(base_before_second)),
+        };
+        let Ok((reverse, _, _, _)) = apply_action_on_stack(action, &mut stack, &mut adj, &mut preset)
+        else {
+            panic!("the undo must apply");
+        };
+
+        let layer = stack.layers.get_mut(0).expect("layer");
+        assert!(
+            layer.base.is_some(),
+            "ORDINARY OBJECT UNDO DROPPED THE BASE: `rebake` now skips the base blit, so \
+             the photo is gone and only the objects survive"
+        );
+        let outside = px(&mut layer.surface, 2, 2);
+        assert_eq!(
+            outside, photo_px,
+            "ORDINARY OBJECT UNDO ERASED THE PHOTO at (2,2): with the base dropped the \
+             rebake repainted only objects. Expected the photo {photo_px:?}, got {outside:?}"
+        );
+        assert_eq!(
+            layer.objects.len(),
+            1,
+            "the undo must still have removed exactly one object"
+        );
+        assert!(
+            matches!(
+                reverse,
+                UndoAction::UndoObjects {
+                    base_change: BaseChange(Some(_)),
+                    ..
+                }
+            ),
+            "the reverse of an ordinary object edit must carry a base too, otherwise redo \
+             would run with none and `rebake` would erase the photo"
+        );
+    }
+
+    /// **THE COUNTER-CASE: undoing a flatten must restore base AND objects, and redoing
+    /// it must drop the base again.**
+    ///
+    /// Disjoint from the test above: that one fails if the base is dropped, this one
+    /// fails if the base is not restored (or if redo fails to drop it). No single
+    /// one-sided change satisfies both.
+    #[test]
+    fn unit_flatten_undo_restores_base_and_objects_and_redo_drops_it_again() {
+        let mut stack = stack_with_photo(64, 64, (0.9, 0.3, 0.2));
+        let (mut adj, mut preset) = adjustments();
+
+        let objects_before = {
+            let layer = stack.layers.get_mut(0).expect("layer");
+            assert!(layer.ensure_base());
+            layer.objects = vec![rect((10., 10.), (30., 30.))];
+            assert!(layer.rebake());
+            layer.objects.clone()
+        };
+        let captured_base = {
+            let layer = stack.layers.get_mut(0).expect("layer");
+            layer.base.clone().expect("base captured")
+        };
+        let photo_px = {
+            let layer = stack.layers.get_mut(0).expect("layer");
+            px(&mut layer.surface, 2, 2)
+        };
+
+        {
+            let layer = stack.layers.get_mut(0).expect("layer");
+            assert_eq!(layer.flatten_objects(), 1);
+            assert!(layer.base.is_none(), "flatten must release the base");
+        }
+
+        let action = UndoAction::UndoObjects {
+            layer_index: 0,
+            before: objects_before,
+            after: Vec::new(),
+            base_change: BaseChange(Some(captured_base)),
+        };
+        let Ok((reverse, _, _, _)) = apply_action_on_stack(action, &mut stack, &mut adj, &mut preset)
+        else {
+            panic!("the undo must apply");
+        };
+
+        {
+            let layer = stack.layers.get_mut(0).expect("layer");
+            assert_eq!(
+                layer.objects.len(),
+                1,
+                "undoing a flatten must RESTORE the re-editable object list"
+            );
+            assert!(
+                layer.base.is_some(),
+                "undoing a flatten must RESTORE the base it was baked against"
+            );
+            let restored = px(&mut layer.surface, 2, 2);
+            assert_eq!(
+                restored, photo_px,
+                "the photo must come back outside the object: expected {photo_px:?}, got \
+                 {restored:?}"
+            );
+        }
+
+        // Redo has to DROP the base again. Keeping it would leave a base describing
+        // PRE-raster-edit pixels; `ensure_base` would then early-return and the next
+        // rebake would replay those stale pixels over the user's redaction.
+        // The live base at the moment the undo ran was `None` (the flatten had released
+        // it), so the entry the reverse derives must install `None` in turn.
+        assert!(
+            matches!(
+                reverse,
+                UndoAction::UndoObjects {
+                    base_change: BaseChange(None),
+                    ..
+                }
+            ),
+            "the reverse of a flatten-undo must install NO base again, otherwise redo \
+             resurrects a stale base and erases the raster edit"
+        );
+
+        let Ok((_, _, _, _)) = apply_action_on_stack(reverse, &mut stack, &mut adj, &mut preset)
+        else {
+            panic!("the redo must apply");
+        };
+        let layer = stack.layers.get_mut(0).expect("layer");
+        assert!(
+            layer.base.is_none(),
+            "redoing the flatten must drop the base again, got a live base"
+        );
+        assert!(
+            layer.objects.is_empty(),
+            "redoing the flatten must leave no objects, got {}",
+            layer.objects.len()
+        );
+    }
+
+    /// An entry whose captured base was ABSENT (`BaseChange(None)`) must install exactly
+    /// that, and must not lose the pixels either.
+    ///
+    /// A layer that never captured a base must not gain one from an ordinary object
+    /// undo, and must not lose its pixels either: with no base and no objects
+    /// `rebake` early-returns, which is what keeps the image intact on the one-object
+    /// path the tester measured.
+    #[test]
+    fn unit_entry_carrying_no_base_never_conjures_one() {
+        let mut stack = stack_with_photo(32, 32, (0.1, 0.4, 0.7));
+        let (mut adj, mut preset) = adjustments();
+        let photo_px = {
+            let layer = stack.layers.get_mut(0).expect("layer");
+            px(&mut layer.surface, 1, 1)
+        };
+
+        let action = UndoAction::UndoObjects {
+            layer_index: 0,
+            before: Vec::new(),
+            after: vec![rect((5., 5.), (20., 20.))],
+            base_change: BaseChange(None),
+        };
+        let Ok((_, _, _, _)) = apply_action_on_stack(action, &mut stack, &mut adj, &mut preset)
+        else {
+            panic!("the undo must apply");
+        };
+
+        let layer = stack.layers.get_mut(0).expect("layer");
+        assert!(
+            layer.base.is_none(),
+            "the entry carried no base, so none may appear after it ran"
+        );
+        assert_eq!(
+            px(&mut layer.surface, 1, 1),
+            photo_px,
+            "removing the last object with no base must not clear the surface"
+        );
+    }
+
+    /// **THE REDO-DIRECTION REGRESSION: redoing an object entry across a flatten must
+    /// keep the pixels it was baked against.**
+    ///
+    /// Repro, exactly as reported: rect, redact, rect, undo ×3, redo ×3.
+    ///
+    /// The bug was in the REDO direction only. `rebake` is CLEAR-then-rebuild, so an
+    /// entry that installs objects while `layer.base` is `None` has nothing to rebuild
+    /// FROM: the clear wins and the photo is gone, leaving only the repainted object.
+    /// Before this fix the redo of the second object ran with `base == None` because the
+    /// entry inherited whatever the previous entry left behind instead of carrying the
+    /// base it had been baked against.
+    ///
+    /// The entry order and payloads mirror what the widget pushes:
+    ///   E1 `UndoObjects` (base = BARE PHOTO, captured before the object was added)
+    ///   F  `UndoObjects` from the flatten (base = the one the objects were baked on)
+    ///   P  `Pixels`      (the redaction)
+    ///   E2 `UndoObjects` (base = POST-REDACTION pixels)
+    ///
+    /// Four assertions, deliberately not one: a pixel outside every object (the photo),
+    /// a pixel of the FIRST object (proving the base blit happened, not just the object
+    /// paint), a pixel of the redaction (proving redo of `P` still lands), and a pixel of
+    /// the REDONE object (proving the entry was not merely refused).
+    #[test]
+    fn unit_redo_after_undoing_a_flatten_keeps_photo_redaction_and_object() {
+        let mut stack_slot = Some(stack_with_photo(64, 64, (0.2, 0.6, 0.9)));
+        let (mut adj, mut preset) = adjustments();
+        let mut history = UndoHistory::default();
+
+        // (60,60) is outside every object and outside the redaction.
+        let photo = {
+            let layer = stack_slot.as_mut().expect("stack").layers.get_mut(0).expect("layer");
+            px(&mut layer.surface, 60, 60)
+        };
+
+        // --- E1: an ordinary object commit. `ensure_base` runs BEFORE the object is
+        // added, so the captured base describes the bare photo.
+        let base_after_first = {
+            let layer = stack_slot.as_mut().expect("stack").layers.get_mut(0).expect("layer");
+            assert!(layer.ensure_base(), "the first object must capture a base");
+            layer.objects = vec![rect((8., 8.), (20., 20.))];
+            assert!(layer.rebake());
+            layer.base.clone()
+        };
+        history.push_action(
+            UndoAction::UndoObjects {
+                layer_index: 0,
+                before: Vec::new(),
+                after: vec![rect((8., 8.), (20., 20.))],
+                base_change: BaseChange(base_after_first),
+            },
+            None,
+        );
+
+        // --- F: the flatten a raster tool performs, pushed exactly the way
+        // `flatten_for_raster_edit` pushes it: carrying the base the objects were baked
+        // against, so undoing it can put the re-editable state back.
+        let (objects_before_flatten, base_before_flatten) = {
+            let layer = stack_slot.as_mut().expect("stack").layers.get_mut(0).expect("layer");
+            let captured = (layer.objects.clone(), layer.base.clone());
+            assert_eq!(layer.flatten_objects(), 1);
+            assert!(layer.base.is_none(), "the flatten must release the base");
+            captured
+        };
+        history.push_action(
+            UndoAction::UndoObjects {
+                layer_index: 0,
+                before: objects_before_flatten,
+                after: Vec::new(),
+                base_change: BaseChange(base_before_flatten),
+            },
+            None,
+        );
+
+        // --- P: the raster edit itself, painted straight into the pixels.
+        let redacted_px = {
+            let layer = stack_slot.as_mut().expect("stack").layers.get_mut(0).expect("layer");
+            {
+                let cr = cairo::Context::new(&layer.surface).expect("context");
+                cr.set_source_rgb(0., 0., 0.);
+                cr.rectangle(30., 30., 20., 20.);
+                let _ = cr.fill();
+            }
+            layer.surface.flush();
+            let inside = px(&mut layer.surface, 40, 40);
+            let captured = UndoPixels::capture_full(&mut layer.surface).expect("captured");
+            history.push_action(
+                UndoAction::Pixels {
+                    layer_index: 0,
+                    pixels: captured,
+                },
+                None,
+            );
+            inside
+        };
+
+        // --- E2: a second object, over the redaction. `ensure_base` captures the
+        // POST-redaction pixels, which is what makes this entry's undo restore them.
+        let base_after_second = {
+            let layer = stack_slot.as_mut().expect("stack").layers.get_mut(0).expect("layer");
+            assert!(
+                layer.ensure_base(),
+                "the object after a flatten must re-capture a base"
+            );
+            layer.objects = vec![rect((2., 2.), (6., 6.))];
+            assert!(layer.rebake());
+            layer.base.clone()
+        };
+        history.push_action(
+            UndoAction::UndoObjects {
+                layer_index: 0,
+                before: Vec::new(),
+                after: vec![rect((2., 2.), (6., 6.))],
+                base_change: BaseChange(base_after_second),
+            },
+            None,
+        );
+
+        let (first_px, second_px) = {
+            let layer = stack_slot.as_mut().expect("stack").layers.get_mut(0).expect("layer");
+            (px(&mut layer.surface, 14, 14), px(&mut layer.surface, 4, 4))
+        };
+
+        for step in 1..=3 {
+            let outcome = history.undo_layers(&mut stack_slot, &mut adj, &mut preset);
+            assert!(
+                matches!(outcome, LayerUndoOutcome::Applied { .. }),
+                "undo {step} must apply, not fail"
+            );
+        }
+        {
+            let layer = stack_slot.as_mut().expect("stack").layers.get_mut(0).expect("layer");
+            assert_eq!(
+                layer.objects.len(),
+                1,
+                "after undoing E2, P and F the first object must be re-editable again"
+            );
+        }
+
+        for step in 1..=3 {
+            let outcome = history.redo_layers(&mut stack_slot, &mut adj, &mut preset);
+            assert!(
+                matches!(outcome, LayerUndoOutcome::Applied { .. }),
+                "redo {step} must apply, not fail"
+            );
+        }
+
+        let layer = stack_slot.as_mut().expect("stack").layers.get_mut(0).expect("layer");
+        assert_eq!(
+            layer.objects.len(),
+            1,
+            "the third redo must have installed the second object again"
+        );
+        assert_eq!(
+            px(&mut layer.surface, 60, 60),
+            photo,
+            "REDO ERASED THE PHOTO at (60,60): the entry installed objects while no base \
+             was live, so `rebake`'s clear had nothing to rebuild from"
+        );
+        assert_eq!(
+            px(&mut layer.surface, 14, 14),
+            first_px,
+            "the first object lives only in the base after the flatten; a wrong base \
+             loses it"
+        );
+        assert_eq!(
+            px(&mut layer.surface, 40, 40),
+            redacted_px,
+            "redoing the raster edit must put the redaction back"
+        );
+        assert_eq!(
+            px(&mut layer.surface, 4, 4),
+            second_px,
+            "the redone object must actually be PAINTED, not just installed"
+        );
     }
 }

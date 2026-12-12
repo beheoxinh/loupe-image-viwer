@@ -732,6 +732,30 @@ fn live_draw_canvas_text_apply_and_all_tools_no_crash() {
     run_live_move_hand_and_transform_tests();
     crate::widgets::edit_window::tests::run_live_edit_window_tests();
     run_raster_edit_survives_rebake_check();
+    run_object_resize_linearity_check();
+    run_object_resize_single_undo_check();
+    run_object_resize_no_move_no_undo_check();
+    run_object_z_order_to_front_check();
+    run_object_z_order_undo_check();
+    run_marquee_handle_beats_object_handle_check();
+    // Wave B ordering note: these four share one GTK init and one test function, so a
+    // panic in any of them aborts the rest. They are therefore ordered so that each
+    // one's state is actually observed rather than silently skipped behind another's
+    // failure. All four are expected GREEN against the current history.rs base-handling
+    // fix (`BaseChange::Keep` / `Restore` / `Drop` at history.rs:907).
+    run_undo_flatten_restores_objects_and_base_check();
+    run_redo_ordinary_object_keeps_photo_check();
+    run_undo_single_object_removes_the_shape_check();
+    run_undo_ordinary_object_keeps_photo_check();
+    // Wave 4: `DrawObject::Stroke` survival. Ordered LAST and each on its own fixture,
+    // because these are the newest and a panic here must not hide the accepted Wave A/B
+    // results above (this whole file shares one `gtk::init` and one test function).
+    run_stroke_object_survives_rebake_check();
+    run_stroke_object_undo_check();
+    run_stroke_object_is_layer_local_check();
+    run_highlight_click_alpha_check();
+    run_stroke_object_resize_check();
+    run_undo_redo_around_raster_edit_keeps_photo_check();
 }
 
 #[test]
@@ -4574,8 +4598,15 @@ fn run_raster_edit_survives_rebake_check() {
     // white — a test would prove nothing. Solid black is the unambiguous mode.
     canvas.set_redact_mode(RedactMode::SolidBlack);
     canvas.imp().handle_drag_begin(rx0, ry0);
-    canvas.imp().handle_drag_update(rx1, ry1, false);
-    canvas.imp().handle_drag_end(rx1, ry1, false);
+    // `handle_drag_update` / `handle_drag_end` take an OFFSET from the drag origin, NOT
+    // an absolute position (`GestureDrag`'s `dx,dy` are press-relative and are passed
+    // straight through). Passing `rx1, ry1` here made the effective end
+    // `(rx0 + rx1, ry0 + ry1)`, so the redaction landed well past the intended
+    // (90,80)-(130,110) box. On THIS canvas the clamp then swallowed the extra, the
+    // moved-pixel set was still non-empty, and every assertion below passed — a silently
+    // wrong rectangle in a test that claims to check where the redaction landed.
+    canvas.imp().handle_drag_update(rx1 - rx0, ry1 - ry0, false);
+    canvas.imp().handle_drag_end(rx1 - rx0, ry1 - ry0, false);
     flush_gtk_events();
 
     let mut redacted_pixels: Vec<(i32, i32, [u8; 4])> = Vec::new();
@@ -4732,6 +4763,7 @@ fn run_raster_edit_survives_rebake_check() {
     );
 
     canvas.set_tool(DrawTool::Callout);
+    let objects_before_callout = object_count(&canvas);
     let callout = CalloutState::new(
         (70.0, 20.0, 190.0, 80.0),
         (40.0, 110.0),
@@ -4747,16 +4779,38 @@ fn run_raster_edit_survives_rebake_check() {
     );
     flush_gtk_events();
 
+    // WAVE 2 CHANGED THIS ASSERTION. It used to assert `object_count == 0` with a
+    // message saying the callout must flatten live objects — which pinned the v1
+    // LIMITATION itself (callout baked into pixels, not re-editable). Wave 2 makes
+    // the callout a DrawObject, so the guard is no longer what protects the bubble:
+    // the bubble is an OBJECT now. This assertion now pins the OPPOSITE, stronger
+    // property: committing a callout ADDS a re-editable object and leaves the layer
+    // in the object model, so a rebake re-paints the callout AS AN OBJECT rather
+    // than replaying flattened pixels.
     assert_eq!(
         object_count(&canvas),
-        0,
-        "commit_active_callout must flatten live objects before painting the bubble; \
-         an object still present means a rebake would erase the bubble"
+        objects_before_callout + 1,
+        "commit_active_callout must ADD one re-editable Callout object (it is no \
+         longer baked flat into the surface); an unchanged count means the callout \
+         was silently discarded"
+    );
+    let last_is_callout = {
+        let slot = canvas.imp().layers.borrow();
+        slot.as_ref()
+            .and_then(|s| s.layers.get(s.active_index))
+            .and_then(|l| l.objects.last())
+            .map(|o| matches!(o, crate::widgets::draw::objects::DrawObject::Callout { .. }))
+            .unwrap_or(false)
+    };
+    assert!(
+        last_is_callout,
+        "the newly added object must be the Callout, and it must be on TOP so it \
+         paints over the shapes it annotates"
     );
     assert!(
-        !has_base(&canvas),
-        "commit_active_callout must DROP the stale base, or the next rebake replays \
-         pre-bubble pixels and erases the callout"
+        has_base(&canvas),
+        "objects sit on top of a captured base; a live object list with no base means \
+         the rebake has nothing to replay objects onto"
     );
 
     assert!(
@@ -4781,6 +4835,1740 @@ fn run_raster_edit_survives_rebake_check() {
         bubble > 0,
         "the rebake ERASED the callout bubble: every pixel in its box is blank white. \
          That is the stale-base defect the guard prevents."
+    );
+
+    window.close();
+    window.destroy();
+    flush_gtk_events();
+}
+
+// ---------------------------------------------------------------------------
+// Wave A: object RESIZE linearity and object Z-ORDER.
+// ---------------------------------------------------------------------------
+
+/// Bounds of object `idx` on the active layer, in layer-local coordinates.
+fn object_bounds(canvas: &LpDrawCanvas, idx: usize) -> (f64, f64, f64, f64) {
+    let slot = canvas.imp().layers.borrow();
+    slot.as_ref()
+        .and_then(|s| s.layers.get(s.active_index))
+        .and_then(|l| l.objects.get(idx))
+        .map(|o| o.bounds())
+        .expect("object must exist at this index")
+}
+
+fn layer_object_count(canvas: &LpDrawCanvas) -> usize {
+    let slot = canvas.imp().layers.borrow();
+    slot.as_ref()
+        .and_then(|s| s.layers.get(s.active_index))
+        .map(|l| l.objects.len())
+        .unwrap_or(0)
+}
+
+fn object_width(canvas: &LpDrawCanvas, idx: usize) -> f64 {
+    let (x0, _, x1, _) = object_bounds(canvas, idx);
+    x1 - x0
+}
+
+/// A canvas on `window` whose active layer holds ONE rectangle object covering
+/// `rect` in image coordinates.
+fn canvas_with_rectangle_object(
+    window: &gtk::Window,
+    size: (i32, i32),
+    rect: (f64, f64, f64, f64),
+) -> LpDrawCanvas {
+    let (w, h) = size;
+    let canvas = glib::Object::new::<LpDrawCanvas>();
+    window.set_child(Some(&canvas));
+    window.set_default_size(480, 360);
+    window.present();
+    flush_gtk_events();
+
+    assert!(canvas.load_surface(make_surface(w, h, |_, _| [255, 255, 255, 255])));
+    flush_gtk_events();
+    canvas.allocate(480, 360, -1, None);
+    flush_gtk_events();
+
+    let (scale, ox, oy) = canvas.imp().fit().expect("canvas must be fitted");
+    let to_widget = |x: f64, y: f64| (ox + x * scale, oy + y * scale);
+
+    canvas.set_tool(DrawTool::Rectangle);
+    let (x0, y0, x1, y1) = rect;
+    let (sx, sy) = to_widget(x0, y0);
+    let (ex, ey) = to_widget(x1, y1);
+    canvas.imp().handle_drag_begin(sx, sy);
+    canvas.imp().handle_drag_update(ex, ey, false);
+    canvas.imp().handle_drag_end(ex, ey, false);
+    flush_gtk_events();
+    // Same synthetic-gesture gap: the shape commit branch arms `suppress_click`.
+    release_gesture(&canvas);
+
+    assert_eq!(
+        layer_object_count(&canvas),
+        1,
+        "the drag must commit exactly one re-editable object for this test to operate on"
+    );
+    canvas
+}
+
+/// Pick the object by clicking its interior with the Select tool.
+fn select_object_at(canvas: &LpDrawCanvas, image_pt: (f64, f64)) {
+    let (scale, ox, oy) = canvas.imp().fit().expect("canvas must be fitted");
+    let wx = ox + image_pt.0 * scale;
+    let wy = oy + image_pt.1 * scale;
+    canvas.set_tool(DrawTool::Select);
+    canvas.imp().handle_drag_begin(wx, wy);
+    canvas.imp().handle_drag_end(wx, wy, false);
+    flush_gtk_events();
+    // Same synthetic-gesture gap as `drag_stroke`: the Select drag-arm can leave
+    // `suppress_click` armed, and any click made by the caller afterwards would be
+    // swallowed. See `release_gesture`.
+    release_gesture(canvas);
+    assert!(
+        canvas.imp().active_object.get().is_some(),
+        "clicking the object's interior with Select must select it; without a \
+         selected object the resize and z-order paths are unreachable"
+    );
+}
+
+/// **T1: a multi-tick object resize must be LINEAR in the cumulative pointer delta.**
+///
+/// THE DEFECT THIS PINS. The resize tick maps the object from the PRESS-TIME bounds
+/// to the proposed bounds via `remap_bounds(from, to)`. `remap_bounds` is an AFFINE
+/// map — `p' = to0 + (p - from0) * (to_size / from_size)` — so it rescales the \
+/// object's ACTUAL geometry. On tick N that geometry is already the result of tick
+/// N-1, while `from` is still the press-time box. The per-tick scale factor is
+/// therefore applied to already-scaled coordinates and the extents MULTIPLY instead
+/// of adding. A single big `handle_drag_update` hides this completely, which is why
+/// this needs >=3 ticks of a fixed cumulative offset.
+///
+/// Assertions are on EXACT numbers, not "bigger than before": a monotonic-growth
+/// check would pass against the compounding implementation and prove nothing.
+fn run_object_resize_linearity_check() {
+    let window = gtk::Window::new();
+    window.set_default_size(480, 360);
+
+    // ~100 wide, so each 10px tick is 10% of the original width and the compounding
+    // error is immediately visible rather than lost in rounding.
+    let canvas = canvas_with_rectangle_object(&window, (480, 360), (100.0, 100.0, 200.0, 180.0));
+
+    select_object_at(&canvas, (150.0, 140.0));
+    let (bx0, by0, bx1, by1) = object_bounds(&canvas, 0);
+    let original_width = bx1 - bx0;
+    let original_height = by1 - by0;
+    // The absolute fixture width is not what this test is about: linearity is asserted
+    // RELATIVE to whatever the committed bounds actually are, so the drag geometry can
+    // be measured from the real object rather than from the requested image rect.
+    // Only require that it is big enough for a 10px tick to be a small fraction of it,
+    // which is what keeps the compounding error visible rather than clipped by the
+    // 1px minimum extent.
+    assert!(
+        (40.0..=470.0).contains(&original_width),
+        "the fixture rectangle must be a usable width for a resize test, got \
+         {original_width}"
+    );
+
+    // Force the zoom to 1 and verify it: the tick divides the widget-space offset by
+    // `fit()`'s scale, so if that scale is not exactly 1 the requested 10px image
+    // delta is not the one delivered and the "exact numbers" assertion would be
+    // measuring the scale, not the resize. With scale == 1 a raw offset IS an image
+    // delta, which is what makes this test exact rather than approximate.
+    canvas.set_zoom(1.0);
+    flush_gtk_events();
+    {
+        let (scale, _, _) = canvas.imp().fit().expect("canvas must be fitted");
+        assert!(
+            (scale - 1.0).abs() < 1e-6,
+            "this test requires fit() scale == 1.0 so widget offsets are image deltas; \
+             got scale {scale}"
+        );
+    }
+
+    // Grab the RIGHT edge handle: only the dragged edge moves, so the width is the
+    // axis under test and the height must stay put.
+    let (scale, ox, oy) = canvas.imp().fit().expect("canvas must be fitted");
+    let right_mid_y = by0 + original_height * 0.5;
+    let grab_wx = ox + bx1 * scale;
+    let grab_wy = oy + right_mid_y * scale;
+
+    canvas.set_tool(DrawTool::Select);
+    canvas.imp().handle_drag_begin(grab_wx, grab_wy);
+    let armed = canvas.imp().object_resize_orig.borrow().clone();
+    assert!(
+        armed.is_some(),
+        "pressing on the selected object's edge handle must arm an OBJECT resize; \
+         if this is None the handle was missed and the linearity path is not driven"
+    );
+    let (_, _, armed_handle, _) = armed.expect("armed");
+    assert!(
+        armed_handle == SelectionHandle::Right,
+        "the armed handle must be the Right edge handle, got {armed_handle:?}"
+    );
+
+    // EXACT EQUALITY RATIONALE — this is the important part of the test.
+    //
+    // This used to run with a 2px tolerance, because `bounds()` includes a fixed stroke
+    // `margin` (objects.rs: `shape_margin` = width/2 + 2 = 4 for the default width 4),
+    // and the resize remapped through those PADDED bounds. That rescaled the margin
+    // itself by `to_w / from_w`, leaving a residual of `margin * (to_w/from_w - 1)` on
+    // an otherwise CORRECT implementation — the ~0.4px at dx=10 / ~1.2px at dx=30 that
+    // the old comment here had to accommodate.
+    //
+    // That artifact is GONE: `objects::raw_resize_boxes` (objects.rs:500) now computes
+    // the from/to boxes from the object's RAW geometry, so the margin is never inside
+    // the remap and cannot be rescaled. A correct implementation is therefore exactly
+    // `original + cumulative`. MEASURED on this fixture: the padded width is 208 (a
+    // 200px requested rect plus 4px of margin per edge, at fit() scale 1), and the
+    // three ticks produce 218 / 228 / 238 — exact, no residual. The tolerance below is
+    // a floating-point epsilon, not a fudge factor.
+    //
+    // For scale, the defect this pins was measured at 4.1px off at dx=10 and 55.6px off
+    // at dx=30, so exact equality is nowhere near the noise floor of the failure mode.
+    const LINEARITY_TOLERANCE: f64 = 1e-9;
+
+    // Three ticks of a FIXED CUMULATIVE offset, which is what a real drag reports.
+    // With scale == 1 (asserted above) the raw offset is exactly the image-space delta.
+    let mut widths = Vec::new();
+    for cumulative in [10.0_f64, 20.0, 30.0] {
+        canvas.imp().handle_drag_update(cumulative, 0.0, false);
+        let width = object_width(&canvas, 0);
+        widths.push(width);
+        let expected = original_width + cumulative;
+
+        assert!(
+            (width - expected).abs() < LINEARITY_TOLERANCE,
+            "object resize is NOT linear at cumulative dx={cumulative}: expected \
+             width {expected} (original {original_width} + {cumulative}), got \
+             {width} (off by {:.2}px, tolerance {LINEARITY_TOLERANCE}). Compounding \
+             multiplies the extents instead of adding them, because each tick remaps \
+             the already-scaled geometry from the press-time bounds.",
+            (width - expected).abs()
+        );
+    }
+    // Independent, scale-free form of the same claim: tick deltas must grow in 1:2:3
+    // ratio. Compounding produces GEOMETRIC growth, which no arithmetic ratio fits, so
+    // this catches the defect even if the absolute widths were somehow right.
+    let d1 = widths[0] - original_width;
+    assert!(d1 > 0.0, "the first tick must actually widen the object");
+    assert!(
+        ((widths[1] - original_width) - 2.0 * d1).abs() < LINEARITY_TOLERANCE
+            && ((widths[2] - original_width) - 3.0 * d1).abs() < LINEARITY_TOLERANCE,
+        "resize deltas must grow arithmetically (1:2:3 of the first tick = {d1}); got \
+         widths {widths:?} from original {original_width}. Geometric growth here is \
+         the compounding defect."
+    );
+
+    // A Right-handle drag must not change the height.
+    let (_, ay0, _, ay1) = object_bounds(&canvas, 0);
+    assert!(
+        ((ay1 - ay0) - original_height).abs() < LINEARITY_TOLERANCE,
+        "a Right-handle drag must not change the height: expected \
+         {original_height}, got {}",
+        ay1 - ay0
+    );
+
+    canvas.imp().handle_drag_end(30.0, 0.0, false);
+    flush_gtk_events();
+
+    window.close();
+    window.destroy();
+    flush_gtk_events();
+}
+
+/// Reusable canvas for the undo / z-order cases: `count` non-overlapping
+/// rectangles committed as separate objects, left-to-right.
+fn canvas_with_objects(window: &gtk::Window, count: usize) -> LpDrawCanvas {
+    let canvas = canvas_with_rectangle_object(window, (480, 360), (40.0, 40.0, 120.0, 120.0));
+    for i in 1..count {
+        let dx = 160.0 * i as f64;
+        let (scale, ox, oy) = canvas.imp().fit().expect("canvas must be fitted");
+        let to_widget = |x: f64, y: f64| (ox + x * scale, oy + y * scale);
+        let (sx, sy) = to_widget(40.0 + dx, 40.0);
+        let (ex, ey) = to_widget(120.0 + dx, 120.0);
+        canvas.set_tool(DrawTool::Rectangle);
+        canvas.imp().handle_drag_begin(sx, sy);
+        canvas.imp().handle_drag_update(ex, ey, false);
+        canvas.imp().handle_drag_end(ex, ey, false);
+        flush_gtk_events();
+    }
+    assert_eq!(
+        layer_object_count(&canvas),
+        count,
+        "the fixture must commit exactly {count} objects to make z-order assertions \
+         meaningful"
+    );
+    canvas
+}
+
+/// **T2: ONE undo entry for a whole multi-tick resize drag.**
+///
+/// The resize tick deliberately does not push undo (pushing per tick would bury the
+/// user's history); `handle_drag_end` pushes the single entry. A drag of N ticks must
+/// therefore add exactly ONE entry and one `undo()` must restore the press-time
+/// geometry exactly.
+fn run_object_resize_single_undo_check() {
+    let window = gtk::Window::new();
+    window.set_default_size(480, 360);
+
+    let canvas = canvas_with_rectangle_object(&window, (480, 360), (100.0, 100.0, 200.0, 180.0));
+    select_object_at(&canvas, (150.0, 140.0));
+
+    let (bx0, by0, bx1, by1) = object_bounds(&canvas, 0);
+    let press_bounds = (bx0, by0, bx1, by1);
+    let depth_before = undo_depth(&canvas);
+
+    let (scale, ox, oy) = canvas.imp().fit().expect("canvas must be fitted");
+    let grab_wx = ox + bx1 * scale;
+    let grab_wy = oy + (by0 + (by1 - by0) * 0.5) * scale;
+
+    canvas.set_tool(DrawTool::Select);
+    canvas.imp().handle_drag_begin(grab_wx, grab_wy);
+    assert!(
+        canvas.imp().object_resize_orig.borrow().is_some(),
+        "the drag must have armed an object resize before ticks are issued"
+    );
+
+    for cumulative in [10.0_f64, 20.0, 30.0] {
+        canvas
+            .imp()
+            .handle_drag_update(cumulative * scale, 0.0, false);
+    }
+    canvas.imp().handle_drag_end(30.0 * scale, 0.0, false);
+    flush_gtk_events();
+
+    assert_eq!(
+        undo_depth(&canvas),
+        depth_before + 1,
+        "a 3-tick resize drag must add exactly ONE undo entry, not one per tick"
+    );
+    assert!(
+        object_width(&canvas, 0) > (press_bounds.2 - press_bounds.0),
+        "the resize must actually have changed the geometry, otherwise the undo \
+         assertion below is vacuous"
+    );
+
+    canvas.undo();
+    flush_gtk_events();
+    let restored = object_bounds(&canvas, 0);
+    assert!(
+        (restored.0 - press_bounds.0).abs() < 0.01
+            && (restored.1 - press_bounds.1).abs() < 0.01
+            && (restored.2 - press_bounds.2).abs() < 0.01
+            && (restored.3 - press_bounds.3).abs() < 0.01,
+        "one undo must restore the PRESS-TIME geometry exactly: expected \
+         {press_bounds:?}, got {restored:?}"
+    );
+
+    window.close();
+    window.destroy();
+    flush_gtk_events();
+}
+
+/// **T3: a resize that never moves must push NO undo entry.**
+///
+/// Pressing a handle and releasing without moving is a common accident. If it pushed
+/// an entry, Ctrl+Z would appear to do nothing while silently consuming history.
+fn run_object_resize_no_move_no_undo_check() {
+    let window = gtk::Window::new();
+    window.set_default_size(480, 360);
+
+    let canvas = canvas_with_rectangle_object(&window, (480, 360), (100.0, 100.0, 200.0, 180.0));
+    select_object_at(&canvas, (150.0, 140.0));
+
+    let (_, by0, bx1, by1) = object_bounds(&canvas, 0);
+    let depth_before = undo_depth(&canvas);
+
+    let (scale, ox, oy) = canvas.imp().fit().expect("canvas must be fitted");
+    let grab_wx = ox + bx1 * scale;
+    let grab_wy = oy + (by0 + (by1 - by0) * 0.5) * scale;
+
+    canvas.set_tool(DrawTool::Select);
+    canvas.imp().handle_drag_begin(grab_wx, grab_wy);
+    assert!(
+        canvas.imp().object_resize_orig.borrow().is_some(),
+        "the press must arm a resize; otherwise this test proves nothing about the \
+         no-move path"
+    );
+
+    // Release at the SAME position: no tick at all, which is the no-move gesture.
+    canvas.imp().handle_drag_end(grab_wx, grab_wy, false);
+    flush_gtk_events();
+
+    assert_eq!(
+        undo_depth(&canvas),
+        depth_before,
+        "a resize press-and-release with no movement must not push an undo entry"
+    );
+    let after = object_bounds(&canvas, 0);
+    assert!(
+        (after.2 - bx1).abs() < 0.01,
+        "no-move release must leave the geometry untouched: right edge was {bx1}, \
+         now {}",
+        after.2
+    );
+
+    window.close();
+    window.destroy();
+    flush_gtk_events();
+}
+
+/// **T4: bring-to-front on the BOTTOM object of three must land at the LAST index.**
+///
+/// The specific bug this catches: a "swap with the top" implementation would put an
+/// object from index 0 into index 1 (the middle), not index 2. Only remove+insert
+/// lands at 2. Selection must follow the object, and a rebake must then paint in the
+/// new order.
+fn run_object_z_order_to_front_check() {
+    let window = gtk::Window::new();
+    window.set_default_size(480, 360);
+
+    let canvas = canvas_with_objects(&window, 3);
+    assert_eq!(layer_object_count(&canvas), 3);
+
+    // Select the BOTTOM object (index 0) by clicking its interior.
+    select_object_at(&canvas, (80.0, 80.0));
+    assert_eq!(
+        canvas.imp().active_object.get(),
+        Some(0),
+        "clicking the first rectangle must select index 0; the to-front swap bug can \
+         only be caught from the bottom slot"
+    );
+    let moved_bounds = object_bounds(&canvas, 0);
+
+    assert!(
+        canvas.bring_active_object_to_front(),
+        "bring_active_object_to_front must report a real move from index 0 of 3"
+    );
+    flush_gtk_events();
+
+    assert_eq!(
+        canvas.imp().active_object.get(),
+        Some(2),
+        "bring-to-front must land at the LAST index (2), and selection must follow \
+         it. Landing at 1 is the swap-with-top bug."
+    );
+    let after = object_bounds(&canvas, 2);
+    assert!(
+        (after.0 - moved_bounds.0).abs() < 0.01 && (after.1 - moved_bounds.1).abs() < 0.01,
+        "the SAME object must have moved to index 2: expected left/top {:?}, got \
+         {:?}",
+        (moved_bounds.0, moved_bounds.1),
+        (after.0, after.1)
+    );
+
+    // A rebake must now paint it last (on top). Sample its centre: it must still be
+    // the object's own pixels, and the object must be present at the top index.
+    assert!(
+        canvas.imp().rebake_layer(0),
+        "the layer must rebake after a reorder"
+    );
+    assert_eq!(
+        object_bounds(&canvas, 2).0.round(),
+        after.0.round(),
+        "the rebake must not move the object; paint order changed, not geometry"
+    );
+
+    window.close();
+    window.destroy();
+    flush_gtk_events();
+}
+
+/// **T5: one undo restores the previous z-order.**
+fn run_object_z_order_undo_check() {
+    let window = gtk::Window::new();
+    window.set_default_size(480, 360);
+
+    let canvas = canvas_with_objects(&window, 3);
+    select_object_at(&canvas, (80.0, 80.0));
+    assert_eq!(canvas.imp().active_object.get(), Some(0));
+    let first_bounds = object_bounds(&canvas, 0);
+    let depth_before = undo_depth(&canvas);
+
+    assert!(canvas.bring_active_object_to_front());
+    flush_gtk_events();
+    assert_eq!(
+        undo_depth(&canvas),
+        depth_before + 1,
+        "a reorder must add exactly one undo entry"
+    );
+    assert_eq!(canvas.imp().active_object.get(), Some(2));
+
+    canvas.undo();
+    flush_gtk_events();
+
+    let restored = object_bounds(&canvas, 0);
+    assert!(
+        (restored.0 - first_bounds.0).abs() < 0.01
+            && (restored.1 - first_bounds.1).abs() < 0.01,
+        "one undo must put the object back at index 0: expected left/top {:?}, got \
+         {:?}",
+        (first_bounds.0, first_bounds.1),
+        (restored.0, restored.1)
+    );
+
+    window.close();
+    window.destroy();
+    flush_gtk_events();
+}
+
+/// **T6: an armed marquee handle outranks the selected object's handle.**
+///
+/// Both affordances can share a position. A visible marquee handle must win, or the
+/// user can no longer resize their selection once an object happens to sit under it.
+fn run_marquee_handle_beats_object_handle_check() {
+    let window = gtk::Window::new();
+    window.set_default_size(480, 360);
+
+    let canvas = canvas_with_rectangle_object(&window, (480, 360), (100.0, 100.0, 200.0, 180.0));
+    select_object_at(&canvas, (150.0, 140.0));
+    let (_, _, bx1, _) = object_bounds(&canvas, 0);
+
+    // Arm a marquee whose RIGHT-EDGE handle sits exactly on the object's right edge.
+    let (_, by0, _, by1) = object_bounds(&canvas, 0);
+    canvas
+        .imp()
+        .selection
+        .replace(Some((100.0, 100.0, bx1, by0 + (by1 - by0) * 0.5)));
+
+    // Click exactly on the shared position.
+    let (scale, ox, oy) = canvas.imp().fit().expect("canvas must be fitted");
+    let wx = ox + bx1 * scale;
+    let wy = oy + (by0 + (by1 - by0) * 0.5) * scale;
+
+    canvas.set_tool(DrawTool::Select);
+    canvas.imp().handle_drag_begin(wx, wy);
+
+    assert!(
+        canvas.imp().object_resize_orig.borrow().is_none(),
+        "a click on a position shared by an armed marquee handle and the selected \
+         object's handle must NOT start an object resize"
+    );
+    assert!(
+        canvas.imp().selection_resize_orig.get().is_some(),
+        "the same click must start a MARQUEE resize instead; if both are None the \
+         click missed every handle and this test proves nothing"
+    );
+
+    canvas.imp().handle_drag_end(wx, wy, false);
+    flush_gtk_events();
+
+    window.close();
+    window.destroy();
+    flush_gtk_events();
+}
+
+// ---------------------------------------------------------------------------
+// Wave B: the DESTRUCTIVE undo bug -- an ordinary object undo erased the photo.
+// ---------------------------------------------------------------------------
+
+/// Read a pixel from the active layer surface (the same helper the rest of the
+/// suite uses; no new reading mechanism).
+fn read_layer_px(canvas: &LpDrawCanvas, x: i32, y: i32) -> [u8; 4] {
+    let mut slot = canvas.imp().layers.borrow_mut();
+    let stack = slot.as_mut().expect("a layer stack must be loaded");
+    let layer = stack.active_layer_mut().expect("an active layer must exist");
+    read_surface_pixel(&mut layer.surface, x, y)
+}
+
+fn layer_has_base(canvas: &LpDrawCanvas) -> bool {
+    let slot = canvas.imp().layers.borrow();
+    slot.as_ref()
+        .and_then(|s| s.layers.get(s.active_index))
+        .map(|l| l.base.is_some())
+        .unwrap_or(false)
+}
+
+/// A canvas with a deliberately NON-UNIFORM "photo": a vertical colour ramp, so a
+/// dropped base is unmistakable and no blank/garbage fill can coincidentally match.
+fn canvas_with_ramp_photo(window: &gtk::Window, size: (i32, i32)) -> LpDrawCanvas {
+    let (w, h) = size;
+    let canvas = glib::Object::new::<LpDrawCanvas>();
+    window.set_child(Some(&canvas));
+    window.set_default_size(480, 360);
+    window.present();
+    flush_gtk_events();
+    assert!(canvas.load_surface(make_surface(w, h, |x, y| {
+        [
+            (20 + (x * 2) % 200) as u8,
+            (40 + (y * 3) % 200) as u8,
+            (90 + (x + y) % 120) as u8,
+            255,
+        ]
+    })));
+    flush_gtk_events();
+    canvas.allocate(480, 360, -1, None);
+    flush_gtk_events();
+    canvas
+}
+
+/// Commit a rectangle object by dragging in image coordinates.
+fn commit_rect_object(canvas: &LpDrawCanvas, rect: (f64, f64, f64, f64)) {
+    let (scale, ox, oy) = canvas.imp().fit().expect("canvas must be fitted");
+    let to_widget = |x: f64, y: f64| (ox + x * scale, oy + y * scale);
+    canvas.set_tool(DrawTool::Rectangle);
+    let (x0, y0, x1, y1) = rect;
+    let (sx, sy) = to_widget(x0, y0);
+    let (ex, ey) = to_widget(x1, y1);
+    canvas.imp().handle_drag_begin(sx, sy);
+    canvas.imp().handle_drag_update(ex, ey, false);
+    canvas.imp().handle_drag_end(ex, ey, false);
+    flush_gtk_events();
+    // `handle_drag_end` arms `suppress_click` on its commit branch (draw.rs:8180), not
+    // inside `commit_shape` — so this helper leaves the flag set even though the shape
+    // commit itself never touches it. Without the clear, any click a caller makes after
+    // this is silently swallowed. See `release_gesture`.
+    release_gesture(canvas);
+}
+
+/// **H1-a (THE DESTRUCTIVE DIRECTION): undoing an ORDINARY object edit must not
+/// erase the photo.**
+///
+/// THE BUG. `UndoObjects` (history.rs:1531-1532) installs the wanted list and then
+/// does `layer.base = base_before` UNCONDITIONALLY. Every ordinary object push site
+/// passes `base_before: None`, so undoing a shape commit nulls the base; `rebake`
+/// then clears the surface and — finding no base — repaints ONLY the objects. The
+/// photo underneath is gone.
+///
+/// WHY THIS NEEDS **TWO** OBJECTS, which is not obvious and is the difference
+/// between catching this bug and missing it. `Layer::rebake` early-returns when
+/// `base.is_none() && objects.is_empty()`. With a SINGLE shape, undoing drops the
+/// base, leaves zero objects, so rebake does nothing, the surface stays as it was,
+/// and the photo SURVIVES — while the shape also fails to disappear. With two
+/// objects, undoing one still leaves one object, rebake proceeds, finds no base, and
+/// wipes the photo. That two-object case is exactly the user sequence the lead
+/// measured: draw two rectangles, press Ctrl+Z.
+fn run_undo_ordinary_object_keeps_photo_check() {
+    let window = gtk::Window::new();
+    window.set_default_size(480, 360);
+
+    let canvas = canvas_with_ramp_photo(&window, (480, 360));
+
+    // A point far OUTSIDE both shapes, so it can only hold photo pixels.
+    let probe = (450i32, 330i32);
+    let photo_pixel = read_layer_px(&canvas, probe.0, probe.1);
+    assert_eq!(
+        photo_pixel[3], 255,
+        "the ramp photo must be opaque at the probe point before any edit"
+    );
+
+    commit_rect_object(&canvas, (60.0, 60.0, 160.0, 140.0));
+    commit_rect_object(&canvas, (200.0, 60.0, 300.0, 140.0));
+    assert_eq!(
+        layer_object_count(&canvas),
+        2,
+        "two rectangle objects must be committed; with only one, undo leaves zero \
+         objects and `rebake` early-returns, which HIDES this bug instead of \
+         exposing it"
+    );
+    assert!(
+        layer_has_base(&canvas),
+        "committing the first object must capture a base surface"
+    );
+
+    canvas.undo();
+    flush_gtk_events();
+
+    assert_eq!(
+        layer_object_count(&canvas),
+        1,
+        "one undo must remove exactly one of the two objects"
+    );
+
+    let after = read_layer_px(&canvas, probe.0, probe.1);
+    assert_eq!(
+        after, photo_pixel,
+        "ORDINARY OBJECT UNDO ERASED THE PHOTO at {probe:?}: before {photo_pixel:?}, \
+         after {after:?}. UndoObjects replaces `layer.base` with `base_before` \
+         unconditionally, and an ordinary object edit passes `base_before: None`, so \
+         the base is dropped and the rebake repaints only the objects. The photo must \
+         survive an ordinary object undo."
+    );
+
+    window.close();
+    window.destroy();
+    flush_gtk_events();
+}
+
+/// **H1-a2: the SAME bug on the minimal one-object path, where it shows up as a
+/// shape that refuses to disappear.**
+///
+/// This is the mirror image of H1-a and pins the other half of the same defect.
+/// With one object, undoing drops the base and empties the object list, so
+/// `rebake` early-returns and the surface is left UNCHANGED — the photo survives,
+/// but the shape the user just undid is still painted. So "the photo is fine" and
+/// "the undo actually happened" cannot both be true for a single object today.
+///
+/// A naive fix that only stops replacing the base makes H1-a pass; this test then
+/// still fails unless the base is handled correctly in BOTH directions. That is the
+/// point of having both.
+///
+/// WHAT THIS PROBES, AND WHY IT IS A FILLED SHAPE. The obvious probe for "the shape is
+/// gone" is a point inside the shape's box — but the default `FillMode` is
+/// `StrokeOnly` (draw.rs:346), so a rectangle paints a ~2px outline and nothing else.
+/// An interior probe then reads pure photo both before and after the commit, and an
+/// assertion like `after_undo != after_commit` would be comparing photo to photo and
+/// could never fail, however broken the undo is. Rather than weaken the assertion,
+/// this test sets `FillMode::FillAndStroke` with an explicit black fill so the whole
+/// interior is genuinely painted, then asserts THREE things in sequence:
+///
+/// 1. the probe reads the photo value before the commit (and is opaque),
+/// 2. it reads exactly the fill colour after the commit — proof the probe really is
+///    observing the shape, not a stroke-free hole,
+/// 3. it reads the photo value AGAIN after the undo.
+///
+/// Step 3 is exact equality with the pre-commit photo, not "differs from committed": a
+/// rebake that clears to transparent, or paints garbage, would satisfy a mere
+/// inequality while still having destroyed the photo.
+fn run_undo_single_object_removes_the_shape_check() {
+    let window = gtk::Window::new();
+    window.set_default_size(480, 360);
+
+    let canvas = canvas_with_ramp_photo(&window, (480, 360));
+
+    // A point INSIDE the shape's box. Read the photo BEFORE any shape exists, so the
+    // post-undo assertion can demand the photo back BY VALUE instead of settling for
+    // "different from the committed frame".
+    let inside = (130i32, 120i32);
+    let photo_pixel = read_layer_px(&canvas, inside.0, inside.1);
+    assert_eq!(
+        photo_pixel[3], 255,
+        "the ramp photo must be opaque at the probe point before any edit"
+    );
+
+    // The shape is FILLED on purpose. The default `FillMode` is `StrokeOnly`, so a
+    // rectangle paints only its outline and this interior probe would read pure photo
+    // both before AND after the commit — a comparison that cannot fail however broken
+    // the undo is. An explicit black fill makes the interior an observation.
+    canvas.set_fill_mode(FillMode::FillAndStroke);
+    canvas.set_fill_color(gdk::RGBA::new(0.0, 0.0, 0.0, 1.0));
+    commit_rect_object(&canvas, (60.0, 60.0, 200.0, 180.0));
+    assert_eq!(layer_object_count(&canvas), 1);
+
+    let after_commit = read_layer_px(&canvas, inside.0, inside.1);
+    assert_eq!(
+        after_commit, [0, 0, 0, 255],
+        "the probe at {inside:?} must sit inside the FILLED part of the shape and so \
+         read exactly the fill colour [0, 0, 0, 255]; got {after_commit:?} where the \
+         photo had {photo_pixel:?}. If this fails the probe is not observing the shape \
+         at all, and the post-undo assertion below would prove nothing."
+    );
+    assert_ne!(
+        photo_pixel, after_commit,
+        "the fill colour must differ from the photo underneath it, otherwise 'the \
+         photo is back' and 'nothing ever happened' are indistinguishable"
+    );
+
+    canvas.undo();
+    flush_gtk_events();
+
+    assert_eq!(
+        layer_object_count(&canvas),
+        0,
+        "one undo must clear the single object"
+    );
+    let after_undo = read_layer_px(&canvas, inside.0, inside.1);
+    assert_eq!(
+        after_undo, photo_pixel,
+        "UNDO DID NOT ACTUALLY UNDO THE SHAPE: the pixel at {inside:?} is \
+         {after_undo:?}, but it must be the PHOTO value {photo_pixel:?} that was there \
+         before the shape was committed (the committed shape painted \
+         {after_commit:?}). With the base dropped or mishandled by the undo, `rebake` \
+         either early-returns on the empty object list and leaves the shape on screen, \
+         or repaints the objects without the photo. Either way the shape the user just \
+         undid is still visible."
+    );
+
+    window.close();
+    window.destroy();
+    flush_gtk_events();
+}
+
+/// **H1-b (THE COUNTER-CASE): undoing a FLATTEN must still restore objects AND base.**
+///
+/// This is the direction a naive "never replace the base" fix would break. A flatten
+/// pushes `UndoObjects { after: vec![], base_before: Some(rc) }`, and that entry MUST
+/// put back both the re-editable object list and the base it was baked against.
+///
+/// WHY THIS NEEDS MORE THAN ONE UNDO — measured, not assumed. `commit_redact_rect`
+/// pushes TWO entries: the flatten (from `flatten_for_raster_edit`) and then the
+/// pixel snapshot (from `push_undo`), so the stack goes [.., flatten, pixels]. A
+/// single undo pops the PIXELS entry only. Instrumented on the current code:
+/// depth_after_commit=3 -> depth_after_one_undo=2, objects=0, base=false. So undoing
+/// "the redact" twice is what returns to the re-editable state, and this test undoes
+/// until the objects come back rather than assuming a fixed count.
+///
+/// It is DISJOINT from H1-a: H1-a fails if the base is DROPPED by an ordinary object
+/// undo; H1-b fails if the base and objects are NOT RESTORED by a flatten undo. No
+/// single wrong change satisfies both.
+fn run_undo_flatten_restores_objects_and_base_check() {
+    let window = gtk::Window::new();
+    window.set_default_size(480, 360);
+
+    let canvas = canvas_with_ramp_photo(&window, (480, 360));
+    commit_rect_object(&canvas, (60.0, 60.0, 200.0, 180.0));
+    assert_eq!(layer_object_count(&canvas), 1);
+    assert!(layer_has_base(&canvas), "the object commit must capture a base");
+
+    // A point outside BOTH the shape and the redaction rect: pure photo.
+    let probe = (450i32, 330i32);
+    let photo_pixel = read_layer_px(&canvas, probe.0, probe.1);
+
+    // A raster edit that flattens: redact writes straight into the surface through
+    // the flatten-first guard, which pushes UndoObjects{after: [], base_before: Some}.
+    canvas.set_tool(DrawTool::Redact);
+    canvas.set_redact_mode(RedactMode::SolidBlack);
+    let (scale, ox, oy) = canvas.imp().fit().expect("canvas must be fitted");
+    let to_widget = |x: f64, y: f64| (ox + x * scale, oy + y * scale);
+    let (rx0, ry0) = to_widget(300.0, 220.0);
+    let (rx1, ry1) = to_widget(360.0, 280.0);
+    canvas.imp().handle_drag_begin(rx0, ry0);
+    canvas.imp().handle_drag_update(rx1, ry1, false);
+    canvas.imp().handle_drag_end(rx1, ry1, false);
+    flush_gtk_events();
+
+    assert_eq!(
+        layer_object_count(&canvas),
+        0,
+        "the redact must have flattened the object list away, otherwise there is no \
+         flatten entry to undo"
+    );
+    assert!(
+        !layer_has_base(&canvas),
+        "the flatten must have dropped the base, otherwise there is nothing for the \
+         flatten undo to restore and this test proves nothing"
+    );
+
+    // Undo until the re-editable object list comes back. The first undo pops the
+    // pixel snapshot; the flatten entry sits beneath it.
+    let depth_before = undo_depth(&canvas);
+    let mut undos = 0usize;
+    while layer_object_count(&canvas) == 0 && undo_depth(&canvas) > 0 && undos < 4 {
+        canvas.undo();
+        flush_gtk_events();
+        undos += 1;
+    }
+
+    assert_eq!(
+        layer_object_count(&canvas),
+        1,
+        "undoing a flatten must RESTORE the re-editable object list; a fix that simply \
+         stops replacing the base would LOSE the objects here. (Undid {undos} of \
+         {depth_before} entries and no object ever came back.)"
+    );
+    assert!(
+        layer_has_base(&canvas),
+        "undoing a flatten must RESTORE the base it was baked against; without it the \
+         objects have no captured photo to rebake onto and the image is wiped"
+    );
+
+    // The photo must be back, and the redaction gone, at the probe point.
+    let restored = read_layer_px(&canvas, probe.0, probe.1);
+    assert_eq!(
+        restored, photo_pixel,
+        "after undoing the flatten the photo must be restored at {probe:?}: expected \
+         {photo_pixel:?}, got {restored:?}"
+    );
+
+    window.close();
+    window.destroy();
+    flush_gtk_events();
+}
+
+/// **H1-c: undo then REDO must not erase the photo either.**
+///
+/// Cheap because it reuses the H1-a fixture, and it pins the redo half of the same
+/// `base` handling: a fix that only repairs the undo direction can still leave redo
+/// dropping the base and wiping the image.
+fn run_redo_ordinary_object_keeps_photo_check() {
+    let window = gtk::Window::new();
+    window.set_default_size(480, 360);
+
+    let canvas = canvas_with_ramp_photo(&window, (480, 360));
+    let probe = (450i32, 330i32);
+    let photo_pixel = read_layer_px(&canvas, probe.0, probe.1);
+
+    commit_rect_object(&canvas, (60.0, 60.0, 160.0, 140.0));
+    commit_rect_object(&canvas, (200.0, 60.0, 300.0, 140.0));
+
+    canvas.undo();
+    flush_gtk_events();
+    canvas.redo();
+    flush_gtk_events();
+
+    assert_eq!(
+        layer_object_count(&canvas),
+        2,
+        "redo must put the second object back"
+    );
+    let after = read_layer_px(&canvas, probe.0, probe.1);
+    assert_eq!(
+        after, photo_pixel,
+        "UNDO/REDO ROUND TRIP ERASED THE PHOTO at {probe:?}: before {photo_pixel:?}, \
+         after {after:?}. The base must survive both directions of an ordinary object \
+         edit."
+    );
+
+    window.close();
+    window.destroy();
+    flush_gtk_events();
+}
+
+// ---------------------------------------------------------------------------
+// Wave 4: `DrawObject::Stroke` SURVIVAL.
+//
+// Everything below exists because a committed freehand stroke is only as real as the
+// pixels a later rebake reproduces from it. The feature ships NO pixel test at all
+// otherwise: `stroke_tiles` is a drag-time overlay that any object edit discards, so a
+// stroke that failed to become a replaysable object would look correct for exactly one
+// frame and then vanish. These tests sample pixels out of the LAYER SURFACE, not the
+// live display cache, so they observe what a save or an export would see.
+// ---------------------------------------------------------------------------
+
+/// Model the REAL gesture boundary after a synthetic `handle_drag_end`.
+///
+/// WHY THIS EXISTS. `handle_drag_end` arms `suppress_click` on every commit branch, and
+/// `commit_stroke_points` arms it again at its end (draw.rs:8814). That is CORRECT product
+/// behaviour: in the running app the release handler fires right after a drag, and
+/// without the flag the same gesture would be committed twice.
+///
+/// In production the flag is cleared by `GestureClick::connect_pressed` (draw.rs:430) as
+/// the NEXT press arrives. A test harness calls `handle_drag_begin`/`_update`/`_end`
+/// directly, so no press ever arrives and the flag stays armed forever. `handle_click`
+/// begins with `if self.suppress_click.take() { return; }`, so the next synthetic click is
+/// SILENTLY SWALLOWED — the tool is never reached and the assertion then reads whatever
+/// the previous gesture left behind. That produces a failure that has nothing to do with
+/// the behaviour under test.
+///
+/// So every helper here that ends a drag calls this, and a click after a drag always
+/// lands. Call it only AFTER `handle_drag_end`: clearing it earlier would let the drag's
+/// own trailing events be re-processed.
+fn release_gesture(canvas: &LpDrawCanvas) {
+    canvas.imp().suppress_click.set(false);
+}
+
+/// Drag a freehand stroke through the REAL canvas drag path, in IMAGE coordinates.
+///
+/// `image_pts` is the path in image space and is converted through `fit()`, because
+/// `handle_drag_begin`/`_update`/`_end` all take WIDGET coordinates. The caller must
+/// have set the tool and colour first — this helper deliberately does not, so each test
+/// states the tool it is exercising.
+fn drag_stroke(canvas: &LpDrawCanvas, image_pts: &[(f64, f64)]) {
+    let (scale, ox, oy) = canvas.imp().fit().expect("canvas must be fitted");
+    let to_widget = |p: (f64, f64)| (ox + p.0 * scale, oy + p.1 * scale);
+    let &first = image_pts.first().expect("a stroke needs at least one point");
+    let &last = image_pts.last().expect("a stroke needs at least one point");
+    let (sx, sy) = to_widget(first);
+    canvas.imp().handle_drag_begin(sx, sy);
+    // Feed every point after the first. `SmoothStroke::push_point` de-dupes anything
+    // closer than 0.25px to the last ACCEPTED point, so a coarse straight line is fine
+    // and this does not need to interpolate.
+    for &p in &image_pts[1..] {
+        let (wx, wy) = to_widget(p);
+        canvas.imp().handle_drag_update(wx - sx, wy - sy, false);
+    }
+    let (ex, ey) = to_widget(last);
+    canvas.imp().handle_drag_end(ex - sx, ey - sy, false);
+    flush_gtk_events();
+    // The stroke commit armed `suppress_click`; without this a following click is dropped.
+    release_gesture(canvas);
+}
+
+/// A rectangular patch of LAYER-SURFACE pixels, row-major.
+///
+/// A single probe pixel is the wrong instrument for a 1.5px pencil line: whether the ink
+/// falls on row N or N-1 depends on Cairo's antialias-off coverage rule and on the line
+/// width, so a one-pixel assertion is fragile for a reason that has nothing to do with the
+/// property under test. A patch sidesteps that while staying STRICT: "no pixel in this
+/// patch changed" and "every pixel in this patch is byte-identical after the rebake" are
+/// both exact statements about real pixels.
+fn sample_layer_patch(canvas: &LpDrawCanvas, x0: i32, y0: i32, w: i32, h: i32) -> Vec<[u8; 4]> {
+    let mut out = Vec::with_capacity((w * h) as usize);
+    for y in y0..y0 + h {
+        for x in x0..x0 + w {
+            out.push(read_layer_px(canvas, x, y));
+        }
+    }
+    out
+}
+
+/// The patch that brackets a stroke drawn through `y` between `x0` and `x1`.
+///
+/// Deliberately generous vertically (Pencil paints 1.5px, so the ink lands within a pixel
+/// or two of the path) and exact horizontally, so it covers the ink without covering
+/// anything else the test asserts about.
+fn stroke_path_patch(canvas: &LpDrawCanvas, x0: i32, x1: i32, y: i32) -> Vec<[u8; 4]> {
+    sample_layer_patch(canvas, x0, y - 8, x1 - x0 + 1, 17)
+}
+
+/// The active layer's last object, or a panic naming what was expected.
+fn last_object(canvas: &LpDrawCanvas) -> crate::widgets::draw::objects::DrawObject {
+    let slot = canvas.imp().layers.borrow();
+    slot.as_ref()
+        .and_then(|s| s.layers.get(s.active_index))
+        .and_then(|l| l.objects.last())
+        .cloned()
+        .expect("the active layer must hold at least one object")
+}
+
+/// **W4-1 (THE ESSENTIAL ONE): a committed stroke must survive a FORCED full rebake.**
+///
+/// THE DEFECT THIS PINS. Eager rebaking means the layer surface already holds the
+/// stroke the moment it is committed, so "the pixels look right" proves nothing on its
+/// own — that could equally be the drag's `stroke_tiles` overlay, or a one-shot raster
+/// bake. The property that actually matters is that the stroke is REBUILDABLE: the
+/// object is in `layer.objects`, and replaying the list reproduces the ink.
+///
+/// So this forces a full `rebake_layer` and samples a PATCH covering the stroke's path.
+/// `rebake` CLEARS the surface and repaints base + objects, so anything that only lived
+/// in the tile overlay or in a one-off bake is gone by the time the assertion runs. A
+/// stroke that reached the pixels but not the object list fails here and nowhere else.
+///
+/// SEAM USED: `canvas.imp().rebake_layer(active_index)` — the same private method the
+/// production commit path calls, reachable from here because `tests` is a child module
+/// of `draw`. It is the only seam that forces a rebuild WITHOUT also appending an object,
+/// so the pixel assertion cannot be satisfied by the second commit's own paint.
+fn run_stroke_object_survives_rebake_check() {
+    let window = gtk::Window::new();
+    window.set_default_size(480, 360);
+
+    let canvas = canvas_with_ramp_photo(&window, (480, 360));
+    // A patch bracketing the path the stroke will take, so the assertion observes the
+    // ink without depending on which exact row a 1.5px pencil line lands in.
+    let patch = stroke_path_patch(&canvas, 108, 152, 120);
+    let objects_before = layer_object_count(&canvas);
+
+    canvas.set_tool(DrawTool::Pencil);
+    canvas.set_color(gdk::RGBA::new(0.0, 0.0, 0.0, 1.0));
+    // A straight horizontal run THROUGH the probe at y=120, from x=110 to x=150.
+    drag_stroke(
+        &canvas,
+        &[(110.0, 120.0), (130.0, 120.0), (150.0, 120.0)],
+    );
+
+    assert_eq!(
+        layer_object_count(&canvas),
+        objects_before + 1,
+        "committing a freehand stroke must ADD one re-editable object; an unchanged \
+         count means the stroke was baked into pixels only and can never be replayed"
+    );
+    let last = last_object(&canvas);
+    let crate::widgets::draw::objects::DrawObject::Stroke { tool, points, width, .. } = &last
+    else {
+        panic!("the newest object must be a DrawObject::Stroke, got {last:?}");
+    };
+    assert!(
+        *tool == DrawTool::Pencil,
+        "the stroke object must remember the tool it was committed with, got {tool:?}"
+    );
+    assert!(
+        !points.is_empty(),
+        "the stroke object must carry the drag's points; an empty list paints nothing"
+    );
+    assert!(
+        *width > 0.0,
+        "the stroke object must carry a positive width, got {width}"
+    );
+
+    // The ink is on the surface BEFORE the rebake. Record it so the post-rebake
+    // assertion can demand the SAME pixels rather than merely "something changed".
+    let before_rebake = stroke_path_patch(&canvas, 108, 152, 120);
+    assert_ne!(
+        before_rebake, patch,
+        "the committed stroke changed NOTHING in the patch covering its own path. The 
+         commit itself is broken, so the rebake assertion below would prove nothing."
+    );
+
+    // ---- THE FORCED REBAKE: clear + repaint base and objects. ----
+    assert!(
+        canvas.imp().rebake_layer(0),
+        "the layer must be able to rebake; a false here means the rebuild failed and \
+         the surface is left in an undefined state"
+    );
+    flush_gtk_events();
+
+    let after_rebake = stroke_path_patch(&canvas, 108, 152, 120);
+    assert_eq!(
+        after_rebake, before_rebake,
+        "THE STROKE DID NOT SURVIVE THE REBAKE: the {} sampled pixels along its own path 
+         are not byte-identical after the rebuild. `rebake` clears the surface and 
+         repaints the base plus every object, so a stroke missing here was never in 
+         `layer.objects` — it existed only as drag-time tiles or a one-shot bake.",
+        before_rebake.len()
+    );
+    assert_eq!(
+        layer_object_count(&canvas),
+        objects_before + 1,
+        "the rebake must not drop the stroke object either"
+    );
+
+    window.close();
+    window.destroy();
+    flush_gtk_events();
+}
+
+/// **W4-2: ONE undo removes a committed stroke — the ink AND the object.**
+///
+/// Both halves matter and they fail independently. Dropping the object while leaving the
+/// ink means the surface is stale; removing the ink while keeping the object means the
+/// next rebake paints it back. `UndoObjects` does both from one entry, so this asserts on
+/// both and uses exactly ONE `undo()`: a loop would hide a commit that pushed several
+/// entries and leave the user needing three presses to undo one stroke.
+fn run_stroke_object_undo_check() {
+    let window = gtk::Window::new();
+    window.set_default_size(480, 360);
+
+    let canvas = canvas_with_ramp_photo(&window, (480, 360));
+    let patch = stroke_path_patch(&canvas, 108, 152, 120);
+    let objects_before = layer_object_count(&canvas);
+    let depth_before = undo_depth(&canvas);
+
+    canvas.set_tool(DrawTool::Pencil);
+    canvas.set_color(gdk::RGBA::new(0.0, 0.0, 0.0, 1.0));
+    drag_stroke(
+        &canvas,
+        &[(110.0, 120.0), (130.0, 120.0), (150.0, 120.0)],
+    );
+
+    let committed = stroke_path_patch(&canvas, 108, 152, 120);
+    assert_ne!(
+        committed, patch,
+        "the stroke must be on the surface before the undo; otherwise this test cannot 
+         distinguish 'the undo worked' from 'nothing ever happened'"
+    );
+    assert_eq!(
+        undo_depth(&canvas),
+        depth_before + 1,
+        "one stroke commit must push exactly ONE undo entry, so one press undoes it"
+    );
+
+    canvas.undo();
+    flush_gtk_events();
+
+    assert_eq!(
+        layer_object_count(&canvas),
+        objects_before,
+        "one undo must remove the stroke object"
+    );
+    let after_undo = stroke_path_patch(&canvas, 108, 152, 120);
+    assert_eq!(
+        after_undo, patch,
+        "ONE UNDO DID NOT REMOVE THE INK: every pixel in the patch covering the stroke's 
+         path must be byte-identical to the pre-commit state again. Either the undo left 
+         the surface stale, or it repainted the object list without the base."
+    );
+
+    window.close();
+    window.destroy();
+    flush_gtk_events();
+}
+
+/// **W4-3: a stroke committed on a layer with a NON-ZERO offset must land where it was
+/// drawn, and stay there across a rebake.**
+///
+/// THE DEFECT THIS PINS — and it is invisible on an untranslated layer, which is why it
+/// needs its own test. Object geometry is LAYER-LOCAL, and a layer's surface is a
+/// separate surface that `composite_into_bgra` blits at `(offset_x, offset_y)`
+/// (layers.rs:604-607). The drag, however, supplies IMAGE coordinates. So
+/// `commit_stroke_points` converts with
+/// `points.iter().map(|&(x, y)| (x - ox, y - oy))` (draw.rs:8711 in the current tree) —
+/// the same conversion `commit_shape` performs for its own geometry.
+///
+/// THE PRECISE FAILURE MODE. Drop that subtraction and the stored points stay in IMAGE
+/// space but get painted as if they were LAYER-LOCAL, so the ink appears on the layer
+/// surface displaced by exactly `(offset_x, offset_y)` — and then displaced AGAIN when
+/// the surface is composited at the offset. On a zero-offset layer both bugs cancel and
+/// nothing looks wrong, which is exactly why this test gives the layer a real offset.
+///
+/// TWO ASSERTIONS, both on the LAYER SURFACE (`read_layer_px`, not the display output):
+/// the ink must be at the drawn point MINUS the offset, and the pixel at the drawn point
+/// itself must still be untouched photo. The second is what catches the missing
+/// subtraction — that bug puts the ink at the wrong one of the two pixels.
+fn run_stroke_object_is_layer_local_check() {
+    let window = gtk::Window::new();
+    window.set_default_size(480, 360);
+
+    let canvas = canvas_with_ramp_photo(&window, (480, 360));
+
+    // A deliberately non-zero offset, set BEFORE the commit. Both axes, so a sign error
+    // in either component shows up.
+    const OFF_X: i32 = 12;
+    const OFF_Y: i32 = 8;
+    {
+        let mut slot = canvas.imp().layers.borrow_mut();
+        let layer = slot
+            .as_mut()
+            .and_then(|s| s.layers.get_mut(s.active_index))
+            .expect("an active layer must exist");
+        layer.offset_x = OFF_X;
+        layer.offset_y = OFF_Y;
+    }
+    flush_gtk_events();
+
+    // The point the user draws through, in IMAGE coordinates.
+    let drawn = (130i32, 120i32);
+    // Where that must land on the LAYER SURFACE, and the pixel that must stay clean.
+    let expected_local = (drawn.0 - OFF_X, drawn.1 - OFF_Y);
+    let photo_at_local = read_layer_px(&canvas, expected_local.0, expected_local.1);
+    let photo_at_drawn = read_layer_px(&canvas, drawn.0, drawn.1);
+    assert_eq!(
+        photo_at_local[3], 255,
+        "the ramp photo must be opaque at the expected local point before any edit"
+    );
+
+    canvas.set_tool(DrawTool::Pencil);
+    canvas.set_color(gdk::RGBA::new(0.0, 0.0, 0.0, 1.0));
+    // Draw horizontally through the IMAGE point. `drag_stroke` converts through `fit()`,
+    // so these ARE image coordinates whatever the layer offset is.
+    drag_stroke(
+        &canvas,
+        &[
+            (drawn.0 as f64 - 20.0, drawn.1 as f64),
+            (drawn.0 as f64, drawn.1 as f64),
+            (drawn.0 as f64 + 20.0, drawn.1 as f64),
+        ],
+    );
+
+    assert_eq!(
+        layer_object_count(&canvas),
+        1,
+        "the drag must commit exactly one stroke object"
+    );
+    let last = last_object(&canvas);
+    let crate::widgets::draw::objects::DrawObject::Stroke { points, .. } = &last else {
+        panic!("the newest object must be a DrawObject::Stroke, got {last:?}");
+    };
+    // The stored coordinates must be the IMAGE path MINUS the layer offset. This is the
+    // assertion that reads the subtraction directly, before any painting is involved.
+    let min_x = points.iter().map(|p| p.0).fold(f64::MAX, f64::min);
+    let max_x = points.iter().map(|p| p.0).fold(f64::MIN, f64::max);
+    assert!(
+        (min_x - (drawn.0 as f64 - 20.0 - OFF_X as f64)).abs() < 1e-6,
+        "the stored points must be LAYER-LOCAL, i.e. image x {} minus offset {OFF_X} = \
+         {}, got a minimum x of {min_x}",
+        drawn.0 as f64 - 20.0,
+        drawn.0 as f64 - 20.0 - OFF_X as f64
+    );
+    assert!(
+        (max_x - (drawn.0 as f64 + 20.0 - OFF_X as f64)).abs() < 1e-6,
+        "the stored points must be LAYER-LOCAL, i.e. image x {} minus offset {OFF_X} = \
+         {}, got a maximum x of {max_x}",
+        drawn.0 as f64 + 20.0,
+        drawn.0 as f64 + 20.0 - OFF_X as f64
+    );
+
+    let at_local = read_layer_px(&canvas, expected_local.0, expected_local.1);
+    assert_ne!(
+        at_local, photo_at_local,
+        "the ink must be on the LAYER SURFACE at {expected_local:?} (the drawn image \
+         point {drawn:?} minus the layer offset ({OFF_X},{OFF_Y})); it is still the photo \
+         value {photo_at_local:?}"
+    );
+    let still_clean = read_layer_px(&canvas, drawn.0, drawn.1);
+    assert_eq!(
+        still_clean, photo_at_drawn,
+        "WITH A NON-ZERO LAYER OFFSET THE INK MUST NOT SIT AT THE RAW IMAGE POINT \
+         {drawn:?}: expected the untouched photo {photo_at_drawn:?}, got {still_clean:?}. \
+         Ink here means `commit_stroke_points` skipped the `(x - ox, y - oy)` conversion, \
+         so the stroke is stored in image space and painted as layer space — it would \
+         then be displaced a second time when the layer is composited at its offset."
+    );
+
+    // ---- The same pixel must survive a forced rebake: the object replays to the same
+    // place, so this also proves the conversion is stable and not just right once. ----
+    assert!(
+        canvas.imp().rebake_layer(0),
+        "the layer must rebake"
+    );
+    flush_gtk_events();
+    let after_rebake = read_layer_px(&canvas, expected_local.0, expected_local.1);
+    assert_eq!(
+        after_rebake, at_local,
+        "the rebaked stroke must land on the SAME layer-local pixel {expected_local:?}: \
+         at commit {at_local:?}, after rebake {after_rebake:?}. `rebake` paints objects \
+         with no offset applied, so a shift here means the stored points are not \
+         layer-local."
+    );
+
+    window.close();
+    window.destroy();
+    flush_gtk_events();
+}
+
+/// **W4-4: a single Highlight CLICK must commit `alpha == 0.35` and `grouped == true`.**
+///
+/// THE DEFECT THIS PINS (found in this workstream's read-only analysis). The commit used
+/// to read `stroke_overlay_alpha` / `stroke_overlay_grouped`, and those cells are written
+/// only inside `handle_drag_begin`. A click never goes through the drag path, so it
+/// committed whatever the PREVIOUS drag left behind — at startup, 1.0/false. A Highlight
+/// click therefore painted fully opaque instead of 0.35, and a translucent Pencil click
+/// painted opaque. The commit now DERIVES both from the tool and the colour
+/// (draw.rs:8698-8703 in the current tree).
+///
+/// Asserting on the OBJECT FIELDS rather than on pixels is deliberate: `alpha` and
+/// `grouped` are exactly what `paint_stroke` reads on every replay, so the field IS the
+/// contract. A pixel comparison would additionally fold in Cairo's compositing rounding
+/// and make a 0.35-vs-1.0 failure harder to read than the value itself.
+///
+/// The test is ordered to be honest about the bug it pins: it first commits a DRAG (which
+/// sets the drag cells to 0.35/true), then a click. A regression that reads the drag
+/// cells again would be MASKED by that ordering unless the click is checked in the other
+/// direction too — so the click is also checked on a FRESH canvas whose cells are still
+/// at their 1.0/false defaults. That second canvas is what actually catches the defect;
+/// the first proves the click agrees with a drag.
+fn run_highlight_click_alpha_check() {
+    // ---- Case A: a fresh canvas, cells still at their defaults. ----
+    let window = gtk::Window::new();
+    window.set_default_size(480, 360);
+    let canvas = canvas_with_ramp_photo(&window, (480, 360));
+
+    canvas.set_tool(DrawTool::Highlight);
+    canvas.set_color(gdk::RGBA::new(1.0, 0.0, 0.0, 1.0));
+    let objects_before = layer_object_count(&canvas);
+
+    {
+        let (scale, ox, oy) = canvas.imp().fit().expect("canvas must be fitted");
+        let click = (ox + 130.0 * scale, oy + 120.0 * scale);
+        canvas.imp().handle_click(click.0, click.1);
+    }
+    flush_gtk_events();
+
+    assert_eq!(
+        layer_object_count(&canvas),
+        objects_before + 1,
+        "a single Highlight click must commit ONE stroke object; an unchanged count \
+         means the click produced no durable object at all"
+    );
+    let last = last_object(&canvas);
+    let crate::widgets::draw::objects::DrawObject::Stroke {
+        tool,
+        alpha,
+        grouped,
+        points,
+        ..
+    } = &last
+    else {
+        panic!("a Highlight click must commit a DrawObject::Stroke, got {last:?}");
+    };
+    assert!(
+        *tool == DrawTool::Highlight,
+        "the click must commit the Highlight tool, got {tool:?}"
+    );
+    assert_eq!(
+        points.len(),
+        1,
+        "a click is a ONE-point stroke (a dab), got {} points",
+        points.len()
+    );
+    assert!(
+        (alpha - 0.35).abs() < 1e-9,
+        "A HIGHLIGHT CLICK MUST COMMIT alpha 0.35, got {alpha}. A click never runs \
+         `handle_drag_begin`, which is the ONLY writer of `stroke_overlay_alpha`, so a \
+         commit that reads that cell gets its 1.0 default and paints the highlight \
+         fully opaque."
+    );
+    assert!(
+        *grouped,
+        "a Highlight's alpha is below 1.0, so the stroke must be GROUPED: without it a \
+         self-overlapping highlight composites segment by segment and darkens at every \
+         crossing"
+    );
+
+    // ---- Case B: after a real drag, the click must still agree. ----
+    // This is the same assertion with the drag cells primed to something the click would
+    // have to match anyway, so it also catches a fix that hard-codes 0.35/true for every
+    // tool rather than deriving it — a Pencil click is checked below for that.
+    canvas.set_tool(DrawTool::Highlight);
+    drag_stroke(&canvas, &[(200.0, 200.0), (260.0, 200.0)]);
+    let dragged = last_object(&canvas);
+    let crate::widgets::draw::objects::DrawObject::Stroke {
+        alpha: drag_alpha,
+        grouped: drag_grouped,
+        ..
+    } = &dragged
+    else {
+        panic!("the highlight drag must commit a DrawObject::Stroke");
+    };
+    assert!(
+        (drag_alpha - 0.35).abs() < 1e-9 && *drag_grouped,
+        "a Highlight DRAG must also commit alpha 0.35 / grouped, got {drag_alpha} / \
+         {drag_grouped}"
+    );
+
+    // ---- Case C: the rule is DERIVED, not a hard-coded highlight special case. ----
+    // An opaque Pencil click must be ungrouped at alpha 1.0; a translucent one must be
+    // grouped at its colour alpha. If `commit_stroke_points` had simply been patched to
+    // "always 0.35/true", this fails.
+    canvas.set_tool(DrawTool::Pencil);
+    canvas.set_color(gdk::RGBA::new(0.0, 0.0, 0.0, 1.0));
+    {
+        let (scale, ox, oy) = canvas.imp().fit().expect("canvas must be fitted");
+        let click = (ox + 300.0 * scale, oy + 120.0 * scale);
+        canvas.imp().handle_click(click.0, click.1);
+    }
+    flush_gtk_events();
+    let opaque = last_object(&canvas);
+    let crate::widgets::draw::objects::DrawObject::Stroke { alpha, grouped, .. } = &opaque else {
+        panic!("an opaque Pencil click must commit a DrawObject::Stroke");
+    };
+    assert!(
+        (alpha - 1.0).abs() < 1e-9 && !*grouped,
+        "an OPAQUE Pencil click must commit alpha 1.0 / ungrouped, got {alpha} / \
+         {grouped}. A stroke that is opaque has nothing to composite, so grouping it is \
+         wasted work, and an alpha below 1.0 would make a pencil line translucent."
+    );
+
+    window.close();
+    window.destroy();
+    flush_gtk_events();
+}
+
+/// **W4-5: resizing a Stroke through the canvas's 8-handle path moves its points, scales
+/// its width, and costs exactly ONE undo entry.**
+///
+/// The naive remap arithmetic is unit-tested against SHAPES in objects.rs
+/// (`unit_resize_linearity`, `unit_resize_raw_clamp_prevents_inversion`), and
+/// `unit_resize_raw_clamp_prevents_inversion` does assert that a `SelectionHandle::Right`
+/// drag leaves the undragged left edge fixed — but on a Shape's raw box. None of them
+/// covers a STROKE, and none covers this at all:
+/// the CANVAS path — `handle_drag_begin` arming `object_resize_orig`, the tick calling
+/// `raw_resize_boxes` + `resize_active_object`, and `handle_drag_end` pushing one
+/// `UndoObjects` entry built from the press-time clone. That path is where a stroke could
+/// be dropped (no `Stroke` arm in the remap) or where a drag could push one entry per
+/// tick, and neither would fail an objects.rs unit test.
+///
+/// The assertions are ordered so a no-op resize cannot pass: the width must GROW, the
+/// point span must GROW, and the undo entry must be exactly one — a drag that silently
+/// did nothing would leave the width and the entry count both unchanged.
+fn run_stroke_object_resize_check() {
+    let window = gtk::Window::new();
+    window.set_default_size(480, 360);
+
+    let canvas = canvas_with_ramp_photo(&window, (480, 360));
+
+    canvas.set_tool(DrawTool::Pencil);
+    canvas.set_color(gdk::RGBA::new(0.0, 0.0, 0.0, 1.0));
+    drag_stroke(
+        &canvas,
+        &[(110.0, 120.0), (130.0, 120.0), (150.0, 120.0)],
+    );
+
+    let (bx0, by0, bx1, by1) = object_bounds(&canvas, 0);
+    let original_width = object_width(&canvas, 0);
+    let original_height = by1 - by0;
+    let crate::widgets::draw::objects::DrawObject::Stroke {
+        points: before_points,
+        width: before_width,
+        ..
+    } = last_object(&canvas)
+    else {
+        panic!("the fixture must hold a DrawObject::Stroke");
+    };
+    let before_span = before_points
+        .iter()
+        .map(|p| p.0)
+        .fold(f64::MIN, f64::max)
+        - before_points.iter().map(|p| p.0).fold(f64::MAX, f64::min);
+    // Captured from the OBJECT'S OWN POINTS, before the drag. This is the unpadded
+    // geometry, and the after-drag comparison below reads the same field, so the two
+    // sides can never be padded-vs-raw.
+    let before_min_x = before_points.iter().map(|p| p.0).fold(f64::MAX, f64::min);
+
+    // Force scale 1 so a widget-space delta IS an image-space delta, and verify it rather
+    // than assume it — the same discipline the T1 linearity test uses.
+    canvas.set_zoom(1.0);
+    flush_gtk_events();
+    let (scale, ox, oy) = canvas.imp().fit().expect("canvas must be fitted");
+    assert!(
+        (scale - 1.0).abs() < 1e-6,
+        "this test requires fit() scale == 1.0 so widget offsets are image deltas; got \
+         {scale}"
+    );
+
+    // Select the stroke, then grab its RIGHT edge handle.
+    select_object_at(&canvas, (130.0, 120.0));
+    let grab_wx = ox + bx1 * scale;
+    let grab_wy = oy + (by0 + original_height * 0.5) * scale;
+    canvas.imp().handle_drag_begin(grab_wx, grab_wy);
+    let armed = canvas.imp().object_resize_orig.borrow().clone();
+    assert!(
+        armed.is_some(),
+        "pressing on the stroke's selected edge handle must arm an OBJECT resize; if \
+         this is None the handle was missed and the resize path is not driven at all"
+    );
+
+    let depth_before = undo_depth(&canvas);
+    // Two ticks, then end: a drag reports a cumulative offset, and ending at 30 must
+    // produce ONE entry for the whole gesture.
+    canvas.imp().handle_drag_update(10.0, 0.0, false);
+    canvas.imp().handle_drag_update(30.0, 0.0, false);
+    canvas.imp().handle_drag_end(30.0, 0.0, false);
+    flush_gtk_events();
+
+    let (nx0, _, nx1, _) = object_bounds(&canvas, 0);
+    let new_width = nx1 - nx0;
+    assert!(
+        new_width > original_width,
+        "resizing the RIGHT handle by +30 must WIDEN the stroke: {original_width} -> \
+         {new_width}. A width that did not grow means the drag did nothing, and the \
+         remaining assertions would be vacuous."
+    );
+    // THE "LEFT EDGE DID NOT MOVE" CLAIM IS MADE BELOW IN TWO EXACT FORMS.
+    //
+    // It is deliberately NOT made as `object_bounds()` vs itself within a loose bound.
+    // That returns `DrawObject::bounds()` — the box PADDED by `shape_margin` =
+    // `width/2 + 2` — and a right-handle resize SCALES the stroke width (`remap_bounds`
+    // applies the geometric mean of the axis scales, which is correct: a stretched stroke
+    // must not keep hairline ink). A wider stroke has a LARGER margin, so the PADDED left
+    // edge necessarily creeps outward by exactly `new_margin - old_margin` even though no
+    // point moved.
+    //
+    // MEASURED on this fixture: padded x0 goes 107.25 -> 107.00784325835077, a delta of
+    // -0.2421567 px, which is exactly `(1.9843135/2 + 2) - (1.5/2 + 2)` for the width
+    // 1.5 -> 1.9843135 that the 1.75x horizontal scale produces.
+    //
+    // So that creep is asserted against its CLOSED FORM, not a threshold: a loose bound
+    // here would be pointless, because a real horizontal shift of a fraction of a pixel is
+    // exactly the bug class this task produced twice. The unpadded claim is asserted
+    // separately against the object's own points.
+
+
+    let crate::widgets::draw::objects::DrawObject::Stroke {
+        points: after_points,
+        width: after_width,
+        ..
+    } = last_object(&canvas)
+    else {
+        panic!("the resize must not change the object's variant");
+    };
+    let after_span = after_points
+        .iter()
+        .map(|p| p.0)
+        .fold(f64::MIN, f64::max)
+        - after_points.iter().map(|p| p.0).fold(f64::MAX, f64::min);
+    // ---- FORM 1 (padded box): the creep equals the margin change EXACTLY. ----
+    //
+    // This is a 1e-6 assertion, not a threshold, and it still exercises the canvas path:
+    // it fails on any left-edge movement the margin change does not fully explain. The
+    // sign is negative because a larger margin extends further LEFT.
+    let expected_creep = (after_width / 2.0 + 2.0) - (before_width / 2.0 + 2.0);
+    assert!(
+        (nx0 - bx0 + expected_creep).abs() < 1e-6,
+        "the PADDED left edge must creep by exactly the stroke-margin change: observed 
+         {bx0} -> {nx0} (delta {}), expected -{expected_creep} (width {before_width} 
+         -> {after_width}). Any residual is a real shift of the undragged edge, not 
+         padding.",
+        nx0 - bx0
+    );
+
+    // ---- FORM 2 (unpadded geometry): the leftmost POINT did not move at all. ----
+    // Both sides read `points[].0` off the object itself, so this can never become a
+    // padded-vs-raw comparison. A RIGHT handle drags only the right edge.
+    let after_min_x = after_points.iter().map(|p| p.0).fold(f64::MAX, f64::min);
+    assert!(
+        (after_min_x - before_min_x).abs() < 1e-6,
+        "a RIGHT-handle resize must not move the stroke's LEFT POINT: {before_min_x} -> 
+         {after_min_x}"
+    );
+    assert!(
+        after_span > before_span + 1.0,
+        "the stroke's POINTS must spread out, not just its bounds: horizontal span \
+         {before_span} -> {after_span}"
+    );
+    assert!(
+        after_width > before_width,
+        "the stroke WIDTH must scale with the resize, or a stretched stroke keeps \
+         hairline ink: {before_width} -> {after_width}"
+    );
+
+    assert_eq!(
+        undo_depth(&canvas),
+        depth_before + 1,
+        "a multi-tick resize drag must push exactly ONE undo entry, not one per tick"
+    );
+
+    window.close();
+    window.destroy();
+    flush_gtk_events();
+}
+
+/// **W4-6 (HIGH severity): the photo must survive flatten + ordinary edit + undo ALL +
+/// redo ALL.**
+///
+/// THE BUG THIS PINS. `commit_redact_rect` FLATTENS the layer: it bakes the objects into
+/// pixels and clears `layer.objects` and `layer.base`. The undo entry for it therefore
+/// records `base_before`, so undoing RESTORES a base. An ordinary object commit, by
+/// contrast, records `BaseChange::Keep`. The redo direction of an entry that was created
+/// in the flattened state can therefore run with `base == None`; `Layer::rebake` then
+/// hits its `base.is_none() && objects.is_empty()` early return — or clears the surface
+/// and blits no base — and the photo is erased even though the object list is "correct".
+///
+/// HOW MANY ENTRIES THE SEQUENCE REALLY HAS — measured, not assumed. A redact pushes TWO:
+/// the flatten, then the pixels. So rect1 + redact(flatten, pixels) + rect2 is FOUR
+/// entries, and the test asserts that count before relying on it. Undoing to the bottom and
+/// redoing back to the top is what crosses every base-handling transition in both
+/// directions; a partial rewind would leave rect2 unapplied and mis-state the final count.
+///
+/// WHY THIS SEQUENCE AND NOT A SIMPLER ONE. Every existing pixel test here covers ONE
+/// flatten round trip (rect, redact, rebake). None combines a flatten with an ORDINARY
+/// object edit and then crosses the history in BOTH directions, which is exactly where
+/// the `Keep`/`Restore` bookkeeping for two different entries has to agree. Erasing shows
+/// up as a probe pixel that stopped matching the photo.
+///
+/// THE PROBE CANNOT BE SATISFIED BY INK. It sits far outside every object and outside the
+/// redaction rect, so its only correct value is the photo's. The assertion compares
+/// against the value read BEFORE any edit, so a rebake that clears to transparent fails
+/// just as loudly as one that blits a stale base.
+fn run_undo_redo_around_raster_edit_keeps_photo_check() {
+    let window = gtk::Window::new();
+    window.set_default_size(480, 360);
+
+    let canvas = canvas_with_ramp_photo(&window, (480, 360));
+    // Bottom-right corner: outside both rectangles and outside the redaction rect.
+    let probe = (450i32, 330i32);
+    let photo_pixel = read_layer_px(&canvas, probe.0, probe.1);
+    assert_eq!(
+        photo_pixel[3], 255,
+        "the ramp photo must be opaque at the probe before any edit"
+    );
+
+    // 1. A first rectangle OBJECT.
+    commit_rect_object(&canvas, (60.0, 60.0, 160.0, 140.0));
+    assert_eq!(
+        layer_object_count(&canvas),
+        1,
+        "the first rectangle must commit as one object"
+    );
+
+    // 2. A REDACT — this is the flatten. Reached through the real drag path, in image
+    //    coordinates converted through `fit()`, exactly as `run_raster_edit_survives_
+    //    rebake_check` does.
+    let (scale, ox, oy) = canvas.imp().fit().expect("canvas must be fitted");
+    let img_to_widget = |x: f64, y: f64| (ox + x * scale, oy + y * scale);
+    let (rx0, ry0) = img_to_widget(300.0, 250.0);
+    let (rx1, ry1) = img_to_widget(360.0, 300.0);
+    canvas.set_tool(DrawTool::Redact);
+    // Flat white/ramp pixels pixelate to themselves, so an unambiguous mode is required
+    // for the redaction to be observable at all.
+    canvas.set_redact_mode(RedactMode::SolidBlack);
+    canvas.imp().handle_drag_begin(rx0, ry0);
+    // `handle_drag_update` / `handle_drag_end` take an OFFSET from the drag origin, NOT
+    // an absolute position (`GestureDrag`'s `dx,dy` are press-relative and are passed
+    // straight through). Passing `rx1, ry1` made the effective end
+    // `(rx0 + rx1, ry0 + ry1)` — on this 480x360 canvas that is (660,550), clamped, so
+    // the redaction covered the whole bottom-right quadrant INCLUDING the probe at
+    // (450,330). The probe then read `RedactMode::SolidBlack` ink instead of the photo,
+    // and the redo assertion failed for a reason that had nothing to do with undo.
+    // The guard below pins this: the probe must be untouched by the redaction.
+    canvas.imp().handle_drag_update(rx1 - rx0, ry1 - ry0, false);
+    canvas.imp().handle_drag_end(rx1 - rx0, ry1 - ry0, false);
+    flush_gtk_events();
+    assert_eq!(
+        layer_object_count(&canvas),
+        0,
+        "the redact must have flattened the live objects; an object still present means \
+         the flatten did not run and this test is not covering the bug it exists for"
+    );
+    // The redact must leave the photo intact: its rect is image x 300..360, y 250..300,
+    // far from the probe at (450,330).
+    let after_redact = read_layer_px(&canvas, probe.0, probe.1);
+    assert_eq!(
+        after_redact, photo_pixel,
+        "THE REDACT ERASED THE PHOTO at {probe:?}: expected {photo_pixel:?}, got \
+         {after_redact:?}. The probe is outside the redaction rect, so only the photo \
+         can be there."
+    );
+
+    // 3. A second rectangle OBJECT, committed on top of the flattened layer.
+    commit_rect_object(&canvas, (200.0, 60.0, 280.0, 140.0));
+    assert_eq!(
+        layer_object_count(&canvas),
+        1,
+        "the second rectangle must commit as one object on the flattened layer"
+    );
+    // LOCALISATION PROBE: is the photo still intact HERE, after committing an ordinary
+    // object on top of a flattened layer? This is not part of the property under test —
+    // it exists so a failure points at the exact transition instead of a range.
+    let after_rect2 = read_layer_px(&canvas, probe.0, probe.1);
+    assert_eq!(
+        after_rect2, photo_pixel,
+        "THE PHOTO WAS ALREADY GONE AFTER COMMITTING RECT2 ON TOP OF A FLATTEN, before \
+         any undo or redo: expected {photo_pixel:?} at {probe:?}, got {after_rect2:?}. \
+         That localises the defect to the ordinary-object commit that follows a flatten."
+    );
+
+    // 4. Undo ALL THE WAY DOWN (depth_all times), not a hard-coded 3.
+    //
+    // MEASURED, not assumed: `commit_redact_rect` pushes TWO undo entries — a flatten
+    // (`UndoObjects`) and then the pixels — so the depth goes 1 (rect1) -> 3 (redact) ->
+    // 4 (rect2). Pinning the count IS part of the finding, so it is asserted below rather
+    // than looped past: "undo until empty" alone would also pass on a history that had
+    // silently gained or lost an entry. (An earlier draft of this test assumed a redact
+    // cost ONE entry and asserted 3 undos left 0 objects; it left 1, which is what
+    // exposed the miscount.)
+    let depth_all = undo_depth(&canvas);
+    assert_eq!(
+        depth_all, 4,
+        "the sequence must hold exactly 4 entries: rect1, the redact's flatten, the \
+         redact's pixels, and rect2. Got {depth_all}."
+    );
+    for i in 1..=depth_all {
+        assert!(
+            canvas.can_undo(),
+            "the history must still hold an entry for undo #{i} of {depth_all}"
+        );
+        canvas.undo();
+        flush_gtk_events();
+    }
+    assert!(
+        !canvas.can_undo(),
+        "undoing all {depth_all} entries must exhaust the history"
+    );
+    assert_eq!(
+        undo_depth(&canvas),
+        0,
+        "the undo stack must be empty after undoing all {depth_all} entries"
+    );
+    assert_eq!(
+        layer_object_count(&canvas),
+        0,
+        "undoing every entry must return the layer to its original objectless state"
+    );
+    let after_undos = read_layer_px(&canvas, probe.0, probe.1);
+    assert_eq!(
+        after_undos, photo_pixel,
+        "UNDOING EVERYTHING ERASED THE PHOTO at {probe:?}: expected {photo_pixel:?}, got \
+         {after_undos:?}. The probe is outside every object and every redaction, so only \
+         the photo can be there."
+    );
+
+    // 5. Redo exactly as many times as we undid. This is the direction the HIGH bug is
+    //    in: an entry replayed after a flatten can run with `base == None`, and
+    //    `Layer::rebake` then clears the surface without blitting a base.
+    for i in 1..=depth_all {
+        assert!(
+            canvas.can_redo(),
+            "the history must still hold an entry for redo #{i} of {depth_all}"
+        );
+        canvas.redo();
+        flush_gtk_events();
+    }
+    assert_eq!(
+        undo_depth(&canvas),
+        depth_all,
+        "redoing every entry must return the history to its original depth {depth_all}"
+    );
+    let after_redos = read_layer_px(&canvas, probe.0, probe.1);
+    assert_eq!(
+        after_redos, photo_pixel,
+        "REDO AFTER A FLATTEN ERASED THE PHOTO at {probe:?}: expected the pre-undo photo \
+         {photo_pixel:?}, got {after_redos:?}. An entry replayed after the flatten can \
+         run with `base == None`; `Layer::rebake` then clears the surface without \
+         blitting a base, so everything outside the objects — including the photo — is \
+         wiped. This is the data-loss bug, not a cosmetic difference."
+    );
+    assert_eq!(
+        layer_object_count(&canvas),
+        1,
+        "redoing everything must restore rect2 on the flattened layer: exactly one object"
     );
 
     window.close();

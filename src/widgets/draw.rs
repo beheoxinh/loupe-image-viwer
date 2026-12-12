@@ -59,8 +59,8 @@ use filters::{
     filter_margin, filter_pixels,
 };
 use history::{
-    Dirty, LayerUndoOutcome, TiledStrokeCapture, TiledUndoSnapshot, UndoAction, UndoHistory,
-    UndoPixels, UndoSnapshot, UndoTransform, restore_snapshot,
+    BaseChange, Dirty, LayerUndoOutcome, TiledStrokeCapture, TiledUndoSnapshot, UndoAction,
+    UndoHistory, UndoPixels, UndoSnapshot, UndoTransform, restore_snapshot,
 };
 use layers::{LayerStack, clone_surface};
 use objects::{DrawObject, hit_test_topmost};
@@ -290,6 +290,25 @@ mod imp {
         pub(super) active_object: Cell<Option<usize>>,
         /// Object drag in progress: `(object index, (dx, dy) applied so far)`.
         pub(super) object_drag_orig: Cell<Option<(usize, (f64, f64))>>,
+        /// Object RESIZE in progress: the object's index, a clone of the object as it
+        /// was when the handle was pressed, which handle is being dragged, and the
+        /// press point in image coordinates.
+        ///
+        /// Only the ONE object is cloned, never the whole object list: a resize drag
+        /// fires on every pointer move, and cloning a layer's full object vec per tick
+        /// would be needless work on the hot path. The drag-end handler rebuilds the
+        /// "before" list from this single original.
+        #[allow(clippy::type_complexity)]
+        pub(super) object_resize_orig:
+            RefCell<Option<(usize, DrawObject, SelectionHandle, (f64, f64))>>,
+        /// When set, the active text editor is EDITING an existing
+        /// [`DrawObject::Text`] at this index instead of creating a new one.
+        ///
+        /// `commit_active_text` replaces `objects[idx]` rather than pushing, and
+        /// `cancel_active_text` clears this WITHOUT touching the object. It is an
+        /// index into ONE layer's vec, so it must be cleared wherever
+        /// `active_object` is cleared.
+        pub(super) editing_text_object: Cell<Option<usize>>,
     }
 
     impl Default for LpDrawCanvas {
@@ -379,6 +398,8 @@ mod imp {
                 pointer_pos: Cell::new(None),
                 active_object: Cell::new(None),
                 object_drag_orig: Cell::new(None),
+                object_resize_orig: RefCell::new(None),
+                editing_text_object: Cell::new(None),
             }
         }
     }
@@ -411,11 +432,22 @@ mod imp {
             click.connect_released(glib::clone!(
                 #[weak(rename_to = canvas)]
                 obj,
-                move |gesture, _n, x, y| {
+                move |gesture, n_press, x, y| {
                     let alt = gesture
                         .current_event_state()
                         .contains(gdk::ModifierType::ALT_MASK);
                     canvas.imp().click_alt_pressed.set(alt);
+                    // A double-click on an existing Text object re-opens it for
+                    // editing. Handled BEFORE `handle_click` so the second press does
+                    // not first commit or re-pick something and lose the target.
+                    //
+                    // `n_press` is `i32` in gtk4-rs 0.11 (`GestureClick::connect_released`
+                    // passes `i32`), so the comparison is against 2 directly.
+                    if n_press >= 2 && canvas.imp().tool.get() == DrawTool::Select
+                        && canvas.imp().begin_text_object_edit(x, y)
+                    {
+                        return;
+                    }
                     canvas.imp().handle_click(x, y);
                 }
             ));
@@ -1220,6 +1252,7 @@ impl LpDrawCanvas {
         imp.floating_selection.borrow_mut().take();
         *imp.floating_resize_orig.borrow_mut() = None;
         imp.selection_resize_orig.set(None);
+        *imp.object_resize_orig.borrow_mut() = None;
         *imp.clone_state.borrow_mut() = CloneStampState::new(true);
         *imp.clone_source_snapshot.borrow_mut() = None;
         imp.preview.borrow_mut().take();
@@ -1358,6 +1391,9 @@ impl LpDrawCanvas {
             // layer, and Delete would then remove something the user never picked.
             self.imp().active_object.set(None);
             self.imp().object_drag_orig.set(None);
+            // Same for a resize in flight: its object index and saved original both
+            // belong to the layer being left behind.
+            *self.imp().object_resize_orig.borrow_mut() = None;
             // U5: an in-flight async filter captured `surface_generation` when it read
             // its region and cancels itself if that value moved. Without a bump here,
             // switching layers left the pending filter valid, and its `write_region`
@@ -1469,6 +1505,10 @@ impl LpDrawCanvas {
         // would let Delete remove an object the user never picked on the new layer.
         imp.active_object.set(None);
         imp.object_drag_orig.set(None);
+        // Same reasoning for the resize state: it holds an object index AND a clone of
+        // that object, so a stack mutation would leave it resizing the wrong object —
+        // or applying a "before" list that no longer matches the layer.
+        *imp.object_resize_orig.borrow_mut() = None;
 
         imp.history
             .borrow_mut()
@@ -1647,6 +1687,9 @@ impl LpDrawCanvas {
                 true
             }
             DrawObject::Shape { .. } => false,
+            DrawObject::Callout { .. } => false,
+            // A stroke captures its own width, colour, softness and alpha at commit.
+            DrawObject::Stroke { .. } => false,
         });
         if updated || restyled {
             self.queue_draw();
@@ -1677,6 +1720,9 @@ impl LpDrawCanvas {
                 true
             }
             DrawObject::Shape { .. } => false,
+            DrawObject::Callout { .. } => false,
+            // A stroke captures its own width, colour, softness and alpha at commit.
+            DrawObject::Stroke { .. } => false,
         });
         if restyled || imp.active_text.borrow().is_some() {
             self.queue_draw();
@@ -1707,6 +1753,9 @@ impl LpDrawCanvas {
                 true
             }
             DrawObject::Shape { .. } => false,
+            DrawObject::Callout { .. } => false,
+            // A stroke captures its own width, colour, softness and alpha at commit.
+            DrawObject::Stroke { .. } => false,
         });
         if restyled || imp.active_text.borrow().is_some() {
             self.queue_draw();
@@ -1738,6 +1787,9 @@ impl LpDrawCanvas {
                 true
             }
             DrawObject::Shape { .. } => false,
+            DrawObject::Callout { .. } => false,
+            // A stroke captures its own width, colour, softness and alpha at commit.
+            DrawObject::Stroke { .. } => false,
         });
         if restyled || imp.active_text.borrow().is_some() {
             self.queue_draw();
@@ -1771,6 +1823,9 @@ impl LpDrawCanvas {
                 true
             }
             DrawObject::Shape { .. } => false,
+            DrawObject::Callout { .. } => false,
+            // A stroke captures its own width, colour, softness and alpha at commit.
+            DrawObject::Stroke { .. } => false,
         });
         if restyled || imp.active_text.borrow().is_some() {
             self.queue_draw();
@@ -1800,6 +1855,9 @@ impl LpDrawCanvas {
                 true
             }
             DrawObject::Shape { .. } => false,
+            DrawObject::Callout { .. } => false,
+            // A stroke captures its own width, colour, softness and alpha at commit.
+            DrawObject::Stroke { .. } => false,
         });
         if restyled || imp.active_text.borrow().is_some() {
             self.queue_draw();
@@ -1883,10 +1941,23 @@ impl LpDrawCanvas {
         imp.cached_rich_text_layout.borrow_mut().take();
         imp.text_drag_start.set(None);
         imp.text_box_drag_handle.set(None);
+        // Consumed here, at the very top, so NO early return below can leave the marker
+        // armed. If it survived a failed commit the next text commit would overwrite an
+        // object the user never asked to edit.
+        let editing = imp.editing_text_object.take();
+        // Drop the transient paint suppression BEFORE anything else, and before the
+        // commit's own rebake in particular.
+        //
+        // THE TRAP: `hidden_object` still naming the slot we are about to REPLACE would
+        // make that rebake skip the newly committed text, so the user's edit would
+        // never appear and the commit would look lost. Clearing it at the top — rather
+        // than beside each of the seven early returns below — makes that impossible by
+        // construction: after this line there is no suppression left for any path,
+        // including the failure rollback, to trip over.
+        imp.clear_hidden_objects();
         let Some(at) = at else {
             return false;
-        };
-        self.set_cursor_from_name(Some(tool_cursor(imp.tool.get())));
+        };        self.set_cursor_from_name(Some(tool_cursor(imp.tool.get())));
 
         if at.text.trim().is_empty() {
             self.queue_draw();
@@ -1909,7 +1980,7 @@ impl LpDrawCanvas {
         let state = TextBoxState::from_active_text(&at, &style, box_width);
         let text_color = *imp.color.borrow();
 
-        let (index, before) = {
+        let (index, before_state) = {
             let slot = imp.layers.borrow();
             let Some(stack) = slot.as_ref() else {
                 self.queue_draw();
@@ -1938,7 +2009,12 @@ impl LpDrawCanvas {
         // `borrow_mut()` below would be a shared borrow under a unique one — a
         // real panic, on the path every text commit takes.
         let clip = imp.local_selection_clip(index);
-        {
+        // `Some(idx)` only when that slot really still holds a Text object on an
+        // editable layer. A stale index (the object was deleted or the list reordered
+        // under us) must not panic: it downgrades to the append behaviour below.
+        let replace_idx = editing.filter(|idx| imp.layer_object_is_text(*idx, index));
+
+        let before_list = {
             let mut slot = imp.layers.borrow_mut();
             let Some(layer) = slot.as_mut().and_then(|s| s.layers.get_mut(index)) else {
                 self.queue_draw();
@@ -1950,20 +2026,24 @@ impl LpDrawCanvas {
                 self.emit_by_name::<()>("text-editing-changed", &[&false]);
                 return false;
             }
-            layer.objects.push(DrawObject::Text {
-                state: before,
+            let before = layer.objects.clone();
+            let new_object = DrawObject::Text {
+                state: before_state,
                 color: text_color,
                 // Commit-time marquee, layer-local — exactly what the pre-objects
                 // text commit clipped its layout to. Stored, never re-read.
                 clip,
-            });
-        }
-        let before_list = {
-            let slot = imp.layers.borrow();
-            slot.as_ref()
-                .and_then(|s| s.layers.get(index))
-                .map(|l| l.objects[..l.objects.len().saturating_sub(1)].to_vec())
-                .unwrap_or_default()
+            };
+            // REPLACE in place when re-editing: the object count is unchanged across an
+            // edit->commit, so the user never accumulates duplicates of a text box they
+            // were only trying to fix. `before` already holds the old object, so undo
+            // restores the previous content. See `objects::place_text_object`.
+            crate::widgets::draw::objects::place_text_object(
+                &mut layer.objects,
+                replace_idx,
+                new_object,
+            );
+            before
         };
 
         if !imp.rebake_layer(index) {
@@ -1977,11 +2057,14 @@ impl LpDrawCanvas {
             return false;
         }
 
-        let after_list = {
+        // The object list AND the base this entry must be baked against, read in the
+        // same borrow. Capturing the base at push time is what makes the entry
+        // independent of whatever a previous undo/redo left in `layer.base`.
+        let (after_list, base_after) = {
             let slot = imp.layers.borrow();
             slot.as_ref()
                 .and_then(|s| s.layers.get(index))
-                .map(|l| l.objects.clone())
+                .map(|l| (l.objects.clone(), l.base.clone()))
                 .unwrap_or_default()
         };
         imp.history.borrow_mut().push_action(
@@ -1989,8 +2072,7 @@ impl LpDrawCanvas {
                 layer_index: index,
                 before: before_list,
                 after: after_list,
-                // A text commit never drops the base, so there is nothing to restore.
-                base_before: None,
+                base_change: BaseChange(base_after),
             },
             None,
         );
@@ -2005,6 +2087,15 @@ impl LpDrawCanvas {
     pub fn cancel_active_text(&self) {
         let imp = self.imp();
         let had = imp.active_text.borrow_mut().take().is_some();
+        // Clearing the cell WITHOUT touching the object is the whole point of cancel:
+        // the object being re-edited is still in `objects` and unchanged, so dropping
+        // the marker is all that is needed to abandon the edit.
+        imp.editing_text_object.set(None);
+        // Un-hide before the repaint. The object was never removed, so clearing the
+        // suppression is all that is needed — but if we skipped it, a CANCELLED edit
+        // would leave the text permanently invisible, which is the one outcome worse
+        // than the double-paint this suppression exists to fix.
+        imp.clear_hidden_objects();
         imp.cached_text_layout.borrow_mut().take();
         imp.cached_rich_text_layout.borrow_mut().take();
         imp.active_text_box_width.set(None);
@@ -2070,49 +2161,92 @@ impl LpDrawCanvas {
             self.queue_draw();
             return false;
         }
-        let (x0, y0, x1, y1) = callout_dirty_bounds(&callout);
-        let dirty = Dirty::Rect(x0, y0, x1, y1);
-        // Flatten BEFORE `push_undo`, exactly as `apply_selection` does: the bubble is
-        // painted straight into `layer.surface`, so live objects must be baked first or
-        // the next rebake replays the base and erases the bubble. Ordering keeps the
-        // stack as [flatten, pixels], so one Ctrl+Z peels only the bubble.
-        imp.flatten_for_raster_edit();
-        if !imp.push_undo(dirty) {
-            self.queue_draw();
-            return false;
-        }
 
-        {
-            let mut slot = imp.layers.borrow_mut();
-            let Some(stack) = slot.as_mut() else {
-                imp.history.borrow_mut().discard_last();
+        // The callout becomes a real OBJECT, so this is a pure object-list mutation
+        // followed by a rebake. The old code painted the bubble straight into
+        // `layer.surface`, which is why it needed a flatten, a `push_undo`, and a
+        // `discard_last` on every failure path — a callout made of pixels could not be
+        // undone without all that. As an object it is re-editable and costs one
+        // `UndoObjects` entry.
+        let (index, local) = {
+            let slot = imp.layers.borrow();
+            let Some(stack) = slot.as_ref() else {
                 self.queue_draw();
                 return false;
             };
-            let Some(layer) = stack.active_layer_mut() else {
-                imp.history.borrow_mut().discard_last();
+            let Some(layer) = stack.layers.get(stack.active_index) else {
                 self.queue_draw();
                 return false;
             };
             let ox = layer.offset_x as f64;
             let oy = layer.offset_y as f64;
-            let Ok(cr) = cairo::Context::new(&layer.surface) else {
-                imp.history.borrow_mut().discard_last();
+            // Object geometry is LAYER-LOCAL. Both the bubble and the tail move: the
+            // tail is what makes it a callout, and leaving it in canvas coordinates
+            // would pin it to the wrong corner.
+            let mut local = callout.clone();
+            local.bubble_rect = (
+                callout.bubble_rect.0 - ox,
+                callout.bubble_rect.1 - oy,
+                callout.bubble_rect.2 - ox,
+                callout.bubble_rect.3 - oy,
+            );
+            local.tail_tip = (callout.tail_tip.0 - ox, callout.tail_tip.1 - oy);
+            (stack.active_index, local)
+        };
+
+        // Read the clip with NO borrow held: `local_selection_clip` takes
+        // `self.layers.borrow()`, so calling it inside the `borrow_mut()` below would
+        // be a shared borrow under a unique one. Same ordering as `commit_active_text`.
+        let clip = imp.local_selection_clip(index);
+
+        let before_list = {
+            let mut slot = imp.layers.borrow_mut();
+            let Some(layer) = slot.as_mut().and_then(|s| s.layers.get_mut(index)) else {
                 self.queue_draw();
                 return false;
             };
-            cr.translate(-ox, -oy);
-            if let Some(sel) = *imp.selection.borrow() {
-                let (sx0, sy0, sx1, sy1) = normalized_selection(sel);
-                cr.rectangle(sx0, sy0, sx1 - sx0, sy1 - sy0);
-                cr.clip();
+            if !layer.ensure_base() {
+                self.queue_draw();
+                return false;
             }
-            text::draw_callout_bubble(&cr, &callout);
-            drop(cr);
-            layer.surface.flush();
+            let before = layer.objects.clone();
+            layer.objects.push(DrawObject::Callout {
+                state: local,
+                clip,
+            });
+            before
+        };
+
+        if !imp.rebake_layer(index) {
+            // Roll the list back so a failed bake cannot leave an object claiming
+            // pixels that were never painted.
+            let mut slot = imp.layers.borrow_mut();
+            if let Some(layer) = slot.as_mut().and_then(|s| s.layers.get_mut(index)) {
+                layer.objects = before_list;
+                let _ = layer.rebake();
+            }
+            self.queue_draw();
+            return false;
         }
 
-        imp.invalidate_display_dirty(dirty);
+        let (after_list, base_after) = {
+            let slot = imp.layers.borrow();
+            slot.as_ref()
+                .and_then(|s| s.layers.get(index))
+                .map(|l| (l.objects.clone(), l.base.clone()))
+                .unwrap_or_default()
+        };
+        imp.history.borrow_mut().push_action(
+            UndoAction::UndoObjects {
+                layer_index: index,
+                before: before_list,
+                after: after_list,
+                base_change: BaseChange(base_after),
+            },
+            None,
+        );
+
+        imp.invalidate_display_all();
         imp.mark_changed();
         true
     }
@@ -2370,6 +2504,11 @@ impl LpDrawCanvas {
                 *tc = color;
                 true
             }
+            // A callout carries its own fill/stroke/text colours, which are set in the
+            // callout editor, so the shape colour must not overwrite them.
+            DrawObject::Callout { .. } => false,
+            // A stroke captures its own width, colour, softness and alpha at commit.
+            DrawObject::Stroke { .. } => false,
         });
         if !restyled && (imp.active_text.borrow().is_some() || imp.preview.borrow().is_some()) {
             self.queue_draw();
@@ -2390,6 +2529,10 @@ impl LpDrawCanvas {
                 true
             }
             DrawObject::Text { .. } => false,
+            // Stroke width of a bubble is `stroke_width`, set in the callout editor.
+            DrawObject::Callout { .. } => false,
+            // A stroke captures its own width, colour, softness and alpha at commit.
+            DrawObject::Stroke { .. } => false,
         });
     }
 
@@ -2421,6 +2564,9 @@ impl LpDrawCanvas {
                 true
             }
             DrawObject::Text { .. } => false,
+            DrawObject::Callout { .. } => false,
+            // A stroke captures its own width, colour, softness and alpha at commit.
+            DrawObject::Stroke { .. } => false,
         });
         if self.imp().preview.borrow().is_some() {
             self.queue_draw();
@@ -2441,6 +2587,9 @@ impl LpDrawCanvas {
                 true
             }
             DrawObject::Text { .. } => false,
+            DrawObject::Callout { .. } => false,
+            // A stroke captures its own width, colour, softness and alpha at commit.
+            DrawObject::Stroke { .. } => false,
         });
         if imp.preview.borrow().is_some() {
             self.queue_draw();
@@ -2467,6 +2616,9 @@ impl LpDrawCanvas {
                 true
             }
             DrawObject::Text { .. } => false,
+            DrawObject::Callout { .. } => false,
+            // A stroke captures its own width, colour, softness and alpha at commit.
+            DrawObject::Stroke { .. } => false,
         });
         if imp.preview.borrow().is_some() {
             self.queue_draw();
@@ -3973,6 +4125,29 @@ impl LpDrawCanvas {
         self.imp().delete_active_object()
     }
 
+    /// Move the selected object one step towards the top of its layer.
+    ///
+    /// Returns `false` when nothing is selected or the object is already topmost, so
+    /// a caller can tell a real move from a no-op.
+    pub fn raise_active_object(&self) -> bool {
+        self.imp().raise_active_object()
+    }
+
+    /// Move the selected object one step towards the bottom of its layer.
+    pub fn lower_active_object(&self) -> bool {
+        self.imp().lower_active_object()
+    }
+
+    /// Put the selected object on top of every other object in its layer.
+    pub fn bring_active_object_to_front(&self) -> bool {
+        self.imp().bring_active_object_to_front()
+    }
+
+    /// Put the selected object underneath every other object in its layer.
+    pub fn send_active_object_to_back(&self) -> bool {
+        self.imp().send_active_object_to_back()
+    }
+
     /// Delete the selected pixels. Returns `false` when there is no selection,
     /// so the Delete key stays a no-op instead of wiping the whole image.
     pub fn delete_selection(&self) -> bool {
@@ -4620,6 +4795,28 @@ impl imp::LpDrawCanvas {
         Some((sx0 - ox, sy0 - oy, sx1 - ox, sy1 - oy))
     }
 
+    /// Does `layer_index`'s object list still hold a [`DrawObject::Text`] at `obj_index`,
+    /// on a layer that can be edited?
+    ///
+    /// Used to validate a pending `editing_text_object` index before a commit replaces
+    /// it. The index is captured on double-click and consumed on commit, and in between
+    /// the object can be deleted, the list reordered, or the layer locked. A stale index
+    /// must degrade to "append a new object", never to a panic or to silently
+    /// overwriting whatever object happened to slide into that slot.
+    fn layer_object_is_text(&self, obj_index: usize, layer_index: usize) -> bool {
+        let slot = self.layers.borrow();
+        let Some(layer) = slot.as_ref().and_then(|s| s.layers.get(layer_index)) else {
+            return false;
+        };
+        if layer.locked {
+            return false;
+        }
+        matches!(
+            layer.objects.get(obj_index),
+            Some(DrawObject::Text { .. })
+        )
+    }
+
     /// Rebake layer `index` from its object list.
     ///
     /// Takes NO clip: each object carries the marquee that was active when it was
@@ -4636,6 +4833,66 @@ impl imp::LpDrawCanvas {
             return false;
         };
         layer.rebake()
+    }
+
+    /// Set or clear the layer's transient `hidden_object` and rebake if it changed.
+    ///
+    /// The suppression itself lives on `Layer` because `Layer::rebake` is what paints,
+    /// but the DECISION is the canvas's: only a live text re-edit should hide an
+    /// object. Keeping the two together here means every caller gets the rebake right,
+    /// which matters because forgetting it leaves the display a frame behind — or, in
+    /// the commit path, suppresses the text the user just finished typing.
+    ///
+    /// No-ops when nothing changes, so it is safe to call unconditionally.
+    ///
+    /// The borrow is scoped so the rebake below never runs inside it: `rebake_layer`
+    /// takes `borrow_mut()` itself, and nesting the two would panic.
+    fn set_hidden_object(&self, index: usize, hidden: Option<usize>) {
+        let changed = {
+            let mut slot = self.layers.borrow_mut();
+            let Some(layer) = slot.as_mut().and_then(|s| s.layers.get_mut(index)) else {
+                return;
+            };
+            if layer.hidden_object == hidden {
+                false
+            } else {
+                layer.hidden_object = hidden;
+                true
+            }
+        };
+        if changed {
+            // A failed bake is not worth propagating: the only consequence is a stale
+            // paint for one frame, and the next rebake corrects it.
+            let _ = self.rebake_layer(index);
+            self.obj().queue_draw();
+        }
+    }
+
+    /// Drop any `hidden_object` suppression on EVERY layer, then rebake the ones that
+    /// had one.
+    ///
+    /// Used by the paths that must never leave an object suppressed: commit, cancel,
+    /// and a tool change. A stale suppression lasts forever otherwise, which is a much
+    /// worse failure than a temporarily bold glyph — the content would be invisible
+    /// with no way to bring it back.
+    fn clear_hidden_objects(&self) {
+        let changed: Vec<usize> = {
+            let mut slot = self.layers.borrow_mut();
+            let Some(stack) = slot.as_mut() else {
+                return;
+            };
+            let mut changed = Vec::new();
+            for (idx, layer) in stack.layers.iter_mut().enumerate() {
+                if layer.hidden_object.take().is_some() {
+                    changed.push(idx);
+                }
+            }
+            changed
+        };
+        for index in changed {
+            let _ = self.rebake_layer(index);
+        }
+        self.obj().queue_draw();
     }
 
     /// Bake live objects into pixels so a raster tool or a transform can run
@@ -4672,19 +4929,40 @@ impl imp::LpDrawCanvas {
     #[allow(clippy::type_complexity)]
     fn flatten_for_raster_edit(&self) -> bool {
         let (index, before, base_before) = {
-            let stack_slot = self.layers.borrow();
-            let Some(stack) = stack_slot.as_ref() else {
+            // MUTABLE, because `ensure_base` below needs it. `ensure_base` takes
+            // `&mut self` on the layer, so a shared `borrow()` here would panic — the
+            // same B1-class crash — which is why the capture moved into this block
+            // rather than staying in the read phase.
+            let mut slot = self.layers.borrow_mut();
+            let Some(stack) = slot.as_mut() else {
                 return false;
             };
-            let Some(layer) = stack.layers.get(stack.active_index) else {
+            let Some(layer) = stack.layers.get_mut(stack.active_index) else {
                 return false;
             };
             if layer.objects.is_empty() {
                 return false;
             }
-            // Capture the base BEFORE the flatten drops it. This is the exact `Rc`
-            // that was live, so undo restores the pre-flatten pixels rather than
-            // re-capturing whatever the raster edit left behind.
+            // Make the captured base non-`None` BY CONSTRUCTION.
+            //
+            // Undoing this entry restores a NON-EMPTY object list, so if the entry
+            // carried `Base(None)` it would put the layer into the one state `rebake`
+            // cannot represent — objects with no base to rebuild from — and the
+            // restored objects would have nothing to paint onto.
+            //
+            // `ensure_base` is cheap re-entry: it returns immediately when a base
+            // already exists, and only captures when the pixels are still the ones the
+            // objects were baked against (it early-returns while a base is live, so it
+            // can never capture post-edit pixels).
+            //
+            // Refusing the flatten when it fails is deliberate: proceeding without a
+            // base would destroy the objects with no undo entry capable of restoring
+            // them, which is a worse outcome than declining the raster edit.
+            if !layer.ensure_base() {
+                return false;
+            }
+            // The exact `Rc` that was live, so undo restores the pre-flatten pixels
+            // rather than re-capturing whatever the raster edit left behind.
             (stack.active_index, layer.objects.clone(), layer.base.clone())
         };
 
@@ -4693,14 +4971,23 @@ impl imp::LpDrawCanvas {
             return false;
         }
 
-        // ONE entry for the whole flatten, carrying BOTH the object list and the
-        // base it was baked against so undo can put the re-editable state back.
+        // ONE entry for the whole flatten, carrying BOTH the object list and the base
+        // it was baked against, so undo can put the re-editable state back.
+        //
+        // `base_before` is `Some` by the `ensure_base` above, so the entry can never
+        // carry a `None` base alongside a non-empty restored list.
+        debug_assert!(
+            base_before.is_some(),
+            "a flatten entry must capture a base, or undoing it restores objects with \
+             nothing to bake them onto"
+        );
+        let base_change = BaseChange(base_before);
         self.history.borrow_mut().push_action(
             UndoAction::UndoObjects {
                 layer_index: index,
                 before,
                 after: Vec::new(),
-                base_before,
+                base_change,
             },
             None,
         );
@@ -4720,6 +5007,92 @@ impl imp::LpDrawCanvas {
     ///
     /// `slack` converts a few screen pixels into image units so a hairline shape
     /// stays clickable when zoomed out.
+    /// Open the [`DrawObject::Text`] under a double-click for EDITING, replacing it on
+    /// commit instead of appending a second object.
+    ///
+    /// Returns `true` when an editor was opened, so the caller can skip the ordinary
+    /// click handling — otherwise the same press would also re-pick or clear the
+    /// selection and the edit would be lost immediately.
+    ///
+    /// The object stays in `objects` while it is being edited (that is what keeps its
+    /// index stable), and `draw_overlays` skips it so it is not painted twice: once by
+    /// the rebake and once by the live editor.
+    fn begin_text_object_edit(&self, x: f64, y: f64) -> bool {
+        if self.obj().refuses_while_preview_armed() {
+            return false;
+        }
+        let Some((image_x, image_y)) = self.widget_to_image(x, y) else {
+            return false;
+        };
+        let Some((idx, _local)) = self.hit_test_active_object((image_x, image_y)) else {
+            return false;
+        };
+
+        // Read the object's state with NO borrow held for the writes below: the
+        // `text_box_style` / `active_text` cells are separate, but `local_selection_clip`
+        // and `image_size` both take `self.layers`, so nothing else may be borrowed here.
+        let (state, layer_index, ox, oy) = {
+            let slot = self.layers.borrow();
+            let Some(stack) = slot.as_ref() else {
+                return false;
+            };
+            let Some(layer) = stack.layers.get(stack.active_index) else {
+                return false;
+            };
+            let Some(DrawObject::Text { state, .. }) = layer.objects.get(idx) else {
+                // A shape or a callout is genuinely not editable this way; refuse rather
+                // than open an empty editor over it.
+                return false;
+            };
+            (
+                state.clone(),
+                stack.active_index,
+                layer.offset_x as f64,
+                layer.offset_y as f64,
+            )
+        };
+
+        // Committing an in-progress edit first would stack two undo entries for one
+        // user gesture, and committing a NEW (empty) active text would append an object
+        // the user never asked for. Cancel instead: an empty draft has nothing to keep.
+        self.obj().cancel_active_text();
+
+        // Object geometry is layer-local; the editor works in canvas coordinates.
+        let mut at = state.to_active_text();
+        at.x += ox;
+        at.y += oy;
+        let _ = layer_index;
+
+        *self.active_text.borrow_mut() = Some(at);
+        *self.text_box_style.borrow_mut() = TextBoxStyle {
+            align: state.align,
+            outline_color: state.outline_color,
+            outline_width: state.outline_width,
+            pill_bg_color: state.pill_bg_color,
+            pill_radius: state.pill_radius,
+            underline: state.underline,
+            strikethrough: state.strikethrough,
+            drop_shadow: state.drop_shadow,
+        };
+        self.active_text_box_width.set(state.box_width);
+        self.editing_text_object.set(Some(idx));
+        // Suppress the object's own paint while it is being edited: `draw_overlays`
+        // renders the same content over it, so painting both made the text look
+        // bolder than it is. This must come AFTER `cancel_active_text()` above, which
+        // clears every suppression; setting it earlier would be undone.
+        //
+        // The borrow inside the helper is scoped and the rebake is a separate call, so
+        // this cannot nest a `borrow_mut()` under another.
+        self.set_hidden_object(layer_index, Some(idx));
+        self.active_object.set(Some(idx));
+        self.text_version.set(self.text_version.get().wrapping_add(1));
+        self.cached_text_layout.borrow_mut().take();
+        self.cached_rich_text_layout.borrow_mut().take();
+        self.obj().set_cursor_from_name(Some("text"));
+        self.obj().queue_draw();
+        true
+    }
+
     fn hit_test_active_object(&self, image_pt: (f64, f64)) -> Option<(usize, (f64, f64))> {
         let scale = self.fit().map(|(s, _, _)| s).unwrap_or(1.0).max(1e-6);
         let slack = 4.0 / scale;
@@ -4806,11 +5179,11 @@ impl imp::LpDrawCanvas {
             return false;
         }
 
-        let after = {
+        let (after, base_after) = {
             let slot = self.layers.borrow();
             slot.as_ref()
                 .and_then(|s| s.layers.get(layer_index))
-                .map(|l| l.objects.clone())
+                .map(|l| (l.objects.clone(), l.base.clone()))
                 .unwrap_or_default()
         };
         self.history.borrow_mut().push_action(
@@ -4818,8 +5191,7 @@ impl imp::LpDrawCanvas {
                 layer_index,
                 before,
                 after,
-                // Restyle/move never touches the base.
-                base_before: None,
+                base_change: BaseChange(base_after),
             },
             None,
         );
@@ -4841,6 +5213,17 @@ impl imp::LpDrawCanvas {
         let Some(idx) = self.active_object.get() else {
             return false;
         };
+        // Captured BEFORE the mutation so the failure rollback can put the edit session
+        // back exactly as it was: re-arming these unconditionally would open a phantom
+        // text-editing session on a layer the user was not editing.
+        let was_editing = self.editing_text_object.get() == Some(idx);
+        let was_hidden = {
+            let slot = self.layers.borrow();
+            slot.as_ref()
+                .and_then(|s| s.layers.get(s.active_index))
+                .map(|l| l.hidden_object)
+                .unwrap_or(None)
+        };
         let (layer_index, before) = {
             let slot = self.layers.borrow();
             let Some(stack) = slot.as_ref() else {
@@ -4861,16 +5244,38 @@ impl imp::LpDrawCanvas {
                 return false;
             };
             layer.objects.remove(idx);
+            // Drop the text-edit paint suppression in the SAME borrow, BEFORE any
+            // rebake runs. `hidden_object` is an INDEX, so removing `idx` slides the
+            // next object into that slot and a still-armed suppression would hide the
+            // WRONG object — the user would watch something unrelated disappear.
+            //
+            // Cleared here rather than after the rebake on purpose: `rebake_layer`
+            // below is the first paint, and it is the one that would do the damage.
+            layer.hidden_object = None;
         }
         self.active_object.set(None);
+        // The edit marker points at a slot that no longer holds that text. Leaving it
+        // armed would make the next commit try to REPLACE an unrelated object;
+        // clearing it downgrades that commit to an append, which is the honest
+        // outcome for "the thing you were editing was deleted".
+        if self.editing_text_object.get() == Some(idx) {
+            self.editing_text_object.set(None);
+        }
 
         if !self.rebake_layer(layer_index) {
             // Put it back so a failed bake cannot delete an object that is still in
-            // the pixels.
+            // the pixels. The suppression and the edit marker were cleared above;
+            // restoring the list means the object is back at `idx`, so restore both to
+            // exactly what they were instead of guessing.
             let mut slot = self.layers.borrow_mut();
             if let Some(layer) = slot.as_mut().and_then(|s| s.layers.get_mut(layer_index)) {
                 layer.objects = before;
+                layer.hidden_object = was_hidden;
                 let _ = layer.rebake();
+            }
+            self.active_object.set(Some(idx));
+            if was_editing {
+                self.editing_text_object.set(Some(idx));
             }
             return false;
         }
@@ -4879,13 +5284,20 @@ impl imp::LpDrawCanvas {
         if idx < after.len() {
             after.remove(idx);
         }
+        // The base this entry must be baked against, captured AFTER the successful
+        // rebake so it is the one the surviving objects are currently drawn on.
+        let base_after = {
+            let slot = self.layers.borrow();
+            slot.as_ref()
+                .and_then(|s| s.layers.get(layer_index))
+                .and_then(|l| l.base.clone())
+        };
         self.history.borrow_mut().push_action(
             UndoAction::UndoObjects {
                 layer_index,
                 before,
                 after,
-                // Deleting an object never touches the base.
-                base_before: None,
+                base_change: BaseChange(base_after),
             },
             None,
         );
@@ -4893,6 +5305,153 @@ impl imp::LpDrawCanvas {
         self.mark_changed();
         self.obj().queue_draw();
         true
+    }
+
+    /// Move the selected object to `target` in its layer's list, as ONE undo step.
+    ///
+    /// Paint order is list order, so this is the whole of z-order. It follows
+    /// `delete_active_object` exactly — guard preview, snapshot the list, mutate,
+    /// rebake, roll back on failure, push one `UndoObjects` — because that is the
+    /// proven shape for a structural object edit here.
+    ///
+    /// A REMOVE + INSERT, never a swap: swapping `i` and `j` is only the same thing
+    /// for adjacent indices. For "bring to front" from index 0 of 5 a swap would put
+    /// the object at rank 1, not rank 4.
+    fn move_active_object_z(&self, target: usize) -> bool {
+        // Structural for the same reason as `with_active_object`: reordering changes
+        // which object covers which, so the pixels an armed preview was built from no
+        // longer describe the document.
+        if self.obj().refuses_while_preview_armed() {
+            return false;
+        }
+        let Some(idx) = self.active_object.get() else {
+            return false;
+        };
+        let (layer_index, before, len) = {
+            let slot = self.layers.borrow();
+            let Some(stack) = slot.as_ref() else {
+                return false;
+            };
+            let Some(layer) = stack.layers.get(stack.active_index) else {
+                return false;
+            };
+            if layer.locked || idx >= layer.objects.len() {
+                return false;
+            }
+            (stack.active_index, layer.objects.clone(), layer.objects.len())
+        };
+        // Clamp rather than reject: "bring to front" is "topmost", which is the last
+        // index, and a caller that computes it from a stale length should still land
+        // at the top rather than silently do nothing.
+        let target = target.min(len.saturating_sub(1));
+        if target == idx {
+            return false;
+        }
+
+        {
+            let mut slot = self.layers.borrow_mut();
+            let Some(layer) = slot.as_mut().and_then(|s| s.layers.get_mut(layer_index)) else {
+                return false;
+            };
+            if idx >= layer.objects.len() {
+                return false;
+            }
+            let obj = layer.objects.remove(idx);
+            layer.objects.insert(target.min(layer.objects.len()), obj);
+        }
+        // The selection must follow the object to its new index, or the next Delete or
+        // restyle would act on whatever object slid into the old slot.
+        self.active_object.set(Some(target));
+        // The text-edit marker is an INDEX too, so it must follow as well. If it did
+        // not: the paint suppression would hide whatever object slid into the OLD slot,
+        // the edited text would be painted twice again, and — worst — the commit's
+        // `replace_idx` would fail validation and APPEND a duplicate text box instead
+        // of replacing it. One z-order step during an edit could silently duplicate
+        // content.
+        if self.editing_text_object.get() == Some(idx) {
+            self.editing_text_object.set(Some(target));
+        }
+        // Re-aim the suppression at the object's new slot. `set_hidden_object` no-ops
+        // when unchanged and rebakes when it moved, so this is safe on both paths and
+        // for a layer with no edit in progress (`None` == `None`).
+        self.set_hidden_object(layer_index, self.editing_text_object.get());
+
+        if !self.rebake_layer(layer_index) {
+            // Put the order back so a failed bake cannot leave the list describing
+            // pixels that were never painted in that order.
+            let mut slot = self.layers.borrow_mut();
+            if let Some(layer) = slot.as_mut().and_then(|s| s.layers.get_mut(layer_index)) {
+                layer.objects = before;
+                let _ = layer.rebake();
+            }
+            self.active_object.set(Some(idx));
+            // Restore the edit marker AND the suppression to the original index, which
+            // is where the object really is again after the rollback.
+            if self.editing_text_object.get() == Some(target) {
+                self.editing_text_object.set(Some(idx));
+            }
+            self.set_hidden_object(layer_index, self.editing_text_object.get());
+            return false;
+        }
+
+        // List AND base in one borrow: the entry must carry the base this layer is
+        // actually baked against, not inherit whatever the previous undo/redo left in
+        // `layer.base`. Reordering never changes the base, but the entry still states
+        // it, which is what makes replay independent of history order.
+        let (after, base_after) = {
+            let slot = self.layers.borrow();
+            let Some(layer) = slot.as_ref().and_then(|s| s.layers.get(layer_index)) else {
+                return false;
+            };
+            (layer.objects.clone(), layer.base.clone())
+        };
+        self.history.borrow_mut().push_action(
+            UndoAction::UndoObjects {
+                layer_index,
+                before,
+                after,
+                base_change: BaseChange(base_after),
+            },
+            None,
+        );
+        self.invalidate_display_all();
+        self.mark_changed();
+        self.obj().queue_draw();
+        true
+    }
+
+    /// Move the selected object one step towards the top of its layer.
+    pub(super) fn raise_active_object(&self) -> bool {
+        match self.active_object.get() {
+            Some(idx) => self.move_active_object_z(idx.saturating_add(1)),
+            None => false,
+        }
+    }
+
+    /// Move the selected object one step towards the bottom of its layer.
+    pub(super) fn lower_active_object(&self) -> bool {
+        match self.active_object.get() {
+            Some(idx) => self.move_active_object_z(idx.saturating_sub(1)),
+            None => false,
+        }
+    }
+
+    /// Put the selected object on top of every other object in its layer.
+    pub(super) fn bring_active_object_to_front(&self) -> bool {
+        // `usize::MAX` is clamped to the last index inside the helper, so this needs
+        // no second read of the list length here.
+        match self.active_object.get() {
+            Some(_) => self.move_active_object_z(usize::MAX),
+            None => false,
+        }
+    }
+
+    /// Put the selected object underneath every other object in its layer.
+    pub(super) fn send_active_object_to_back(&self) -> bool {
+        match self.active_object.get() {
+            Some(_) => self.move_active_object_z(0),
+            None => false,
+        }
     }
 
     /// Translate the selected object by a layer-local delta and rebake, WITHOUT
@@ -4926,6 +5485,65 @@ impl imp::LpDrawCanvas {
                 return false;
             };
             obj.translate(dx, dy);
+        }
+        self.rebake_layer(layer_index)
+    }
+
+    /// Remap one object from box `from` to box `to` (both layer-local, both RAW) and
+    /// rebake, WITHOUT pushing undo. Mirrors `drag_active_object`: a resize drag calls
+    /// this on every pointer move, and `handle_drag_end` pushes the single undo entry.
+    ///
+    /// Resizing is a PURE object-list mutation followed by a rebake. It never writes
+    /// to `layer.surface`, which is what keeps the `base.is_some()` invariant intact —
+    /// if this ever needs to touch pixels, the design is wrong, not the invariant.
+    ///
+    /// **`original` is the press-time clone, and it is the remap SOURCE every tick.**
+    /// The object is reset to it before `remap_bounds` runs. Without that reset the
+    /// remap scales geometry that the previous tick already scaled, while `from` stays
+    /// the press-time box, so the error compounds: a 27px object dragged to +10/+20/+30
+    /// measured 22.88 / 41.57 / 102.57 instead of 27 / 37 / 47. A resize is a remap and
+    /// cannot be corrected by a per-tick inverse delta, so resetting is the fix.
+    ///
+    /// **`from` and `to` are RAW boxes, not `bounds()`.** The caller builds them with
+    /// [`objects::raw_resize_boxes`], which strips the display-only `shape_margin` from
+    /// both frames. Remapping padded boxes scales that margin and leaves a residual of
+    /// `margin * (ratio - 1)` — measured 0.370 / 0.741 / 1.111 px too wide at dx
+    /// 10/20/30, so the drawn stroke outgrew the handle. With raw boxes the padded box
+    /// lands exactly where the pointer went and the stroke width stays constant.
+    fn resize_active_object(
+        &self,
+        index: usize,
+        original: &DrawObject,
+        from: (f64, f64, f64, f64),
+        to: (f64, f64, f64, f64),
+    ) -> bool {
+        // Structural for the same reason as `drag_active_object`: changing an
+        // object's bounds changes the pixels an armed preview was built from.
+        if self.obj().refuses_while_preview_armed() {
+            return false;
+        }
+        let layer_index = {
+            let slot = self.layers.borrow();
+            let Some(stack) = slot.as_ref() else {
+                return false;
+            };
+            stack.active_index
+        };
+        {
+            let mut slot = self.layers.borrow_mut();
+            let Some(layer) = slot.as_mut().and_then(|s| s.layers.get_mut(layer_index)) else {
+                return false;
+            };
+            if layer.locked {
+                return false;
+            }
+            let Some(obj) = layer.objects.get_mut(index) else {
+                return false;
+            };
+            // Reset to press-time geometry FIRST: this is what makes the drag linear
+            // instead of compounding. See the doc comment above.
+            *obj = original.clone();
+            obj.remap_bounds(from, to);
         }
         self.rebake_layer(layer_index)
     }
@@ -5373,29 +5991,17 @@ impl imp::LpDrawCanvas {
 
         // Affordance for a picked object. Reuses the existing selection chrome
         // rather than inventing a new visual language: an object is selected, not a
-        // pixel rectangle, so it gets the outline WITHOUT the resize handles (object
-        // resize is out of v1 — handles would advertise a gesture that does nothing).
+        // pixel rectangle, so it gets the outline AND the same 8 resize handles.
+        //
+        // The handles are drawn because the gesture behind them now exists: a press
+        // on one of these 8 positions starts an object resize (see the Select branch
+        // of `handle_drag_begin`). Drawing a handle that no gesture answered was the
+        // old behaviour, and it was worse than drawing nothing at all.
         if self.tool.get() == DrawTool::Select
             && let Some((x0, y0, x1, y1)) = self.active_object_bounds()
         {
             draw_selection(cr, &(x0, y0), &(x1, y1), scale);
-            let inv = if scale > 0. && scale.is_finite() {
-                1. / scale
-            } else {
-                1.
-            };
-            cr.set_source_rgba(0.28, 0.62, 0.98, 0.95);
-            cr.set_line_width(1.5 * inv);
-            cr.set_dash(&[], 0.);
-            // 4 corner ticks: short marks that read as "this thing is picked" at a glance.
-            let tick = 6.0 * inv;
-            for (cx, cy) in [(x0, y0), (x1, y0), (x0, y1), (x1, y1)] {
-                cr.move_to(cx, cy);
-                cr.line_to(cx + tick, cy);
-                cr.move_to(cx, cy);
-                cr.line_to(cx, cy + tick);
-            }
-            let _ = cr.stroke();
+            draw_selection_handles(cr, (x0, y0, x1, y1), scale);
         }
 
         if let Some(at) = self.active_text.borrow().as_ref() {
@@ -6112,13 +6718,23 @@ impl imp::LpDrawCanvas {
         };
 
         match tool {
-            DrawTool::Pencil | DrawTool::Brush | DrawTool::Eraser | DrawTool::Highlight => {
+            DrawTool::Pencil | DrawTool::Brush | DrawTool::Highlight => {
                 if !self.point_in_selection(image_x, image_y) || !self.active_layer_editable() {
                     return;
                 }
-                // A freehand stroke cannot be expressed as an object, so any live
-                // objects on this layer are baked into pixels first. One undo entry
-                // restores their editability.
+                // A single dab is a one-point Stroke, not a raster write. No flatten:
+                // this tool no longer touches `layer.surface` directly, so the layer's
+                // existing objects must survive a click.
+                let points = [(image_x, image_y)];
+                self.commit_stroke_points(tool, &points);
+            }
+            DrawTool::Eraser => {
+                if !self.point_in_selection(image_x, image_y) || !self.active_layer_editable() {
+                    return;
+                }
+                // Eraser stays raster: it composites with `Operator::Clear`, so its
+                // result depends on what was underneath and cannot be replayed from a
+                // point list. Flatten first for the same reason as before.
                 self.flatten_for_raster_edit();
                 let dirty = Dirty::for_stroke(
                     tool,
@@ -6431,6 +7047,35 @@ impl imp::LpDrawCanvas {
                 return;
             }
 
+            // Object RESIZE handles come after both marquee handle blocks, so a
+            // marquee handle that shares a position still wins, but before the object
+            // body hit-test, so a handle on the object's own edge is not swallowed by
+            // the "pick the object" region underneath it.
+            //
+            // `active_object_bounds` is already in canvas coordinates (layer-local plus
+            // the layer offset), which is the same space the pointer is in, so no
+            // conversion is needed here. The already-picked object is reused: the user
+            // must not have to click the body again before a handle becomes live.
+            if let Some(bounds) = self.active_object_bounds()
+                && let Some(idx) = self.active_object.get()
+                && let Some(handle) = hit_test_selection_handle(bounds, (image_x, image_y), scale)
+                && handle != SelectionHandle::Move
+            {
+                let original = {
+                    let slot = self.layers.borrow();
+                    slot.as_ref()
+                        .and_then(|s| s.layers.get(s.active_index))
+                        .and_then(|l| l.objects.get(idx))
+                        .cloned()
+                };
+                if let Some(original) = original {
+                    *self.object_resize_orig.borrow_mut() =
+                        Some((idx, original, handle, (image_x, image_y)));
+                    self.obj().set_cursor_from_name(Some(handle.cursor_name()));
+                    return;
+                }
+            }
+
             // Objects come AFTER both handle blocks on purpose: a visible affordance
             // (the 8 marquee handles) must keep beating an invisible region (the
             // interior of an object under it). A miss here falls through so the drag
@@ -6603,13 +7248,12 @@ impl imp::LpDrawCanvas {
                 if !self.active_layer_editable() {
                     return;
                 }
-                // Flatten FIRST, at drag start, before any stroke tile is written.
-                // This is not cosmetic: the stroke below paints straight into
-                // `layer.surface`, and the next object mutation rebakes as
-                // `Clear -> base -> objects`, which would silently WIPE the stroke.
-                // Once, here, is enough - flattening again on every update would push
-                // a second undo entry for the same gesture.
-                self.flatten_for_raster_edit();
+                // NO FLATTEN. These three are now committed as a `DrawObject::Stroke`
+                // that replays this point list, so the drag writes only into
+                // `stroke_tiles` and the layer's objects survive the gesture. Eraser,
+                // Bucket and Clone DO still flatten, and must: they mutate
+                // `layer.surface` in a way no point list can describe (Clear
+                // compositing, a seed-pixel flood region, a sampled snapshot).
                 self.stroke_undo.borrow_mut().clear();
                 self.stroke_tiles.borrow_mut().take();
 
@@ -6751,6 +7395,31 @@ impl imp::LpDrawCanvas {
             let new_pan =
                 self.clamp_pan((start.0 + offset_x, start.1 + offset_y), self.zoom.get());
             self.pan.set(new_pan);
+            self.obj().queue_draw();
+            return;
+        }
+        // Object RESIZE tick. Checked before the translate branch because only one of
+        // the two cells is ever live.
+        if let Some((idx, original, handle, start_img)) = self.object_resize_orig.borrow().clone() {
+            let scale = self.fit().map(|(s, _, _)| s).unwrap_or(1.0).max(1e-6);
+            let dx = offset_x / scale;
+            let dy = offset_y / scale;
+            // `raw_resize_boxes` converts the padded handle delta into a per-edge delta
+            // on the object's RAW geometry, so the stroke margin is never scaled. Both
+            // boxes are press-time-derived, so this tick cannot compound either; see
+            // its doc comment for the measured 0.37/0.74/1.11 px residual it removes.
+            let (from, to) = objects::raw_resize_boxes(&original, handle, dx, dy);
+            // `from` and `to` are both RAW. The object is reset to the press-time clone
+            // before remapping, which is what makes this linear per tick instead of
+            // compounding -- see the doc comment on `resize_active_object`.
+            let _ = start_img;
+            self.active_object.set(Some(idx));
+            if !self.resize_active_object(idx, &original, from, to) {
+                // The layer went locked or the rebake failed; stop the drag rather than
+                // keep issuing mutations that cannot land.
+                *self.object_resize_orig.borrow_mut() = None;
+                return;
+            }
             self.obj().queue_draw();
             return;
         }
@@ -7140,13 +7809,69 @@ impl imp::LpDrawCanvas {
             self.obj().queue_draw();
             return;
         }
+        // Object RESIZE end. Checked before the translate branch: the two cells are
+        // mutually exclusive, and a resize must not fall into the translate handler.
+        if let Some((idx, original, _handle, _start_img)) = self.object_resize_orig.borrow_mut().take()
+        {
+            self.obj().set_cursor_from_name(Some(tool_cursor(DrawTool::Select)));
+            self.suppress_click.set(true);
+            // ONE undo entry for the whole drag. The "before" list is the current list
+            // with the ONE resized object restored to its press-time clone — the same
+            // shape as the translate handler's inverse-translate, but exact, because a
+            // resize is a remap and cannot be inverted by a delta.
+            let entry = {
+                let slot = self.layers.borrow();
+                let Some(stack) = slot.as_ref() else {
+                    return;
+                };
+                let Some(layer) = stack.layers.get(stack.active_index) else {
+                    return;
+                };
+                let Some(current) = layer.objects.get(idx) else {
+                    return;
+                };
+                // No entry at all when the gesture did not actually change anything,
+                // e.g. a press on a handle that never moved.
+                if current.bounds() == original.bounds() {
+                    None
+                } else {
+                    let mut before = layer.objects.clone();
+                    if let Some(slot_obj) = before.get_mut(idx) {
+                        *slot_obj = original;
+                    }
+                    // The base is captured in the SAME borrow that reads the object
+                    // list, so no second borrow is added on this hot path.
+                    Some((
+                        stack.active_index,
+                        before,
+                        layer.objects.clone(),
+                        layer.base.clone(),
+                    ))
+                }
+            };
+            if let Some((layer_index, before, after, base_after)) = entry {
+                self.history.borrow_mut().push_action(
+                    UndoAction::UndoObjects {
+                        layer_index,
+                        before,
+                        after,
+                        base_change: BaseChange(base_after),
+                    },
+                    None,
+                );
+                self.invalidate_display_all();
+                self.mark_changed();
+            }
+            self.obj().queue_draw();
+            return;
+        }
         if let Some((obj_idx, applied)) = self.object_drag_orig.take() {
             self.obj().set_cursor_from_name(Some(tool_cursor(DrawTool::Select)));
             self.suppress_click.set(true);
             // ONE undo entry for the whole drag, computed against the position the
             // object started at. Pushing per tick would evict real history.
             if applied.0 != 0.0 || applied.1 != 0.0 {
-                let (layer_index, before, after) = {
+                let (layer_index, before, after, base_after) = {
                     let slot = self.layers.borrow();
                     let Some(stack) = slot.as_ref() else {
                         return;
@@ -7158,15 +7883,20 @@ impl imp::LpDrawCanvas {
                     if let Some(obj) = before.get_mut(obj_idx) {
                         obj.translate(-applied.0, -applied.1);
                     }
-                    (stack.active_index, before, layer.objects.clone())
+                    // Base captured in the same borrow, as on the resize path.
+                    (
+                        stack.active_index,
+                        before,
+                        layer.objects.clone(),
+                        layer.base.clone(),
+                    )
                 };
                 self.history.borrow_mut().push_action(
                     UndoAction::UndoObjects {
                         layer_index,
                         before,
                         after,
-                        // A move never touches the base.
-                        base_before: None,
+                        base_change: BaseChange(base_after),
                     },
                     None,
                 );
@@ -7295,6 +8025,24 @@ impl imp::LpDrawCanvas {
         }
         let tiles_overlay = self.stroke_tiles.borrow_mut().take();
 
+        // Pencil / Brush / Highlight commit as a re-editable `DrawObject::Stroke`
+        // instead of baked pixels. Their commit is a pure function of the point list —
+        // the drag wrote only into `stroke_tiles` — so the object reproduces the drag
+        // exactly, and the surface stays authoritative because the object is rebaked
+        // immediately. See `DrawObject::Stroke` for why the other three raster tools
+        // cannot be stored this way.
+        if let Some(st) = stroke
+            && matches!(
+                st.tool,
+                DrawTool::Pencil | DrawTool::Brush | DrawTool::Highlight
+            )
+        {
+            self.commit_stroke_object(st.tool);
+            self.smooth_stroke.borrow_mut().clear();
+            self.obj().queue_draw();
+            return;
+        }
+
         if let Some(overlay) = tiles_overlay {
             if let Some((dx, dy, dw, dh)) = overlay.dirty_rect {
                 let dirty = Dirty::Rect(dx as f64, dy as f64, (dx + dw) as f64, (dy + dh) as f64);
@@ -7412,11 +8160,11 @@ impl imp::LpDrawCanvas {
                 if let Some((index, before)) =
                     self.commit_shape(preview.tool, preview.start_image, end)
                 {
-                    let after = {
+                    let (after, base_after) = {
                         let slot = self.layers.borrow();
                         slot.as_ref()
                             .and_then(|s| s.layers.get(index))
-                            .map(|l| l.objects.clone())
+                            .map(|l| (l.objects.clone(), l.base.clone()))
                             .unwrap_or_default()
                     };
                     self.history.borrow_mut().push_action(
@@ -7424,8 +8172,7 @@ impl imp::LpDrawCanvas {
                             layer_index: index,
                             before,
                             after,
-                            // A shape commit never touches the base.
-                            base_before: None,
+                            base_change: BaseChange(base_after),
                         },
                         None,
                     );
@@ -7925,6 +8672,148 @@ impl imp::LpDrawCanvas {
             return None;
         }
         Some((index, before))
+    }
+
+    /// Commit the just-finished freehand drag as a re-editable [`DrawObject::Stroke`].
+    ///
+    /// This replaces what used to be a pixel bake for Pencil, Brush and Highlight.
+    /// Those three never wrote `layer.surface` during the drag — the preview lives in
+    /// `stroke_tiles` — so the commit is the ONLY raster step, which is exactly what
+    /// makes an object a faithful substitute: append it, rebake, and the surface holds
+    /// the same pixels while the stroke becomes editable again.
+    ///
+    /// The points are converted from IMAGE coordinates (what `clamped_image_point`
+    /// produces) into LAYER-LOCAL ones, because object geometry is layer-local and the
+    /// Move tool must be able to shift a layer without touching its objects.
+    ///
+    /// Alpha and grouping are DERIVED from the tool and the colour, not read from the
+    /// drag-only cells, so a click and a drag produce the same composite. `grouped` is
+    /// what keeps a translucent self-overlap from darkening: the replay paints the
+    /// whole path once as a group rather than compositing segment over segment.
+    ///
+    /// One known asymmetry, pre-existing and deliberately not "fixed" here: a one-point
+    /// BRUSH click does not byte-match the drag dab, because the click path
+    /// (`draw_dot_direct`) builds a radial alpha MASK while the replay stamps a
+    /// premultiplied radial dab. Changing either would change the look of a dab the
+    /// user already knows.
+    fn commit_stroke_object(&self, tool: DrawTool) {
+        let points: Vec<(f64, f64)> = self.smooth_stroke.borrow().points().to_vec();
+        self.commit_stroke_points(tool, &points);
+    }
+
+    /// Append ONE [`DrawObject::Stroke`] built from `points` (IMAGE coordinates).
+    ///
+    /// Split out from `commit_stroke_object` so a single click, which is a one-point
+    /// stroke rather than a drag, goes through exactly the same commit. `points` empty
+    /// is a no-op.
+    fn commit_stroke_points(&self, tool: DrawTool, points: &[(f64, f64)]) {
+        if points.is_empty() {
+            return;
+        }
+        if !self.can_edit_active_layer() {
+            return;
+        }
+
+        let (index, ox, oy) = {
+            let slot = self.layers.borrow();
+            let Some(stack) = slot.as_ref() else {
+                return;
+            };
+            let Some(layer) = stack.layers.get(stack.active_index) else {
+                return;
+            };
+            if layer.locked {
+                return;
+            }
+            (stack.active_index, layer.offset_x as f64, layer.offset_y as f64)
+        };
+
+        let [red, green, blue, colour_alpha] = self.surface_color();
+        // DERIVED here, never read from the drag cells. `stroke_overlay_alpha` and
+        // `stroke_overlay_grouped` are initialised to 1.0/false and only ever WRITTEN
+        // inside `handle_drag_begin`, so reading them made a single CLICK commit an
+        // opaque stroke: a Highlight click painted at 1.0 instead of 0.35, and a
+        // translucent Pencil click painted opaque. Deriving both from the tool and the
+        // colour makes the click and the drag agree by construction — and this is the
+        // same rule `uses_stroke_overlay` already encodes.
+        let alpha = if tool == DrawTool::Highlight {
+            0.35
+        } else {
+            self.color.borrow().alpha() as f64
+        };
+        let grouped = alpha < 1.0 - f64::EPSILON;
+        // Read the clip with NO borrow held: `local_selection_clip` takes
+        // `self.layers`, and `self` is being borrowed mutably nowhere here but the
+        // borrow would still overlap a live `borrow_mut()` above.
+        let clip = self.local_selection_clip(index);
+
+        let object = DrawObject::Stroke {
+            tool,
+            points: points.iter().map(|&(x, y)| (x - ox, y - oy)).collect(),
+            width: stroke_line_width(tool, self.line_width.get()),
+            softness: self.brush_softness.get(),
+            // The colour's OWN alpha is kept, but the stroke composites with
+            // `alpha`; keep both so a replay of a Highlight (which discards the colour
+            // alpha and uses 0.35) and of a translucent Pencil both reproduce.
+            stroke_color: [red, green, blue, colour_alpha],
+            alpha,
+            grouped,
+            clip,
+        };
+
+        let before = {
+            let mut slot = self.layers.borrow_mut();
+            let Some(stack) = slot.as_mut() else {
+                return;
+            };
+            let Some(layer) = stack.layers.get_mut(index) else {
+                return;
+            };
+            // Capture the base from the CURRENT pixels before this layer's first
+            // object lands, so the rebake has a clean plate.
+            if !layer.ensure_base() {
+                return;
+            }
+            let before = layer.objects.clone();
+            layer.objects.push(object);
+            before
+        };
+
+        if !self.rebake_layer(index) {
+            // Roll the object back out: an object that is not in the pixels must not
+            // stay in the list. Mirrors `commit_shape`: the base is dropped only when
+            // THIS commit captured it, which is exactly the case where the layer had
+            // no objects before.
+            let mut slot = self.layers.borrow_mut();
+            if let Some(layer) = slot.as_mut().and_then(|s| s.layers.get_mut(index)) {
+                layer.objects = before;
+                if layer.objects.is_empty() {
+                    layer.base = None;
+                }
+                let _ = layer.rebake();
+            }
+            return;
+        }
+
+        let (after, base_after) = {
+            let slot = self.layers.borrow();
+            slot.as_ref()
+                .and_then(|s| s.layers.get(index))
+                .map(|l| (l.objects.clone(), l.base.clone()))
+                .unwrap_or_default()
+        };
+        self.history.borrow_mut().push_action(
+            UndoAction::UndoObjects {
+                layer_index: index,
+                before,
+                after,
+                base_change: BaseChange(base_after),
+            },
+            None,
+        );
+        self.suppress_click.set(true);
+        self.invalidate_display_all();
+        self.mark_changed();
     }
 
     fn bucket_fill(&self, x: f64, y: f64, color: gdk::RGBA) -> bool {

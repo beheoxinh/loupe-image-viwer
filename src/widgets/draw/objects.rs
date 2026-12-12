@@ -478,6 +478,9 @@ impl DrawObject {
                 }
             }
         }
+        if let Some(c) = self.clip_slot_mut() {
+            *c = (c.0 + dx, c.1 + dy, c.2 + dx, c.3 + dy);
+        }
     }
 
     /// Remap this object so that the box `from` becomes the box `to`, both in
@@ -564,6 +567,31 @@ impl DrawObject {
                     *width *= mean;
                 }
             }
+        }
+        if let Some(c) = self.clip_slot_mut() {
+            let (x0, y0) = (map_x(c.0), map_y(c.1));
+            let (x1, y1) = (map_x(c.2), map_y(c.3));
+            *c = (x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1));
+        }
+    }
+
+    /// Commit-time marquee clip rectangle in layer-local coordinates, if any.
+    pub(super) fn clip(&self) -> Option<(f64, f64, f64, f64)> {
+        match self {
+            DrawObject::Shape { clip, .. }
+            | DrawObject::Text { clip, .. }
+            | DrawObject::Callout { clip, .. }
+            | DrawObject::Stroke { clip, .. } => *clip,
+        }
+    }
+
+    /// Mutable slot holding the commit-time marquee clip across all variants.
+    fn clip_slot_mut(&mut self) -> &mut Option<(f64, f64, f64, f64)> {
+        match self {
+            DrawObject::Shape { clip, .. }
+            | DrawObject::Text { clip, .. }
+            | DrawObject::Callout { clip, .. }
+            | DrawObject::Stroke { clip, .. } => clip,
         }
     }
 
@@ -2603,5 +2631,126 @@ mod tests {
         let pd = partial.surface.data().unwrap();
         let fd = full.surface.data().unwrap();
         assert_eq!(&*pd, &*fd, "partial callout rebake must match full rebake");
+    }
+
+    #[test]
+    fn unit_translate_and_remap_move_commit_time_clip() {
+        let mut layer = Layer::for_test(256, 128);
+        assert!(layer.ensure_base());
+
+        let mut obj = DrawObject::Shape {
+            tool: DrawTool::Rectangle,
+            start: (10.0, 10.0),
+            end: (50.0, 60.0),
+            width: 4.0,
+            stroke_color: [0.0, 0.0, 0.0, 1.0],
+            fill_color: [0.0, 0.0, 0.0, 1.0],
+            stroke_style: StrokeStyle::Solid,
+            fill_mode: FillMode::FillAndStroke,
+            clip: Some((0.0, 0.0, 64.0, 30.0)),
+        };
+
+        // Translating must shift the commit-time clip along with geometry so
+        // rebaking moves ink to `100..164` and leaves `0..64` empty.
+        obj.translate(100.0, 0.0);
+        assert_eq!(obj.clip(), Some((100.0, 0.0, 164.0, 30.0)));
+        layer.objects.push(obj.clone());
+        assert!(layer.rebake());
+
+        let mut ink_in_moved_clip = false;
+        for y in 0..128 {
+            for x in 0..64 {
+                assert_eq!(
+                    read_px(&mut layer, x, y)[3],
+                    0,
+                    "translated object must leave zero ink in old clip col {x},{y}"
+                );
+            }
+            for x in 100..164 {
+                if read_px(&mut layer, x, y)[3] > 0 {
+                    ink_in_moved_clip = true;
+                }
+            }
+        }
+        assert!(
+            ink_in_moved_clip,
+            "translated object must render ink inside moved clip 100..164"
+        );
+        assert_eq!(
+            read_px(&mut layer, 130, 45)[3],
+            0,
+            "translated object must still be clipped past y=30"
+        );
+
+        // Scaling via `remap_bounds` must scale and shift the commit-time clip too.
+        let mut scaled = obj;
+        scaled.translate(-100.0, 0.0);
+        scaled.remap_bounds((0.0, 0.0, 50.0, 60.0), (10.0, 5.0, 110.0, 125.0));
+        assert_eq!(scaled.clip(), Some((10.0, 5.0, 138.0, 65.0)));
+
+        layer.objects[0] = scaled;
+        assert!(layer.rebake());
+        assert!(
+            read_px(&mut layer, 60, 45)[3] > 0,
+            "remapped object must paint inside scaled clip (y < 65)"
+        );
+        assert_eq!(
+            read_px(&mut layer, 60, 90)[3],
+            0,
+            "remapped object must stay clipped below scaled clip bottom (y = 65)"
+        );
+
+        // Verify Text, Callout, and Stroke variants keep `clip` aligned too.
+        let mut text = DrawObject::new_text(
+            TextBoxState {
+                x: 10.0,
+                y: 10.0,
+                text: "hi".into(),
+                family: "Sans".into(),
+                font_size: 14.0,
+                bold: false,
+                italic: false,
+                wrap: false,
+                box_width: None,
+                align: TextAlign::Left,
+                outline_color: None,
+                outline_width: 2.0,
+                pill_bg_color: None,
+                pill_radius: 8.0,
+                underline: false,
+                strikethrough: false,
+                drop_shadow: false,
+            },
+            gdk::RGBA::BLACK,
+            Some((0.0, 0.0, 64.0, 30.0)),
+            None,
+        );
+        let mut callout = DrawObject::Callout {
+            state: CalloutState::new(
+                (10.0, 10.0, 50.0, 40.0),
+                (20.0, 60.0),
+                gdk::RGBA::WHITE,
+                gdk::RGBA::BLACK,
+                2.0,
+            ),
+            clip: Some((0.0, 0.0, 64.0, 30.0)),
+        };
+        let mut stroke = DrawObject::Stroke {
+            tool: DrawTool::Pencil,
+            points: vec![(10.0, 10.0), (40.0, 40.0)],
+            width: 2.0,
+            softness: 0.0,
+            stroke_color: [0.0, 0.0, 0.0, 1.0],
+            alpha: 1.0,
+            grouped: false,
+            clip: Some((0.0, 0.0, 64.0, 30.0)),
+        };
+
+        for variant in [&mut text, &mut callout, &mut stroke] {
+            variant.translate(100.0, 0.0);
+            assert_eq!(variant.clip(), Some((100.0, 0.0, 164.0, 30.0)));
+            variant.remap_bounds((100.0, 0.0, 150.0, 60.0), (0.0, 0.0, 100.0, 120.0));
+            assert_eq!(variant.clip(), Some((0.0, 0.0, 128.0, 60.0)));
+        }
     }
 }

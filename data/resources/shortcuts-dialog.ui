@@ -424,7 +424,7 @@
         </child>
         <child>
           <object class="AdwShortcutsItem">
-            <property name="title" translatable="yes" context="shortcut window">Nudge Active Layer or Selection (1 px / 10 px)</property>
+            <property name="title" translatable="yes" context="shortcut window">Nudge Layer or Selected Object</property>
             <property name="accelerator">Up Down Left Right &lt;Shift&gt;Up</property>
           </object>
         </child>
@@ -437,12 +437,6 @@
           <object class="AdwShortcutsItem">
             <property name="title" translatable="yes" context="shortcut window">Delete Selection or Object</property>
             <property name="accelerator">Delete BackSpace</property>
-          </object>
-        </child>
-        <child>
-          <object class="AdwShortcutsItem">
-            <property name="title" translatable="yes" context="shortcut window">Nudge Active Object or Layer (1 px / 10 px)</property>
-            <property name="accelerator">Up Down Left Right &lt;Shift&gt;Up</property>
           </object>
         </child>
         <child>
@@ -473,12 +467,6 @@
           <object class="AdwShortcutsItem">
             <property name="title" translatable="yes" context="shortcut window">Send Object to Back</property>
             <property name="accelerator">&lt;Ctrl&gt;&lt;Shift&gt;bracketleft</property>
-          </object>
-        </child>
-        <child>
-          <object class="AdwShortcutsItem">
-            <property name="title" translatable="yes" context="shortcut window">Deselect</property>
-            <property name="accelerator">&lt;Ctrl&gt;d</property>
           </object>
         </child>
       </object>

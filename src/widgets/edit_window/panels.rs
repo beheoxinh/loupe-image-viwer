@@ -2554,11 +2554,11 @@ impl LayoutPanel {
                         backdrop,
                     };
                     let count = tmpl.slot_count();
-                    let result = {
+                    let slot_handles: Vec<Option<cairo::ImageSurface>> = {
                         let slots = slots_rc.borrow();
-                        let slice = &slots[..count.min(slots.len())];
-                        canvas_c.apply_collage(slice, &cfg, out_w, out_h)
+                        slots.iter().take(count).cloned().collect()
                     };
+                    let result = canvas_c.apply_collage(&slot_handles, &cfg, out_w, out_h);
 
                     if let Err(err) = result {
                         window.window_show_toast(

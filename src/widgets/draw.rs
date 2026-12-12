@@ -2111,11 +2111,18 @@ impl LpDrawCanvas {
         // itself takes `self.layers.borrow()`, so calling it inside the
         // `borrow_mut()` below would be a shared borrow under a unique one — a
         // real panic, on the path every text commit takes.
-        let clip = imp.local_selection_clip(index);
         // `Some(idx)` only when that slot really still holds a Text object on an
         // editable layer. A stale index (the object was deleted or the list reordered
         // under us) must not panic: it downgrades to the append behaviour below.
         let replace_idx = editing.filter(|idx| imp.layer_object_is_text(*idx, index));
+        // Read `local_selection_clip` only for brand-new commits (and BEFORE taking
+        // `layers.borrow_mut()`, since `local_selection_clip` borrows `self.layers`);
+        // re-editing an existing object preserves its commit-time clip.
+        let new_clip = if replace_idx.is_none() {
+            imp.local_selection_clip(index)
+        } else {
+            None
+        };
 
         let before_list = {
             let mut slot = imp.layers.borrow_mut();
@@ -2134,6 +2141,10 @@ impl LpDrawCanvas {
                 return false;
             }
             let before = layer.objects.clone();
+            let clip = replace_idx
+                .and_then(|idx| layer.objects.get(idx))
+                .map(DrawObject::clip)
+                .unwrap_or(new_clip);
             let new_object =
                 DrawObject::new_text(before_state, text_color, clip, Some(layer_width));
             // REPLACE in place when re-editing: the object count is unchanged across an
@@ -2304,12 +2315,16 @@ impl LpDrawCanvas {
             (stack.active_index, local)
         };
 
-        let clip = imp.local_selection_clip(index);
         let replace_idx = editing
             .filter(|&(edit_layer, edit_idx)| {
                 edit_layer == index && imp.layer_object_is_callout(edit_idx, index)
             })
             .map(|(_, edit_idx)| edit_idx);
+        let new_clip = if replace_idx.is_none() {
+            imp.local_selection_clip(index)
+        } else {
+            None
+        };
 
         let (before_list, dirty) = {
             let mut slot = imp.layers.borrow_mut();
@@ -2322,9 +2337,9 @@ impl LpDrawCanvas {
                 return false;
             }
             let before = layer.objects.clone();
-            let old_bounds = replace_idx
-                .and_then(|idx| layer.objects.get(idx))
-                .map(DrawObject::bounds);
+            let existing = replace_idx.and_then(|idx| layer.objects.get(idx));
+            let old_bounds = existing.map(DrawObject::bounds);
+            let clip = existing.map(DrawObject::clip).unwrap_or(new_clip);
             let new_object = DrawObject::Callout { state: local, clip };
             let new_bounds = new_object.bounds();
             place_text_object(&mut layer.objects, replace_idx, new_object);
@@ -5873,8 +5888,8 @@ impl imp::LpDrawCanvas {
             return false;
         }
 
-        self.set_active_object(Some(insert_idx));
         self.push_undo_objects(layer_index, before);
+        self.set_active_object(Some(insert_idx));
         true
     }
 

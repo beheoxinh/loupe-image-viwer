@@ -1068,7 +1068,8 @@ impl BitSet {
     }
 }
 
-pub(super) type FloodFillResult = (Vec<(usize, usize, usize)>, (usize, usize, usize, usize));
+pub(super) type FloodFillSpan = (usize, usize, usize);
+pub(super) type FloodFillResult = (Vec<FloodFillSpan>, (usize, usize, usize, usize));
 
 /// Convert a `0..=100` percentage tolerance into an `8`-bit channel delta (`0..=255`).
 #[inline]
@@ -1287,7 +1288,7 @@ fn collect_flood_fill_with_tolerance_u8(
 pub(super) fn apply_flood_fill_spans(
     data: &mut [u8],
     stride: usize,
-    spans: &[(usize, usize, usize)],
+    spans: &[FloodFillSpan],
     new_pixel: [u8; 4],
 ) {
     for &(y, span_left, span_right) in spans {
@@ -1299,20 +1300,38 @@ pub(super) fn apply_flood_fill_spans(
     }
 }
 
-/// Flood-fill a Cairo `ImageSurface` at `(x, y)` with `fill_rgba` using default tolerance.
-/// Returns the dirty rectangle `(rx, ry, rw, rh)` if any pixel changed.
-pub(super) fn flood_fill_rgba(
+/// Write previously collected flood-fill spans into `surface` and mark the affected area dirty.
+///
+/// Used directly by [`super::LpDrawCanvas`] after a read-only probe so a bucket fill only walks
+/// the surface once, and shared by test flood-fill helpers.
+pub(super) fn apply_flood_fill_to_surface(
     surface: &mut cairo::ImageSurface,
-    x: i32,
-    y: i32,
-    fill_rgba: gdk::RGBA,
+    spans: &[FloodFillSpan],
+    (min_x, min_y, max_x, max_y): (usize, usize, usize, usize),
+    new_pixel: [u8; 4],
 ) -> Option<(i32, i32, i32, i32)> {
-    flood_fill_rgba_with_bounds(surface, x, y, fill_rgba, None, 9, false)
+    if spans.is_empty() {
+        return None;
+    }
+    surface.flush();
+    let stride = surface.stride().max(0) as usize;
+    {
+        let mut data = surface.data().ok()?;
+        apply_flood_fill_spans(&mut data, stride, spans, new_pixel);
+    }
+    surface.mark_dirty();
+    Some((
+        min_x as i32,
+        min_y as i32,
+        (max_x - min_x + 1) as i32,
+        (max_y - min_y + 1) as i32,
+    ))
 }
 
 /// Flood-fill a Cairo `ImageSurface` at `(x, y)` with `fill_rgba`, `0..=100` tolerance,
 /// and contiguous (`global == false`) vs global (`global == true`) replacement.
 /// Returns the dirty rectangle `(rx, ry, rw, rh)` if any pixel changed.
+#[cfg(test)]
 pub(super) fn flood_fill_rgba_with_options(
     surface: &mut cairo::ImageSurface,
     x: i32,
@@ -1325,6 +1344,7 @@ pub(super) fn flood_fill_rgba_with_options(
 }
 
 /// Selection-clipped variant of [`flood_fill_rgba_with_options`].
+#[cfg(test)]
 pub(super) fn flood_fill_rgba_with_bounds(
     surface: &mut cairo::ImageSurface,
     x: i32,
@@ -1345,7 +1365,7 @@ pub(super) fn flood_fill_rgba_with_bounds(
     let stride = surface.stride().max(0) as usize;
     let new_pixel = rgba_to_premultiplied_bgra(fill_rgba);
 
-    let (spans, (min_x, min_y, max_x, max_y)) = {
+    let (spans, bbox) = {
         let data = surface.data().ok()?;
         collect_flood_fill_with_options(
             &data,
@@ -1361,17 +1381,7 @@ pub(super) fn flood_fill_rgba_with_bounds(
         )?
     };
 
-    {
-        let mut data = surface.data().ok()?;
-        apply_flood_fill_spans(&mut data, stride, &spans, new_pixel);
-    }
-    surface.mark_dirty();
-    Some((
-        min_x as i32,
-        min_y as i32,
-        (max_x - min_x + 1) as i32,
-        (max_y - min_y + 1) as i32,
-    ))
+    apply_flood_fill_to_surface(surface, &spans, bbox, new_pixel)
 }
 
 #[allow(clippy::too_many_arguments)]

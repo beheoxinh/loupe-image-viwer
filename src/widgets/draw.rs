@@ -84,13 +84,13 @@ use text::{
 };
 use tools::{
     CloneStampState, FloatingSelection, Preview, STROKE_TILE_SIZE, SmoothStep, SmoothStroke,
-    Stroke, StrokeTileOverlay, apply_redact_rect, collect_flood_fill_with_options,
-    constrain_point, create_radial_alpha_mask, dab_clone_stamp, dirty_rect, draw_polygon,
-    draw_selection, draw_selection_handles, flood_fill_rgba, flood_fill_rgba_with_bounds,
-    flood_fill_rgba_with_options, hit_test_selection_handle, normalized_selection,
-    paint_pencil_step, paint_soft_brush_step, paint_soft_brush_stroke, paint_stroke_tiles,
-    regular_polygon_points, resize_selection_bounds, rgba_to_premultiplied_bgra,
-    scale_surface_to_bounds, shape_dirty, stroke_line_width, tool_cursor,
+    Stroke, StrokeTileOverlay, apply_flood_fill_to_surface, apply_redact_rect,
+    collect_flood_fill_with_options, constrain_point, create_radial_alpha_mask, dab_clone_stamp,
+    dirty_rect, draw_polygon, draw_selection, draw_selection_handles, hit_test_selection_handle,
+    normalized_selection, paint_pencil_step, paint_soft_brush_step, paint_soft_brush_stroke,
+    paint_stroke_tiles, regular_polygon_points, resize_selection_bounds,
+    rgba_to_premultiplied_bgra, scale_surface_to_bounds, shape_dirty, stroke_line_width,
+    tool_cursor,
 };
 
 /// Largest side cairo can back with an image surface. Anything bigger has to be
@@ -9419,7 +9419,7 @@ impl imp::LpDrawCanvas {
         // objects, so a no-op bucket click (target already matches `new_pixel`, outside
         // selection/layer, etc.) never flattens live objects, pushes undo, or emits
         // `objects-flattened`.
-        let (layer_idx, ox, oy, px, py, bounds) = {
+        let (layer_idx, ox, oy, bounds, spans, bbox) = {
             let mut slot = self.layers.borrow_mut();
             let Some(stack) = slot.as_mut() else {
                 return false;
@@ -9481,20 +9481,22 @@ impl imp::LpDrawCanvas {
                     global,
                 )
             };
-            let Some((spans, _bbox)) = probe else {
+            let Some((spans, bbox)) = probe else {
                 return false;
             };
             if spans.is_empty() {
                 return false;
             }
 
-            (layer_idx, ox, oy, px, py, bounds)
+            (layer_idx, ox, oy, bounds, spans, bbox)
         };
 
         // PHASE 2 — flatten live objects only after confirming spans are non-empty.
+        // Flattening drops the object list and base `Rc` without changing `layer.surface`
+        // bytes, so the spans probed in PHASE 1 remain valid for PHASE 3.
         self.flatten_for_raster_edit();
 
-        // PHASE 3 — capture undo snapshot, execute flood fill, push undo, and invalidate.
+        // PHASE 3 — capture undo snapshot, write the probed spans directly, push undo, and invalidate.
         let (tiled, (rx, ry, rw, rh)) = {
             let mut slot = self.layers.borrow_mut();
             let Some(stack) = slot.as_mut() else {
@@ -9513,27 +9515,7 @@ impl imp::LpDrawCanvas {
                 None => Dirty::All,
             };
             let tiled = TiledUndoSnapshot::capture(surface, pre_dirty);
-            let filled = match (bounds, global, tolerance) {
-                (None, false, 9) => flood_fill_rgba(surface, px as i32, py as i32, color),
-                (None, _, _) => flood_fill_rgba_with_options(
-                    surface,
-                    px as i32,
-                    py as i32,
-                    color,
-                    tolerance,
-                    global,
-                ),
-                (Some(_), _, _) => flood_fill_rgba_with_bounds(
-                    surface,
-                    px as i32,
-                    py as i32,
-                    color,
-                    bounds,
-                    tolerance,
-                    global,
-                ),
-            };
-            let Some(rect) = filled else {
+            let Some(rect) = apply_flood_fill_to_surface(surface, &spans, bbox, new_pixel) else {
                 return false;
             };
             (tiled, rect)

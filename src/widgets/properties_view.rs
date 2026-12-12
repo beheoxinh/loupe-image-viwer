@@ -19,7 +19,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use std::cell::{Cell, OnceCell, RefCell};
-use std::sync::Mutex;
 
 use adw::prelude::*;
 use adw::subclass::prelude::*;
@@ -36,7 +35,6 @@ use crate::util::{self};
 use crate::widgets::image::LpImage;
 
 const FALLBACK: &str = "–";
-static LIBGWEATHER_LOCK: Mutex<()> = Mutex::new(());
 
 mod imp {
     use super::*;
@@ -493,7 +491,7 @@ mod imp {
                         obj,
                         async move {
                             let place = gio::spawn_blocking(move || {
-                                let _guard = LIBGWEATHER_LOCK
+                                let _guard = crate::metadata::LIBGWEATHER_LOCK
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner());
                                 let world = libgweather::Location::world()?;

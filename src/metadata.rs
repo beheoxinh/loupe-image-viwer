@@ -37,7 +37,7 @@ use crate::deps::*;
 use crate::util;
 use crate::util::gettext::*;
 
-static LIBGWEATHER_LOCK: Mutex<()> = Mutex::new(());
+pub(crate) static LIBGWEATHER_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Default, Debug)]
 pub struct Metadata {

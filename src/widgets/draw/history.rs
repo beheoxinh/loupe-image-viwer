@@ -1109,14 +1109,29 @@ impl UndoHistory {
         );
     }
 
-    /// Total memory footprint of `undo_stack` for budget enforcement, charging each
-    /// distinct `Rc<cairo::ImageSurface>` base at most once across all entries.
+    fn entries_budget_bytes(entries: &[UndoEntry], seen_bases: &mut HashSet<usize>) -> u64 {
+        entries
+            .iter()
+            .map(|entry| entry.action.stack_budget_bytes(seen_bases))
+            .fold(0u64, u64::saturating_add)
+    }
+
+    /// Total memory footprint of `undo_stack`, charging each distinct
+    /// `Rc<cairo::ImageSurface>` base at most once across undo entries.
+    #[cfg(test)]
     pub(super) fn undo_stack_bytes(&self) -> u64 {
         let mut seen_bases = HashSet::new();
-        self.undo_stack
-            .iter()
-            .map(|entry| entry.action.stack_budget_bytes(&mut seen_bases))
-            .fold(0u64, u64::saturating_add)
+        Self::entries_budget_bytes(&self.undo_stack, &mut seen_bases)
+    }
+
+    /// Total memory footprint across BOTH `undo_stack` and `redo_stack`, charging
+    /// each distinct `Rc<cairo::ImageSurface>` base at most once across the entire
+    /// history.
+    pub(super) fn total_history_bytes(&self) -> u64 {
+        let mut seen_bases = HashSet::new();
+        let undo = Self::entries_budget_bytes(&self.undo_stack, &mut seen_bases);
+        let redo = Self::entries_budget_bytes(&self.redo_stack, &mut seen_bases);
+        undo.saturating_add(redo)
     }
 
     #[allow(clippy::type_complexity)]
@@ -1144,14 +1159,18 @@ impl UndoHistory {
             sync_selection,
         });
 
-        while self.undo_stack.len() > 1
-            && (self.undo_stack.len() > MAX_UNDO_STEPS
-                || self.undo_stack_bytes() > MAX_UNDO_BYTES as u64)
-        {
+        self.redo_stack.clear();
+
+        while self.undo_stack.len() > MAX_UNDO_STEPS.max(1) {
             self.undo_stack.remove(0);
         }
-
-        self.redo_stack.clear();
+        if self.undo_stack.len() > 1 {
+            let mut total = self.total_history_bytes();
+            while self.undo_stack.len() > 1 && total > MAX_UNDO_BYTES as u64 {
+                self.undo_stack.remove(0);
+                total = self.total_history_bytes();
+            }
+        }
     }
 
     pub(super) fn discard_last(&mut self) {
@@ -2398,5 +2417,74 @@ mod tests {
         assert_ne!(history.current_revision, rev_before);
         history.discard_last();
         assert_eq!(history.current_revision, rev_before);
+    }
+
+    /// **Entries moved onto `redo_stack` remain counted by `total_history_bytes()`, and
+    /// `Rc` bases shared across undo + redo are deduplicated in one pass.**
+    #[test]
+    fn unit_total_history_bytes_counts_redo_and_dedups_shared_bases() {
+        let mut stack_slot = Some(stack_with_photo(64, 64, (0.2, 0.4, 0.6)));
+        let base_bytes = 64u64 * 64 * 4;
+        let shared_base = std::rc::Rc::clone(
+            stack_slot.as_mut().unwrap().layers[0]
+                .ensure_base()
+                .then(|| stack_slot.as_ref().unwrap().layers[0].base.as_ref().unwrap())
+                .expect("shared base"),
+        );
+        let distinct_base = std::rc::Rc::new(
+            cairo::ImageSurface::create(cairo::Format::ARgb32, 64, 64).expect("distinct base"),
+        );
+
+        let mut history = UndoHistory::default();
+        history.reset();
+        for i in 0..2 {
+            let obj = rect((i as f64, 0.0), (i as f64 + 8.0, 8.0));
+            history.push_action(
+                UndoAction::UndoObjects {
+                    layer_index: 0,
+                    before: Vec::new(),
+                    after: vec![obj],
+                    base_change: BaseChange(Some(std::rc::Rc::clone(&shared_base))),
+                },
+                None,
+            );
+        }
+
+        let initial_total = history.total_history_bytes();
+        assert_eq!(initial_total, history.undo_stack_bytes());
+
+        let mut adj = Adjustments::default();
+        let mut preset = FilterPreset::Original;
+        // Phase A: Undo puts `shared_base` onto `redo_stack` while `undo_stack[0]` also
+        // holds `shared_base`. The shared Rc must count ONCE across both stacks.
+        assert!(matches!(
+            history.undo_layers(&mut stack_slot, &mut adj, &mut preset),
+            LayerUndoOutcome::Applied { .. }
+        ));
+        assert_eq!(
+            history.total_history_bytes(),
+            initial_total,
+            "shared base split across undo and redo must still count once"
+        );
+
+        // Phase B: Undo when the live layer carries a distinct Rc base swaps that
+        // distinct base onto `redo_stack`, so `total_history_bytes()` exceeds
+        // `undo_stack_bytes()` by that distinct 64x64 surface.
+        assert!(matches!(
+            history.redo_layers(&mut stack_slot, &mut adj, &mut preset),
+            LayerUndoOutcome::Applied { .. }
+        ));
+        stack_slot.as_mut().unwrap().layers[0].base = Some(distinct_base);
+        assert!(matches!(
+            history.undo_layers(&mut stack_slot, &mut adj, &mut preset),
+            LayerUndoOutcome::Applied { .. }
+        ));
+        assert!(
+            history.total_history_bytes() >= history.undo_stack_bytes() + base_bytes,
+            "total_history_bytes ({}) must count distinct redo base ({} + {})",
+            history.total_history_bytes(),
+            history.undo_stack_bytes(),
+            base_bytes,
+        );
     }
 }

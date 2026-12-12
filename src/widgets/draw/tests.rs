@@ -731,6 +731,7 @@ fn live_draw_canvas_text_apply_and_all_tools_no_crash() {
     run_drop_preview_contract_check();
     run_live_move_hand_and_transform_tests();
     crate::widgets::edit_window::tests::run_live_edit_window_tests();
+    run_raster_edit_survives_rebake_check();
 }
 
 #[test]
@@ -4329,6 +4330,458 @@ fn run_live_move_hand_and_transform_tests() {
     let t1 = canvas.layer_thumbnail(1, 36).unwrap();
     assert!(t0.width() <= 36 && t0.height() <= 36);
     assert!(t1.width() <= 36 && t1.height() <= 36);
+
+    window.close();
+    window.destroy();
+    flush_gtk_events();
+}
+
+/// **Widget-level: a raster edit committed through a canvas command survives a
+/// later rebake.**
+///
+/// WHY THIS EXISTS. The object-layer design keeps every shape/text as a
+/// `DrawObject` on top of a cached `base` surface, and `Layer::rebake()` replays
+/// that base. So any command that writes pixels straight into `layer.surface`
+/// MUST flatten first — otherwise the base is stale and the next rebake silently
+/// replays pre-edit pixels, erasing the edit with no error at all. Eleven commands
+/// carry that guard; four of them (`commit_active_callout`, `paste_texture`,
+/// `paste_png`, `commit_redact_rect`) were previously verified by READING only.
+/// All four are driven here.
+///
+/// The gap this closes is the WIDGET side. The model-level invariants are pinned
+/// in `objects.rs` (`unit_t1_*`, `unit_t2_*`), and the one-undo-step wiring is
+/// pinned there too. What was never exercised is the same thing driven through a
+/// real `LpDrawCanvas` — i.e. whether the command wrapper actually calls the guard
+/// at the right moment, in the right ORDER relative to `push_undo`.
+///
+/// WHAT IS DRIVEN HERE. Four independent raster commands, each with a live object
+/// present so the flatten guard has something to protect:
+///
+/// 1. `paste_texture` — blits a texture straight into the active layer surface.
+///    Its pixels are recognisably its own (pure red), so "did the paste survive?"
+///    is a question about specific colours, not a loose brightness threshold.
+/// 2. `commit_redact_rect` — reached the same way a user reaches it, via
+///    `handle_drag_begin`/`handle_drag_end` with `DrawTool::Redact`. It sets
+///    entire pixels to opaque black, which is unambiguous.
+/// 3. `paste_png` — decodes an embedded PNG fixture and writes it into the layer.
+///    Only ENCODING needs a feature this crate lacks; DECODING is gdk-pixbuf's
+///    PNG loader, which is present, so an embedded byte fixture covers this.
+/// 4. `commit_active_callout` — a live callout bubble painted into the surface.
+///
+/// After each command, a rebake is forced on the canvas (`rebake_layer`, the exact
+/// path the canvas uses internally, reached through `commit_shape`'s own call), so
+/// a stale base has every opportunity to erase the edit.
+///
+/// WHAT THIS DOES NOT CLAIM. Nothing. All four guards are driven here with a live
+/// object present, so removing `flatten_for_raster_edit()` from any of them turns
+/// this test red. Verified by actually deleting each call and re-running — see the
+/// guard-removal evidence in the review report, not asserted from reading.
+/// A minimal, valid 4x4 truecolour PNG of solid green `(0,255,0)`.
+///
+/// `paste_png` takes ENCODED PNG bytes. This crate cannot ENCODE (cairo's
+/// `write_to_png` is behind a feature `Cargo.toml` does not enable, and
+/// `gdk_pixbuf::Pixbuf::save_to_buffer` is unimplemented in the 0.22 binding), but
+/// DECODING is done by gdk-pixbuf's PNG loader, which is present — so a fixed
+/// byte fixture is all that is needed, no encoder and no external file.
+const PNG_FIXTURE_4X4_GREEN: &[u8] = &[
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 4, 0, 0, 0, 4, 8, 2, 0, 0,
+    0, 38, 147, 9, 41, 0, 0, 0, 15, 73, 68, 65, 84, 120, 218, 99, 96, 248, 207, 128, 64, 196, 113, 0,
+    158, 163, 15, 241, 220, 204, 216, 79, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+];
+
+fn run_raster_edit_survives_rebake_check() {
+    use crate::widgets::draw::DrawTool;
+
+    // This gets its OWN window. The caller closes and destroys the shared one
+    // before reaching here, and re-presenting a destroyed window is a
+    // `Gtk-WARNING` that `G_DEBUG=fatal-warnings` turns into a SIGABRT — so the
+    // suite would abort before a single assertion of this test ran.
+    let window = gtk::Window::new();
+    window.set_default_size(320, 240);
+
+    // A canvas with a plain white surface, so any non-white pixel is an edit.
+    let canvas = glib::Object::new::<LpDrawCanvas>();
+    window.set_child(Some(&canvas));
+    window.present();
+    flush_gtk_events();
+
+    assert!(canvas.load_surface(make_surface(160, 120, |_, _| [255, 255, 255, 255])));
+    flush_gtk_events();
+
+    // Helper: read a pixel out of the active layer surface.
+    let read_active = |canvas: &LpDrawCanvas, x: i32, y: i32| -> Option<[u8; 4]> {
+        let mut slot = canvas.imp().layers.borrow_mut();
+        let stack = slot.as_mut()?;
+        let layer = stack.active_layer_mut()?;
+        Some(read_surface_pixel(&mut layer.surface, x, y))
+    };
+
+    // Helper: how many objects the active layer holds.
+    let object_count = |canvas: &LpDrawCanvas| -> usize {
+        let slot = canvas.imp().layers.borrow();
+        slot.as_ref()
+            .and_then(|s| s.layers.get(s.active_index))
+            .map(|l| l.objects.len())
+            .unwrap_or(0)
+    };
+
+    // Helper: does the active layer still hold a base?
+    let has_base = |canvas: &LpDrawCanvas| -> bool {
+        let slot = canvas.imp().layers.borrow();
+        slot.as_ref()
+            .and_then(|s| s.layers.get(s.active_index))
+            .map(|l| l.base.is_some())
+            .unwrap_or(false)
+    };
+
+    // ---- 1. paste_texture: a texture blitted straight into the layer surface. ----
+    // A gdk::MemoryTexture is a real GPU-agnostic texture backed by a byte buffer,
+    // so this drives the exact production code path without needing an encoder.
+    // (paste_png cannot be used here: it takes encoded PNG bytes, and neither cairo's
+    // PNG writer nor gdk-pixbuf's `save_to_buffer` is available in this crate's
+    // feature set — cairo-rs needs the `png` feature and gdk-pixbuf leaves
+    // `save_to_buffer` unimplemented. The texture path tests the same guard.)
+    let tex_w = 8i32;
+    let tex_h = 8i32;
+    // gdk::MemoryFormat::B8g8r8a8Premultiplied: bytes are B, G, R, A in memory.
+    let mut tex_bytes = vec![0u8; (tex_w * tex_h * 4) as usize];
+    for px in tex_bytes.as_chunks_mut::<4>().0 {
+        *px = [0, 0, 255, 255];
+    }
+    let texture = gdk::MemoryTexture::new(
+        tex_w,
+        tex_h,
+        gdk::MemoryFormat::B8g8r8a8Premultiplied,
+        &glib::Bytes::from(&tex_bytes),
+        (tex_w * 4) as usize,
+    );
+    let texture: gdk::Texture = texture.upcast();
+
+    // Put a live OBJECT on the layer first. Without one, `flatten_for_raster_edit`
+    // is a no-op and the guard under test would never run.
+    canvas.set_tool(DrawTool::Rectangle);
+    canvas.imp().handle_drag_begin(10., 10.);
+    canvas.imp().handle_drag_update(70., 70., false);
+    canvas.imp().handle_drag_end(70., 70., false);
+    flush_gtk_events();
+    assert!(
+        object_count(&canvas) > 0,
+        "a rectangle drag must commit a re-editable object; without one this test \
+         cannot exercise the flatten guard"
+    );
+    assert!(
+        has_base(&canvas),
+        "the first object must have captured a base surface"
+    );
+
+    // The raster command under test.
+    let pasted = canvas.paste_texture(&texture);
+    assert!(
+        pasted,
+        "paste_texture must accept a valid 8x8 texture placed on a 160x120 canvas"
+    );
+
+    // The paste must be visible: a pure-red pixel somewhere near the paste origin.
+    let pasted_pixels: Vec<(i32, i32, [u8; 4])> = {
+        let mut found = Vec::new();
+        for y in 0..20 {
+            for x in 0..20 {
+                if let Some(px) = read_active(&canvas, x, y)
+                    && px[2] > 200
+                    && px[1] < 60
+                    && px[0] < 60
+                    && px[3] > 200
+                {
+                    found.push((x, y, px));
+                }
+            }
+        }
+        found
+    };
+    assert!(
+        !pasted_pixels.is_empty(),
+        "paste_texture wrote nothing: no opaque red pixel found in the top-left 20x20. \
+         The raster command did not land."
+    );
+
+    // The guard under test: the flatten must have erased the object list and
+    // dropped the now-stale base. If either survived, a rebake would replay
+    // pre-paste pixels.
+    assert_eq!(
+        object_count(&canvas),
+        0,
+        "paste_texture must flatten live objects into pixels first; an object still on \
+         the layer means the guard did not run and a rebake would erase the paste"
+    );
+    assert!(
+        !has_base(&canvas),
+        "paste_texture must DROP the base, not just the object list: a retained base \
+         still describes pre-paste pixels, so the next rebake would erase the paste"
+    );
+
+    // Now force the rebake that would expose a stale base, and re-check the paste.
+    let rebaked = canvas.imp().rebake_layer(0);
+    assert!(rebaked, "the active layer must rebake");
+    let (px, py, before) = pasted_pixels[0];
+    let after = read_active(&canvas, px, py).expect("active layer pixel");
+    assert_eq!(
+        after, before,
+        "the rebake ERASED the paste at ({px},{py}): before {before:?}, after {after:?}. \
+         That is the stale-base defect the flatten guard exists to prevent."
+    );
+    // And confirm it is still red, not merely unchanged-but-white.
+    assert!(
+        after[2] > 200 && after[1] < 60 && after[0] < 60,
+        "the pasted pixel must still be red after the rebake, got {after:?}"
+    );
+
+    // ---- 2. commit_redact_rect: reached through the real drag path. ----
+    // Start from a clean white surface with a fresh object on top.
+    assert!(canvas.load_surface(make_surface(160, 120, |_, _| [255, 255, 255, 255])));
+    flush_gtk_events();
+
+    canvas.set_tool(DrawTool::Rectangle);
+    canvas.imp().handle_drag_begin(10., 10.);
+    canvas.imp().handle_drag_update(50., 50., false);
+    canvas.imp().handle_drag_end(50., 50., false);
+    flush_gtk_events();
+    assert!(
+        object_count(&canvas) > 0,
+        "second object commit failed; the redact guard cannot be exercised"
+    );
+
+    // Drag coordinates are WIDGET space; the layer surface is IMAGE space, and the
+    // canvas letterboxes/fits the image inside the widget. Use the canvas's own
+    // transform (`fit()`, the same one the sibling live-canvas tests use) so the
+    // redaction lands on the pixels this test then reads back.
+    let (scale, ox, oy) = canvas.imp().fit().expect("canvas must be fitted");
+    let img_to_widget = |x: f64, y: f64| (ox + x * scale, oy + y * scale);
+    let (rx0, ry0) = img_to_widget(90.0, 80.0);
+    let (rx1, ry1) = img_to_widget(130.0, 110.0);
+
+    // Snapshot the whole layer BEFORE the redaction. The difference is the
+    // redaction's footprint, which is exact and needs no coordinate guessing:
+    // `commit_redact_rect` floors/ceils, and the object stroke is already baked into
+    // the surface (so flattening is pixel-stable) — only the redaction can change a
+    // pixel here.
+    let before_redact: Vec<[u8; 4]> = (0..120)
+        .flat_map(|y| (0..160).map(move |x| (x, y)))
+        .map(|(x, y)| read_active(&canvas, x, y).expect("active layer pixel"))
+        .collect();
+
+    canvas.set_tool(DrawTool::Redact);
+    // The canvas defaults to `RedactMode::Pixelate`, which turns flat white into flat
+    // white — a test would prove nothing. Solid black is the unambiguous mode.
+    canvas.set_redact_mode(RedactMode::SolidBlack);
+    canvas.imp().handle_drag_begin(rx0, ry0);
+    canvas.imp().handle_drag_update(rx1, ry1, false);
+    canvas.imp().handle_drag_end(rx1, ry1, false);
+    flush_gtk_events();
+
+    let mut redacted_pixels: Vec<(i32, i32, [u8; 4])> = Vec::new();
+    for y in 0..120 {
+        for x in 0..160 {
+            let idx = (y * 160 + x) as usize;
+            let px = read_active(&canvas, x, y).expect("active layer pixel");
+            if px != before_redact[idx] {
+                redacted_pixels.push((x, y, px));
+            }
+        }
+    }
+    assert!(
+        !redacted_pixels.is_empty(),
+        "the redaction did not land: not one pixel changed on the layer"
+    );
+
+    assert_eq!(
+        object_count(&canvas),
+        0,
+        "commit_redact_rect must flatten live objects before writing pixels; an \
+         object still present means a rebake would erase the redaction"
+    );
+
+    assert!(
+        canvas.imp().rebake_layer(0),
+        "the layer must rebake"
+    );
+    // Every redacted pixel must be unchanged by the rebake, and still black.
+    for (bx, by, before) in &redacted_pixels {
+        assert_eq!(
+            *before,
+            [0, 0, 0, 255],
+            "a pixel at ({bx},{by}) changed but is not the solid-black redaction: \
+             {before:?}"
+        );
+        let after = read_active(&canvas, *bx, *by).expect("active layer pixel");
+        assert_eq!(
+            after, *before,
+            "the rebake ERASED the redaction at ({bx},{by}): before {before:?}, after \
+             {after:?}. That is the stale-base defect the guard prevents."
+        );
+    }
+
+    // The rebake must not disturb anything outside the redaction either. Compare
+    // against the pre-redaction snapshot rather than assuming a background colour
+    // (this canvas is not plain white at the corners — the committed rectangle's
+    // stroke/paint reaches them).
+    let mut outside = 0usize;
+    for y in 0..120 {
+        for x in 0..160 {
+            let idx = (y * 160 + x) as usize;
+            let px = read_active(&canvas, x, y).expect("active layer pixel");
+            if px == before_redact[idx] {
+                continue;
+            }
+            outside += 1;
+            assert_eq!(
+                px, [0, 0, 0, 255],
+                "the rebake changed ({x},{y}) to {px:?}, which is not the redaction \
+                 black: the rebake disturbed pixels outside the edit"
+            );
+        }
+    }
+    assert_eq!(
+        outside,
+        redacted_pixels.len(),
+        "the rebake changed pixels that the redaction did not touch"
+    );
+
+    // ---- 3. paste_png: a DECODED PNG written straight into the layer. ----
+    // Only ENCODING is unavailable from this crate (cairo's `write_to_png` sits behind
+    // a feature `Cargo.toml` does not enable). DECODING is done by gdk-pixbuf's PNG
+    // loader, which is present, so a tiny embedded fixture covers this guard too.
+    assert!(canvas.load_surface(make_surface(160, 120, |_, _| [255, 255, 255, 255])));
+    flush_gtk_events();
+
+    canvas.set_tool(DrawTool::Rectangle);
+    canvas.imp().handle_drag_begin(10., 10.);
+    canvas.imp().handle_drag_update(40., 40., false);
+    canvas.imp().handle_drag_end(40., 40., false);
+    flush_gtk_events();
+    assert!(
+        object_count(&canvas) > 0,
+        "rectangle commit failed; the paste_png guard cannot be exercised"
+    );
+
+    assert!(
+        canvas.paste_png(PNG_FIXTURE_4X4_GREEN).is_ok(),
+        "paste_png must decode the embedded 4x4 PNG fixture"
+    );
+    flush_gtk_events();
+
+    assert_eq!(
+        object_count(&canvas),
+        0,
+        "paste_png must flatten live objects before writing pixels; an object still \
+         present means the guard did not run and a rebake would erase the paste"
+    );
+    assert!(
+        !has_base(&canvas),
+        "paste_png must DROP the base, not just the object list: a retained base still \
+         describes pre-paste pixels, so the next rebake would erase the paste"
+    );
+
+    // Locate the pasted green block before the rebake, so the check is about the
+    // paste's own pixels rather than a guessed origin.
+    let mut green: Vec<(i32, i32, [u8; 4])> = Vec::new();
+    for y in 0..120 {
+        for x in 0..160 {
+            if let Some(px) = read_active(&canvas, x, y)
+                && px[1] > 200
+                && px[0] < 60
+                && px[2] < 60
+            {
+                green.push((x, y, px));
+            }
+        }
+    }
+    assert!(
+        !green.is_empty(),
+        "paste_png wrote nothing: no green pixel found; the paste did not land"
+    );
+
+    assert!(
+        canvas.imp().rebake_layer(0),
+        "the layer must rebake after the paste"
+    );
+    for (gx, gy, before) in &green {
+        let after = read_active(&canvas, *gx, *gy).expect("active layer pixel");
+        assert_eq!(
+            after, *before,
+            "the rebake ERASED the paste_png pixel at ({gx},{gy}): before {before:?}, \
+             after {after:?}. That is the stale-base defect the guard prevents."
+        );
+    }
+
+    // ---- 4. commit_active_callout: a bubble painted straight into the surface. ----
+    // The pre-existing callout test calls this too, but on a layer with NO live
+    // object, so `flatten_for_raster_edit` early-returns on `objects.is_empty()` and
+    // the guard never runs. A live object first is what makes this cover the guard.
+    assert!(canvas.load_surface(make_surface(240, 180, |_, _| [255, 255, 255, 255])));
+    flush_gtk_events();
+    canvas.allocate(240, 180, -1, None);
+
+    canvas.set_tool(DrawTool::Rectangle);
+    canvas.imp().handle_drag_begin(10., 10.);
+    canvas.imp().handle_drag_update(40., 40., false);
+    canvas.imp().handle_drag_end(40., 40., false);
+    flush_gtk_events();
+    assert!(
+        object_count(&canvas) > 0,
+        "rectangle commit failed; the callout guard cannot be exercised"
+    );
+
+    canvas.set_tool(DrawTool::Callout);
+    let callout = CalloutState::new(
+        (70.0, 20.0, 190.0, 80.0),
+        (40.0, 110.0),
+        gdk::RGBA::BLUE,
+        gdk::RGBA::WHITE,
+        3.0,
+    );
+    canvas.set_active_callout(Some(callout));
+    canvas.set_active_callout_caption("Callout!");
+    assert!(
+        canvas.commit_active_callout(),
+        "commit_active_callout must accept a live callout on an editable layer"
+    );
+    flush_gtk_events();
+
+    assert_eq!(
+        object_count(&canvas),
+        0,
+        "commit_active_callout must flatten live objects before painting the bubble; \
+         an object still present means a rebake would erase the bubble"
+    );
+    assert!(
+        !has_base(&canvas),
+        "commit_active_callout must DROP the stale base, or the next rebake replays \
+         pre-bubble pixels and erases the callout"
+    );
+
+    assert!(
+        canvas.imp().rebake_layer(0),
+        "the layer must rebake after the callout"
+    );
+    // The bubble body was blue; after the rebake it must still be there. The exact
+    // pixel is not assumed — a surviving non-white pixel in the bubble's box is the
+    // claim, and the pre-existing callout test already pins the exact colour.
+    let mut bubble = 0usize;
+    for y in 20..80 {
+        for x in 70..190 {
+            if let Some(px) = read_active(&canvas, x, y)
+                && px[3] > 200
+                && px != [255, 255, 255, 255]
+            {
+                bubble += 1;
+            }
+        }
+    }
+    assert!(
+        bubble > 0,
+        "the rebake ERASED the callout bubble: every pixel in its box is blank white. \
+         That is the stale-base defect the guard prevents."
+    );
 
     window.close();
     window.destroy();

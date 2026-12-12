@@ -874,7 +874,19 @@ fn layer_stack_bytes(stack: &LayerStack) -> u64 {
         .map(|l| {
             let w = l.surface.width().max(0) as u64;
             let h = l.surface.height().max(0) as u64;
-            w * h * 4
+            let surface = w * h * 4;
+            // The object base is a real allocation that the snapshot keeps alive via
+            // its `Rc`, so the 512 MB guard must see it. Counting only `surface`
+            // would report about half the footprint of a layer holding objects.
+            let base = l
+                .base
+                .as_ref()
+                .map(|b| {
+                    (b.width().max(0) as u64) * (b.height().max(0) as u64) * 4
+                })
+                .unwrap_or(0);
+            let objects = super::objects::objects_bytes(&l.objects);
+            surface + base + objects
         })
         .sum()
 }
@@ -891,6 +903,28 @@ pub(super) enum UndoAction {
         offset: (i32, i32),
     },
     Transform(UndoTransform),
+    /// Objects were added, moved, restyled or deleted on one layer.
+    ///
+    /// Pushed only AFTER a successful bake, so a failed bake cannot leave an undo
+    /// entry that claims an edit which never reached the surface. The surface is
+    /// re-derivable from `before`/`after`, which is why no pixels are stored.
+    ///
+    /// `base_before` carries the `Rc` base that was live before a flatten, for the
+    /// flatten-for-raster-edit entries where the base is DROPPED (see
+    /// `Layer::flatten_objects`). Restoring the list alone is NOT enough there: with
+    /// no base, the rebake would clear the surface and paint the objects onto
+    /// nothing, losing the photo. It is `None` for ordinary restyle/move entries,
+    /// which never touch the base.
+    ///
+    /// Cloning the `Rc` is a refcount bump, not a pixel copy, and the pixel cost is
+    /// NOT counted here (see `byte_len`) so a shared base is never double-charged
+    /// against `MAX_UNDO_BYTES`.
+    UndoObjects {
+        layer_index: usize,
+        before: Vec<crate::widgets::draw::objects::DrawObject>,
+        after: Vec<crate::widgets::draw::objects::DrawObject>,
+        base_before: Option<std::rc::Rc<cairo::ImageSurface>>,
+    },
     #[allow(dead_code)]
     UndoAdjustments {
         adjustments: Adjustments,
@@ -907,6 +941,19 @@ impl UndoAction {
             UndoAction::UndoLayerStack(stack) => layer_stack_bytes(stack),
             UndoAction::MoveLayer { .. } => 0,
             UndoAction::Transform(tr) => tr.byte_len(),
+            UndoAction::UndoObjects {
+                before, after, ..
+            } => {
+                // Real heap cost, not surface area: an object list holds strings and
+                // structs, and reporting pixels here would over-charge the budget and
+                // evict history for a few hundred bytes of text.
+                //
+                // `base_before` is deliberately NOT charged: its allocation is shared
+                // by every entry that references it via `Rc`, so counting it per entry
+                // would multiply one real allocation by the history depth and evict
+                // legitimate steps.
+                super::objects::objects_bytes(before) + super::objects::objects_bytes(after)
+            }
             UndoAction::UndoAdjustments { pixels, .. } => {
                 pixels.as_ref().map_or(0, TiledUndoSnapshot::byte_len)
             }
@@ -1296,7 +1343,10 @@ fn apply_action_on_stack(
             }
             let (restored, dims_changed) = pixels.restore_into_slot(&mut slot);
             if let Some(temp) = slot.take() {
-                layer.surface = temp;
+                // The snapshot being restored already has any objects BAKED into it, so
+                // the object list must go with the swap: keeping it would make the next
+                // rebake draw those objects a second time on top of themselves.
+                layer.replace_surface(temp);
             }
             if !restored {
                 return Err(Box::new(UndoAction::Pixels {
@@ -1460,7 +1510,70 @@ fn apply_action_on_stack(
                 dirty,
             ))
         }
+        UndoAction::UndoObjects {
+            layer_index,
+            before,
+            after,
+            base_before,
+        } => {
+            let Some(layer) = stack.layers.get_mut(layer_index) else {
+                return Err(Box::new(UndoAction::UndoObjects {
+                    layer_index,
+                    before,
+                    after,
+                    base_before,
+                }));
+            };
+            // Install the wanted list AND the base together: a flatten entry dropped
+            // the base, so restoring the list alone would rebake the objects onto an
+            // empty surface. `base_before` is the exact `Rc` that was live before the
+            // flatten, so `base_before + objects` reproduces the pre-flatten pixels.
+            let wanted = std::mem::replace(&mut layer.objects, before);
+            let wanted_base = std::mem::replace(&mut layer.base, base_before);
+            if !layer.rebake() {
+                // Put both back and report the action unchanged, so the history
+                // stacks keep whatever they had instead of silently losing a step.
+                layer.objects = wanted;
+                layer.base = wanted_base;
+                let _ = layer.rebake();
+                return Err(Box::new(UndoAction::UndoObjects {
+                    layer_index,
+                    before: layer.objects.clone(),
+                    after,
+                    base_before: layer.base.clone(),
+                }));
+            }
+            let dirty = layer_bounds_dirty(layer);
+            Ok((
+                UndoAction::UndoObjects {
+                    layer_index,
+                    before: wanted,
+                    after,
+                    base_before: wanted_base,
+                },
+                false,
+                true,
+                dirty,
+            ))
+        }
     }
+}
+
+/// Canvas-space rectangle covering every object on `layer`, or `None` when the
+/// layer has no objects (so the caller invalidates the whole layer instead).
+fn layer_bounds_dirty(layer: &super::layers::Layer) -> Option<(i32, i32, i32, i32)> {
+    let mut it = layer.objects.iter();
+    let first = it.next()?.bounds();
+    let mut acc = first;
+    for obj in it {
+        let b = obj.bounds();
+        acc = (acc.0.min(b.0), acc.1.min(b.1), acc.2.max(b.2), acc.3.max(b.3));
+    }
+    let x0 = (acc.0.floor() as i32).saturating_add(layer.offset_x).max(0);
+    let y0 = (acc.1.floor() as i32).saturating_add(layer.offset_y).max(0);
+    let x1 = (acc.2.ceil() as i32).saturating_add(layer.offset_x);
+    let y1 = (acc.3.ceil() as i32).saturating_add(layer.offset_y);
+    (x1 > x0 && y1 > y0).then_some((x0, y0, x1 - x0, y1 - y0))
 }
 
 impl UndoPixels {

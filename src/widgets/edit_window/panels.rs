@@ -1533,14 +1533,24 @@ impl LayersPanel {
             } else {
                 String::new()
             };
+            // Objects live on the layer and are individually re-editable, so the row
+            // must show that they are there — otherwise a layer made only of shapes
+            // looks like an empty one and the user has no way to know it holds
+            // something they can still select.
+            let object_suffix = if summary.object_count > 0 {
+                format!(" · {}", summary.object_count)
+            } else {
+                String::new()
+            };
             let meta_lbl = gtk::Label::builder()
                 .label(format!(
-                    "{}×{} • {} • {:.0}%{}",
+                    "{}×{} • {} • {:.0}%{}{}",
                     summary.width,
                     summary.height,
                     summary.blend_mode.label(),
                     summary.opacity * 100.0,
-                    pos_suffix
+                    pos_suffix,
+                    object_suffix
                 ))
                 .xalign(0.0)
                 .ellipsize(gtk::pango::EllipsizeMode::End)

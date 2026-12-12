@@ -330,6 +330,8 @@ pub struct LayerSummary {
     pub height: i32,
     pub offset_x: i32,
     pub offset_y: i32,
+    /// How many re-editable objects live on this layer, for the layer row.
+    pub object_count: usize,
 }
 
 /// Single raster layer in the canvas stack.
@@ -343,10 +345,71 @@ pub struct Layer {
     pub blend_mode: BlendMode,
     pub offset_x: i32,
     pub offset_y: i32,
+    /// Re-editable content drawn on top of [`Layer::base`].
+    ///
+    /// The surface is still the source of truth — every mutation rebakes
+    /// immediately — so this is an EDIT model, not a render model. Geometry inside
+    /// each object is layer-local, which is what lets a layer move change only
+    /// `offset_x`/`offset_y`.
+    pub objects: Vec<super::objects::DrawObject>,
+    /// Pixels underneath the objects, so a rebake can start from a clean plate.
+    ///
+    /// `None` whenever `objects` is empty **and** no undo entry could restore
+    /// objects. A flatten that undo can still revert keeps the base, so restoring the
+    /// object list can rebake perfectly. Shared by `Rc` on purpose: `clone_layer`
+    /// runs for EVERY undo stack snapshot and `MAX_UNDO_STEPS` is 50, so a deep
+    /// copy here would blow the 512 MB budget by an order of magnitude. Cloning the
+    /// `Rc` is a refcount bump and zero bytes.
+    pub base: Option<std::rc::Rc<cairo::ImageSurface>>,
 }
 
 impl Layer {
+    /// Install a different surface, flattening any live objects into it first.
+    ///
+    /// This is the CHOKE POINT for every path that swaps a layer's pixels: resize
+    /// ticks, rotations, crops, and the undo swap-back. Enumerating those call
+    /// sites by hand is exactly the kind of list that goes stale (the reviewer
+    /// already found one such list incomplete), so they all route here instead.
+    ///
+    /// The objects are baked into the OLD surface before it is dropped, so nothing
+    /// is lost. `debug_assert!` then catches any path that somehow still holds
+    /// objects, because geometry that survived a surface swap would be silently
+    /// sheared onto different pixels.
+    pub fn replace_surface(&mut self, new: cairo::ImageSurface) {
+        // Eager rebaking means the old surface already holds base + objects, so
+        // dropping the edit model is the flatten. No allocation, no new pixels.
+        self.flatten_objects();
+        debug_assert!(
+            self.objects.is_empty(),
+            "replace_surface left objects behind; their geometry would be sheared"
+        );
+        self.surface = new;
+    }
+
+    /// Test-only constructor: an empty layer of the given size.
+    #[cfg(test)]
+    pub fn for_test(width: i32, height: i32) -> Self {
+        let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, width.max(1), height.max(1))
+            .expect("allocate test surface");
+        Self {
+            id: 1,
+            name: "Test".into(),
+            surface,
+            visible: true,
+            locked: false,
+            opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+            offset_x: 0,
+            offset_y: 0,
+            objects: Vec::new(),
+            base: None,
+        }
+    }
+
     /// Deep-copy this layer including its Cairo image surface.
+    ///
+    /// `objects` is cloned by value and `base` by `Rc` refcount bump: the base is
+    /// never deep-copied, because this runs for every undo snapshot.
     pub fn clone_layer(&mut self) -> Option<Self> {
         let surface = clone_surface(&mut self.surface)?;
         Some(Self {
@@ -359,6 +422,8 @@ impl Layer {
             blend_mode: self.blend_mode,
             offset_x: self.offset_x,
             offset_y: self.offset_y,
+            objects: self.objects.clone(),
+            base: self.base.clone(),
         })
     }
 }
@@ -388,6 +453,8 @@ impl LayerStack {
                 blend_mode: BlendMode::Normal,
                 offset_x: 0,
                 offset_y: 0,
+                objects: Vec::new(),
+                base: None,
             }],
             active_index: 0,
             next_id: 2,
@@ -801,6 +868,8 @@ impl LayerStack {
                 blend_mode: BlendMode::Normal,
                 offset_x: 0,
                 offset_y: 0,
+                objects: Vec::new(),
+                base: None,
             },
         );
         self.active_index = insert_idx;
@@ -947,6 +1016,12 @@ impl LayerStack {
             }
         }
 
+        // Merging composites two SURFACES, and eager rebaking means both surfaces
+        // already hold their own objects. Drop the edit model on both sides so the
+        // merged layer cannot keep object geometry that describes only one of them.
+        self.layers[index - 1].flatten_objects();
+        self.layers[index].flatten_objects();
+
         self.layers.remove(index);
         if self.active_index >= index && self.active_index > 0 {
             self.active_index -= 1;
@@ -976,6 +1051,8 @@ impl LayerStack {
             blend_mode: BlendMode::Normal,
             offset_x: 0,
             offset_y: 0,
+            objects: Vec::new(),
+            base: None,
         }];
         self.active_index = 0;
         true
@@ -1058,6 +1135,7 @@ impl LayerStack {
                 height: layer.surface.height(),
                 offset_x: layer.offset_x,
                 offset_y: layer.offset_y,
+                object_count: layer.objects.len(),
             })
             .collect()
     }
@@ -1086,6 +1164,8 @@ impl LayerStack {
                 blend_mode: BlendMode::Normal,
                 offset_x,
                 offset_y,
+                objects: Vec::new(),
+                base: None,
             },
         );
         self.active_index = insert_idx;

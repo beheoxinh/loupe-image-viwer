@@ -520,7 +520,11 @@ pub(super) fn crop_layer_stack(
     }
 
     for (layer, surf) in stack.layers.iter_mut().zip(new_surfaces) {
-        layer.surface = surf;
+        // Route through the choke point: it bakes live objects into the OLD surface
+        // before the swap. A crop also zeroes the offsets below, so objects keeping
+        // pre-crop layer-local coordinates would be sheared onto the wrong pixels by
+        // the next rebake.
+        layer.replace_surface(surf);
         layer.offset_x = 0;
         layer.offset_y = 0;
     }
@@ -575,20 +579,46 @@ pub(super) fn rotate_surface_90(
     Some(dst)
 }
 
-pub(super) fn flip_surface_horizontal(surface: &mut cairo::ImageSurface) -> bool {
+/// The bytes in one pixel row, when this surface can be flipped in place.
+///
+/// `None` means the flip must not be attempted. Both flips are pure in-place row
+/// swaps: they allocate nothing and touch nothing outside the surface's own buffer,
+/// so the checks here are the COMPLETE set of ways either one can fail. That is what
+/// makes this usable as a probe: once it returns `Some`, the swap that follows cannot
+/// fail. `flip_layer_stack_*` relies on exactly that to be atomic (see below).
+///
+/// Every check is repeated from the original in-body checks, including the stride
+/// one, which the vertical flip did not have: a surface with fewer bytes per row than
+/// `width * 4` (an `A8` mask, for instance) made the vertical swap index past the end
+/// of the buffer and panic. Probing through one shared helper is what keeps the probe
+/// and the swap from drifting apart.
+fn flip_surface_viable_row_bytes(surface: &mut cairo::ImageSurface) -> Option<usize> {
     surface.flush();
     let w = surface.width();
     let h = surface.height();
     if w <= 0 || h <= 0 {
-        return false;
+        return None;
     }
     let stride = surface.stride().max(0) as usize;
-    let Some(row_bytes) = (w as usize).checked_mul(4) else {
+    let row_bytes = (w as usize).checked_mul(4)?;
+    if stride < row_bytes {
+        return None;
+    }
+    // `data()` needs `&mut`; the guard ends with this statement and the flip below
+    // re-acquires it. Only its availability is being tested here.
+    if surface.data().is_err() {
+        return None;
+    }
+    Some(row_bytes)
+}
+
+pub(super) fn flip_surface_horizontal(surface: &mut cairo::ImageSurface) -> bool {
+    let Some(row_bytes) = flip_surface_viable_row_bytes(surface) else {
         return false;
     };
-    if stride < row_bytes {
-        return false;
-    }
+    let w = surface.width();
+    let h = surface.height();
+    let stride = surface.stride().max(0) as usize;
     let Ok(mut data) = surface.data() else {
         return false;
     };
@@ -606,16 +636,11 @@ pub(super) fn flip_surface_horizontal(surface: &mut cairo::ImageSurface) -> bool
 }
 
 pub(super) fn flip_surface_vertical(surface: &mut cairo::ImageSurface) -> bool {
-    surface.flush();
-    let w = surface.width();
-    let h = surface.height();
-    if w <= 0 || h <= 0 {
-        return false;
-    }
-    let stride = surface.stride().max(0) as usize;
-    let Some(row_bytes) = (w as usize).checked_mul(4) else {
+    let Some(row_bytes) = flip_surface_viable_row_bytes(surface) else {
         return false;
     };
+    let h = surface.height();
+    let stride = surface.stride().max(0) as usize;
     let Ok(mut data) = surface.data() else {
         return false;
     };
@@ -652,7 +677,9 @@ pub(super) fn rotate_layer_stack_90(stack: &mut LayerStack, clockwise: bool) -> 
         rotated.push((surf, new_ox, new_oy));
     }
     for (layer, (surf, new_ox, new_oy)) in stack.layers.iter_mut().zip(rotated) {
-        layer.surface = surf;
+        // Same choke point as crop: bake objects into the pre-rotation surface first,
+        // or their unrotated layer-local geometry lands on rotated pixels.
+        layer.replace_surface(surf);
         layer.offset_x = new_ox;
         layer.offset_y = new_oy;
     }
@@ -662,26 +689,75 @@ pub(super) fn rotate_layer_stack_90(stack: &mut LayerStack, clockwise: bool) -> 
 }
 
 /// Flip every layer in `stack` horizontally.
+///
+/// ATOMIC: nothing is mutated unless every layer can be flipped. The probe in
+/// `flip_surface_viable_row_bytes` runs over all layers FIRST, so a stack with even one
+/// unflippable surface is refused with its objects and bases completely intact.
+///
+/// That order is a correctness requirement, not tidiness. The flatten below is
+/// destructive — eager rebaking means dropping the object list *is* the bake, so the
+/// objects stop being re-editable and the base `Rc` is released. If a later layer then
+/// failed the flip, callers (`flip_horizontal` draw.rs:3771, and the undo path at
+/// history.rs:1415) return `false` BEFORE pushing an undo entry, so the damage would be
+/// recorded nowhere and no Ctrl+Z could recover it. Crop and rotate were already atomic
+/// because they build every new surface before mutating any layer; this probe is what
+/// gives the flips the same property.
+///
+/// `ImageSurface::new` is not called anywhere in the flip path, so the probe cannot be
+/// invalidated by allocation failure between the two passes.
 pub(super) fn flip_layer_stack_horizontal(stack: &mut LayerStack) -> bool {
     let cw = stack.width;
+    // FIRST PASS — mutate nothing.
     for layer in &mut stack.layers {
-        let lw = layer.surface.width();
-        if !flip_surface_horizontal(&mut layer.surface) {
+        if flip_surface_viable_row_bytes(&mut layer.surface).is_none() {
             return false;
         }
+    }
+    // SECOND PASS — the flip can no longer fail, so the flatten is safe to commit.
+    for layer in &mut stack.layers {
+        let lw = layer.surface.width();
+        // CHOICE: flatten first, then flip IN PLACE — not clone-then-replace_surface.
+        // A flip has the same surface dimensions, so it can be done in place, and
+        // eager rebaking means the surface already holds base + objects: dropping the
+        // object model IS the bake, exactly what `replace_surface` would do before
+        // assigning. Assigning a clone would be a no-op anyway, because
+        // `ImageSurface::clone` only bumps a refcount — the flip would still land on
+        // the one shared allocation. Order matters: without the flatten, the objects
+        // keep pre-flip layer-local geometry and the next rebake shears them.
+        layer.flatten_objects();
+        // The flip itself is NOT inside the assert: `debug_assert!` compiles out in a
+        // release build, so wrapping the call would delete the flip from release. The
+        // probe above runs the identical checks and nothing between the two allocates,
+        // so this cannot fail — the assert only documents that for a later reader.
+        let flipped = flip_surface_horizontal(&mut layer.surface);
+        debug_assert!(flipped, "probed as viable, so the horizontal swap cannot fail");
         layer.offset_x = cw - (layer.offset_x + lw);
     }
     true
 }
 
 /// Flip every layer in `stack` vertically.
+///
+/// ATOMIC, for the same reason as the horizontal version above: probe every layer
+/// before flattening anything, so a failed flip cannot destroy objects with no undo
+/// entry recording it.
 pub(super) fn flip_layer_stack_vertical(stack: &mut LayerStack) -> bool {
     let ch = stack.height;
+    // FIRST PASS — mutate nothing.
     for layer in &mut stack.layers {
-        let lh = layer.surface.height();
-        if !flip_surface_vertical(&mut layer.surface) {
+        if flip_surface_viable_row_bytes(&mut layer.surface).is_none() {
             return false;
         }
+    }
+    // SECOND PASS — safe to flatten and flip.
+    for layer in &mut stack.layers {
+        let lh = layer.surface.height();
+        // CHOICE: flatten first, then flip in place — see the horizontal version above.
+        layer.flatten_objects();
+        // See the horizontal version: the call stays outside the assert so it survives
+        // a release build, where `debug_assert!` is compiled out entirely.
+        let flipped = flip_surface_vertical(&mut layer.surface);
+        debug_assert!(flipped, "probed as viable, so the vertical swap cannot fail");
         layer.offset_y = ch - (layer.offset_y + lh);
     }
     true
@@ -2270,5 +2346,238 @@ mod tests {
         };
         let collage = render_collage(&[Some(p1), Some(p2), None, None], &cfg, 600, 400).unwrap();
         assert_eq!((collage.width(), collage.height()), (600, 400));
+    }
+
+    /// Build a stack of `w`x`h` with one re-editable shape object on the active
+    /// layer, the way `commit_shape` would leave it.
+    fn stack_with_object(w: i32, h: i32) -> LayerStack {
+        let mut stack = LayerStack::from_surface(make_solid_surface(w, h, 255, 255, 255, 255), "Base");
+        let layer = stack.active_layer_mut().expect("active layer");
+        assert!(layer.ensure_base());
+        layer.objects.push(crate::widgets::draw::objects::DrawObject::Shape {
+            tool: crate::widgets::draw::tools::DrawTool::Rectangle,
+            start: (4., 4.),
+            end: (40., 40.),
+            width: 2.0,
+            stroke_color: [1., 0., 0., 1.],
+            fill_color: [0., 0., 0., 0.],
+            stroke_style: crate::widgets::draw::tools::StrokeStyle::Solid,
+            fill_mode: crate::widgets::draw::tools::FillMode::StrokeOnly,
+            clip: None,
+        });
+        assert!(layer.rebake());
+        assert_eq!(layer.objects.len(), 1);
+        stack
+    }
+
+    /// **U2 regression — crop must not leave objects with stale geometry.**
+    ///
+    /// Before the fix `crop_layer_stack` rewrote each surface and zeroed the offsets
+    /// while the object list survived, so the next rebake painted objects using
+    /// PRE-crop layer-local coordinates onto post-crop pixels — sheared content. The
+    /// assertion is that no object survives at all: eager rebaking already baked it
+    /// into the surface, so the pixels keep the object and only editability is lost.
+    #[test]
+    fn unit_u2_crop_leaves_no_object_behind() {
+        let mut stack = stack_with_object(64, 64);
+        // The object is painted into the pixels before the crop, so it is not lost.
+        let before = {
+            let l = stack.active_layer_mut().unwrap();
+            l.surface.flush();
+            let stride = l.surface.stride() as usize;
+            let data = l.surface.data().unwrap();
+            let off = 4 * stride + 4 * 4;
+            [data[off], data[off + 1], data[off + 2], data[off + 3]]
+        };
+        assert!(before[2] > 200, "sanity: object not baked: {before:?}");
+
+        assert!(crop_layer_stack(&mut stack, (0., 0., 48., 48.)));
+
+        let layer = stack.active_layer_mut().unwrap();
+        assert!(
+            layer.objects.is_empty(),
+            "crop left {} object(s) with pre-crop geometry",
+            layer.objects.len()
+        );
+        assert!(layer.base.is_none(), "crop left a stale base behind");
+        // And the object's pixels survived the crop (eager rebake = baked).
+        layer.surface.flush();
+        let stride = layer.surface.stride() as usize;
+        let data = layer.surface.data().unwrap();
+        let off = 4 * stride + 4 * 4;
+        let after = [data[off], data[off + 1], data[off + 2], data[off + 3]];
+        assert!(after[2] > 200, "crop discarded the object's pixels: {after:?}");
+    }
+
+    /// **U2 regression — rotate must not leave objects with stale geometry.**
+    #[test]
+    fn unit_u2_rotate_leaves_no_object_behind() {
+        let mut stack = stack_with_object(64, 48);
+        assert!(rotate_layer_stack_90(&mut stack, true));
+        let layer = stack.active_layer_mut().unwrap();
+        assert!(
+            layer.objects.is_empty(),
+            "rotate left {} object(s) with pre-rotation geometry",
+            layer.objects.len()
+        );
+        assert!(layer.base.is_none(), "rotate left a stale base behind");
+        assert_eq!((stack.width, stack.height), (48, 64));
+    }
+
+    /// **U2 regression — both flips must not leave objects behind.**
+    #[test]
+    fn unit_u2_flips_leave_no_object_behind() {
+        let mut stack = stack_with_object(64, 48);
+        assert!(flip_layer_stack_horizontal(&mut stack));
+        {
+            let layer = stack.active_layer_mut().unwrap();
+            assert!(
+                layer.objects.is_empty(),
+                "horizontal flip left objects behind"
+            );
+            assert!(layer.base.is_none());
+        }
+
+        let mut stack = stack_with_object(64, 48);
+        assert!(flip_layer_stack_vertical(&mut stack));
+        let layer = stack.active_layer_mut().unwrap();
+        assert!(
+            layer.objects.is_empty(),
+            "vertical flip left objects behind"
+        );
+        assert!(layer.base.is_none());
+    }
+
+    /// Every pixel of a layer's surface, row by row, as one flat buffer.
+    ///
+    /// Comparison-only helper: an exact `assert_eq!` on the whole layer is what makes
+    /// "this flip did not happen" a claim about pixels rather than just about flags.
+    fn all_pixels(layer: &mut crate::widgets::draw::layers::Layer) -> Vec<u8> {
+        layer.surface.flush();
+        let stride = layer.surface.stride().max(0) as usize;
+        let row_bytes = layer.surface.width().max(0) as usize * 4;
+        let height = layer.surface.height().max(0) as usize;
+        let data = layer
+            .surface
+            .data()
+            .expect("the flip tests only read ARgb32 surfaces");
+        let mut out = Vec::with_capacity(row_bytes * height);
+        for y in 0..height {
+            let start = y * stride;
+            out.extend_from_slice(&data[start..start + row_bytes]);
+        }
+        out
+    }
+
+    /// **N1 regression — a flip that cannot succeed must not flatten anything.**
+    ///
+    /// The flips were destructive before they were known to be possible: eager rebaking
+    /// means `flatten_objects()` *is* the bake, so it drops the object list and the base
+    /// `Rc` BEFORE the pixel swap runs. When the swap then failed, both callers
+    /// (`flip_horizontal` draw.rs:3771 and the undo path at history.rs:1415) returned
+    /// `false` BEFORE pushing an undo entry — so the destroyed objects were recorded
+    /// nowhere and no Ctrl+Z could bring them back. Crop and rotate never had this hole
+    /// because they build every new surface before mutating any layer.
+    ///
+    /// The unflippable surface here is an `A8` mask: its stride is `width` bytes where a
+    /// flip needs `width * 4`, so the probe refuses it. The object-bearing layer is
+    /// placed FIRST, which is what makes this pin the regression: a non-atomic
+    /// implementation would flatten layer 0 and only then fail on layer 1.
+    ///
+    /// The assertions cover objects, base, offsets, canvas size AND every pixel, so the
+    /// test fails on any partial mutation rather than only on the returned flag.
+    #[test]
+    fn unit_n1_a_failed_flip_leaves_objects_and_base_intact() {
+        for horizontal in [true, false] {
+            let mut stack = stack_with_object(64, 48);
+            // Deliberately AFTER the object-bearing layer.
+            let mask = cairo::ImageSurface::create(cairo::Format::A8, 64, 48).unwrap();
+            let mut mask_layer = LayerStack::from_surface(mask, "Mask").layers.pop().unwrap();
+            mask_layer.offset_y = 7;
+            stack.layers.push(mask_layer);
+
+            let pixels_before = all_pixels(stack.active_layer_mut().unwrap());
+
+            let flipped = if horizontal {
+                flip_layer_stack_horizontal(&mut stack)
+            } else {
+                flip_layer_stack_vertical(&mut stack)
+            };
+            assert!(
+                !flipped,
+                "a stack holding an A8 layer must refuse the flip (horizontal={horizontal})"
+            );
+
+            for (i, layer) in stack.layers.iter().enumerate() {
+                let expect_object = usize::from(i == 0);
+                assert_eq!(
+                    layer.objects.len(),
+                    expect_object,
+                    "layer {i} lost its objects to a flip that never happened \
+                     (horizontal={horizontal})"
+                );
+                assert_eq!(
+                    layer.base.is_some(),
+                    i == 0,
+                    "layer {i} lost its base to a flip that never happened \
+                     (horizontal={horizontal})"
+                );
+            }
+
+            let layer = stack.layers.first().unwrap();
+            assert_eq!(
+                (layer.offset_x, layer.offset_y),
+                (0, 0),
+                "the refused flip moved the objects' layer (horizontal={horizontal})"
+            );
+            assert_eq!(
+                stack.layers[1].offset_y, 7,
+                "the refused flip moved the second layer (horizontal={horizontal})"
+            );
+            assert_eq!(
+                (stack.width, stack.height),
+                (64, 48),
+                "the refused flip changed the canvas size (horizontal={horizontal})"
+            );
+            assert_eq!(
+                all_pixels(stack.active_layer_mut().unwrap()),
+                pixels_before,
+                "the refused flip rewrote pixels (horizontal={horizontal})"
+            );
+        }
+    }
+
+    /// The inverse guard for the test above, so it cannot pass vacuously: an `A8` layer
+    /// really is refused by the probe, while the very same stack without it flips fine.
+    /// Without this, a probe that returned `None` for EVERY surface would make
+    /// `unit_n1_*` green while breaking the flips outright.
+    #[test]
+    fn unit_n1_the_probe_rejects_a8_but_accepts_argb32() {
+        let mut a8 = cairo::ImageSurface::create(cairo::Format::A8, 8, 8).unwrap();
+        assert!(
+            flip_surface_viable_row_bytes(&mut a8).is_none(),
+            "an A8 surface must be refused: its stride cannot hold a 4-byte pixel row"
+        );
+        let mut argb = make_solid_surface(8, 8, 255, 255, 255, 255);
+        assert_eq!(
+            flip_surface_viable_row_bytes(&mut argb),
+            Some(32),
+            "an 8px ARgb32 surface must be viable with a 32-byte row"
+        );
+        // And the same stack that was refused above does flip once no A8 layer is present.
+        let mut stack = stack_with_object(64, 48);
+        assert!(flip_layer_stack_horizontal(&mut stack));
+    }
+
+    /// The inverse, so the three tests above cannot pass vacuously: a stack WITHOUT
+    /// objects keeps none either, and the assertions would still be trivially true.
+    /// What makes them meaningful is that the fixture DID have one — pinned here so a
+    /// refactor that silently stops creating the object is caught.
+    #[test]
+    fn unit_u2_fixture_really_has_an_object() {
+        let stack = stack_with_object(64, 48);
+        let layer = stack.layers.first().expect("layer");
+        assert_eq!(layer.objects.len(), 1, "the U2 fixture lost its object");
+        assert!(layer.base.is_some(), "the U2 fixture lost its base");
     }
 }

@@ -755,6 +755,7 @@ fn live_draw_canvas_text_apply_and_all_tools_no_crash() {
     run_stroke_object_is_layer_local_check();
     run_highlight_click_alpha_check();
     run_stroke_object_resize_check();
+    run_stroke_self_overlap_does_not_darken_check();
     run_undo_redo_around_raster_edit_keeps_photo_check();
 }
 
@@ -4869,6 +4870,59 @@ fn object_width(canvas: &LpDrawCanvas, idx: usize) -> f64 {
     x1 - x0
 }
 
+/// PROVE the fixture did what its caller asked: the committed object's RAW box must equal
+/// the requested `rect`.
+///
+/// WHY THIS EXISTS. `commit_rect_object` and `canvas_with_rectangle_object` both used to
+/// pass ABSOLUTE widget coordinates to `handle_drag_update`/`_end`, which take a
+/// PRESS-RELATIVE OFFSET. A caller asking for `(60,60,160,140)` therefore got a 200x160
+/// box starting at 60 — TWICE the requested size — and not one test failed, because no
+/// assertion in the file pinned the committed rectangle's size. Three rounds of review
+/// went by with every z-order, resize and undo test silently operating on the wrong
+/// geometry. Fixing the call sites does not stop a fifth bug of this class; making the
+/// helper PROVE it delivered what was asked does, for every present and future caller.
+///
+/// RAW, NOT PADDED. `bounds()` adds `shape_margin` (= width/2 + 2) on every side as a
+/// display affordance, so it can never equal the requested rect. `raw_bounds()` is the
+/// unpadded `min`/`max` of the drag endpoints, which is exactly what the caller
+/// requested. This is the same padded-vs-raw trap that produced a spurious 0.24px
+/// "left edge moved" failure earlier in this task.
+///
+/// TOLERANCE. Not a blanket 0.5px: that is 2x the size error this guard exists to catch.
+/// The endpoints travel widget -> image through `clamped_image_point`, which divides by
+/// `fit()`'s scale and adds the offset, then `commit_shape` subtracts the layer offset.
+/// Round-tripping `x` through that is a few ulps of `f64`, so 1e-9 is generous for
+/// arithmetic and still ~5e8 times smaller than a 1px geometry error. Nothing on this
+/// path rounds or clamps for a rect that lies inside the image, which every caller of
+/// these helpers does.
+fn assert_committed_rect_matches(canvas: &LpDrawCanvas, rect: (f64, f64, f64, f64)) {
+    let object = last_object(canvas);
+    let (rx0, ry0, rx1, ry1) = object.raw_bounds();
+    // Normalise the request the same way the drag does, so a caller may pass the corners
+    // in either order without this guard inventing a failure.
+    let (ex0, ex1) = (rect.0.min(rect.2), rect.0.max(rect.2));
+    let (ey0, ey1) = (rect.1.min(rect.3), rect.1.max(rect.3));
+    const TOL: f64 = 1e-9;
+    for (label, got, want) in [
+        ("x0", rx0, ex0),
+        ("y0", ry0, ey0),
+        ("x1", rx1, ex1),
+        ("y1", ry1, ey1),
+    ] {
+        assert!(
+            (got - want).abs() < TOL,
+            "THE FIXTURE DID NOT COMMIT THE RECT ITS CALLER ASKED FOR: raw {label} is \
+             {got}, expected {want} (off by {:.3}px, tolerance {TOL}). Requested {rect:?}, \
+             committed raw box ({rx0}, {ry0}, {rx1}, {ry1}). This is almost always \
+             `handle_drag_update`/`_end` being handed an ABSOLUTE position instead of a \
+             press-relative OFFSET — they compute `start_widget + offset`, so absolute \
+             input roughly DOUBLES the rectangle. Every assertion downstream would then \
+             be testing the wrong geometry.",
+            (got - want).abs()
+        );
+    }
+}
+
 /// A canvas on `window` whose active layer holds ONE rectangle object covering
 /// `rect` in image coordinates.
 fn canvas_with_rectangle_object(
@@ -4912,6 +4966,9 @@ fn canvas_with_rectangle_object(
         1,
         "the drag must commit exactly one re-editable object for this test to operate on"
     );
+    // SELF-CHECK: the object must actually cover `rect`. See
+    // `assert_committed_rect_matches` for why this is not optional.
+    assert_committed_rect_matches(&canvas, rect);
     canvas
 }
 
@@ -4922,7 +4979,11 @@ fn select_object_at(canvas: &LpDrawCanvas, image_pt: (f64, f64)) {
     let wy = oy + image_pt.1 * scale;
     canvas.set_tool(DrawTool::Select);
     canvas.imp().handle_drag_begin(wx, wy);
-    canvas.imp().handle_drag_end(wx, wy, false);
+    // A CLICK has no movement, so its release offset is genuinely zero. Passing `wx, wy`
+    // here "worked" only because this branch never reads the offset — it is the same
+    // absolute-vs-offset confusion that produced four real fixture bugs, so every call
+    // site is made uniformly press-relative rather than relying on that coincidence.
+    canvas.imp().handle_drag_end(0.0, 0.0, false);
     flush_gtk_events();
     // Same synthetic-gesture gap as `drag_stroke`: the Select drag-arm can leave
     // `suppress_click` armed, and any click made by the caller afterwards would be
@@ -5021,13 +5082,23 @@ fn run_object_resize_linearity_check() {
     // That artifact is GONE: `objects::raw_resize_boxes` (objects.rs:500) now computes
     // the from/to boxes from the object's RAW geometry, so the margin is never inside
     // the remap and cannot be rescaled. A correct implementation is therefore exactly
-    // `original + cumulative`. MEASURED on this fixture: the padded width is 208 (a
-    // 200px requested rect plus 4px of margin per edge, at fit() scale 1), and the
-    // three ticks produce 218 / 228 / 238 — exact, no residual. The tolerance below is
-    // a floating-point epsilon, not a fudge factor.
+    // `original + cumulative`.
     //
-    // For scale, the defect this pins was measured at 4.1px off at dx=10 and 55.6px off
-    // at dx=30, so exact equality is nowhere near the noise floor of the failure mode.
+    // Stated as a PROPERTY rather than as fixtures and numbers, deliberately. The widths
+    // below are read from `object_bounds()`, which is the PADDED box, and padding is
+    // `2 * shape_margin` — a CONSTANT for a shape whose width does not change during the
+    // drag. So `padded = raw + 2 * margin`, and since the raw width grows by exactly the
+    // cumulative delta, so does the padded width. That is why the assertion can subtract
+    // the ORIGINAL padded width and compare to `cumulative` without knowing either the
+    // margin or the fixture size. An earlier version of this comment quoted
+    // "208 -> 218/228/238" as MEASURED; those were the DOUBLED-geometry numbers from
+    // before the fixture was fixed to request a 100px rect, and they are gone rather than
+    // replaced with re-derived digits — quoting an unmeasured value as measured is the
+    // defect this task exists to remove.
+    //
+    // The tolerance below is a floating-point epsilon, not a fudge factor. For scale, the
+    // defect this pins was measured at 4.1px off at dx=10 and 55.6px off at dx=30, so
+    // exact equality is nowhere near the noise floor of the failure mode.
     const LINEARITY_TOLERANCE: f64 = 1e-9;
 
     // Three ticks of a FIXED CUMULATIVE offset, which is what a real drag reports.
@@ -5104,6 +5175,47 @@ fn canvas_with_objects(window: &gtk::Window, count: usize) -> LpDrawCanvas {
         count,
         "the fixture must commit exactly {count} objects to make z-order assertions \
          meaningful"
+    );
+
+    // DISJOINTNESS GUARD — this is what makes the objects separate rather than a pile,
+    // and it is the assertion that FAILS against the doubled geometry.
+    //
+    // The gap between object 1's right edge (raw 280) and object 2's left edge (raw 360)
+    // is only empty BECAUSE the rects are the size they were asked for. With the old
+    // absolute-coordinate bug the first rect spanned [200, 480] and swallowed (300, 80),
+    // so a click there selected an object instead of hitting nothing.
+    //
+    // The numbers are checked against the product source, not asserted from arithmetic:
+    // `hit_test` (objects.rs:389) uses the PADDED `bounds()`, padded by
+    // `shape_margin` = width/2 + 2 = 4 for the default width 4, plus `slack` = 4.0/scale
+    // = 4 at scale 1 (draw.rs:5098). So rect 2 reaches 280 + 4 + 4 = 288 at most, and
+    // rect 3 starts at 360 - 4 - 4 = 352. The probe at 300 sits 12px clear of both —
+    // inside the gap, not on its boundary.
+    //
+    // A (400, 80) probe was proposed instead and REJECTED: it lands inside rect 3 both
+    // before and after the fix (pre-fix [360,480], post-fix [360,440]), so it reports the
+    // same index either way and discriminates nothing. Only the gaps discriminate.
+    let gap_probe = (300.0, 80.0);
+    {
+        let (scale, ox, oy) = canvas.imp().fit().expect("canvas must be fitted");
+        let wx = ox + gap_probe.0 * scale;
+        let wy = oy + gap_probe.1 * scale;
+        canvas.set_tool(DrawTool::Select);
+        canvas.imp().handle_drag_begin(wx, wy);
+        canvas
+            .imp()
+            .handle_drag_end(0.0, 0.0, false);
+        flush_gtk_events();
+        release_gesture(&canvas);
+    }
+    assert_eq!(
+        canvas.imp().active_object.get(),
+        None,
+        "a click in the GAP between objects at {gap_probe:?} must select NOTHING. If an \
+         object was selected, the rectangles are wider than their callers requested and \
+         the 'non-overlapping' fixtures have merged into one pile — every z-order \
+         assertion built on them would be meaningless. (The four fixture bugs fixed in \
+         ebc37ea all had this shape.)"
     );
     canvas
 }
@@ -5198,8 +5310,10 @@ fn run_object_resize_no_move_no_undo_check() {
          no-move path"
     );
 
-    // Release at the SAME position: no tick at all, which is the no-move gesture.
-    canvas.imp().handle_drag_end(grab_wx, grab_wy, false);
+    // Release with a ZERO offset: nothing moved. (This branch does not read the offset,
+    // but every synthetic gesture in this file is now uniformly press-relative so the
+    // convention cannot be misread again.)
+    canvas.imp().handle_drag_end(0.0, 0.0, false);
     flush_gtk_events();
 
     assert_eq!(
@@ -5357,7 +5471,7 @@ fn run_marquee_handle_beats_object_handle_check() {
          click missed every handle and this test proves nothing"
     );
 
-    canvas.imp().handle_drag_end(wx, wy, false);
+    canvas.imp().handle_drag_end(0.0, 0.0, false);
     flush_gtk_events();
 
     window.close();
@@ -5426,6 +5540,9 @@ fn commit_rect_object(canvas: &LpDrawCanvas, rect: (f64, f64, f64, f64)) {
     canvas.imp().handle_drag_update(ex - sx, ey - sy, false);
     canvas.imp().handle_drag_end(ex - sx, ey - sy, false);
     flush_gtk_events();
+    // SELF-CHECK: the object must actually cover `rect`. See
+    // `assert_committed_rect_matches` for why this is not optional.
+    assert_committed_rect_matches(canvas, rect);
     // `handle_drag_end` arms `suppress_click` on its commit branch (draw.rs:8180), not
     // inside `commit_shape` — so this helper leaves the flag set even though the shape
     // commit itself never touches it. Without the clear, any click a caller makes after
@@ -5654,6 +5771,18 @@ fn run_undo_flatten_restores_objects_and_base_check() {
         !layer_has_base(&canvas),
         "the flatten must have dropped the base, otherwise there is nothing for the \
          flatten undo to restore and this test proves nothing"
+    );
+    // GUARD: the redaction rect is image (300,220)-(360,280), far from the probe at
+    // (450,330). Pin that, so a later fixture drift that moves the redaction over the
+    // probe fails HERE with a clear message instead of corrupting the photo assertion
+    // further down (which is exactly how an absolute-vs-offset coordinate bug once
+    // presented as a phantom "the product erased the photo" finding).
+    let after_redact = read_layer_px(&canvas, probe.0, probe.1);
+    assert_eq!(
+        after_redact, photo_pixel,
+        "THE REDACT ERASED THE PHOTO at {probe:?}: expected {photo_pixel:?}, got \
+         {after_redact:?}. The probe is outside the redaction rect, so only the photo \
+         can be there."
     );
 
     // Undo until the re-editable object list comes back. The first undo pops the
@@ -6588,6 +6717,244 @@ fn run_undo_redo_around_raster_edit_keeps_photo_check() {
         layer_object_count(&canvas),
         1,
         "redoing everything must restore rect2 on the flattened layer: exactly one object"
+    );
+
+    window.close();
+    window.destroy();
+    flush_gtk_events();
+}
+
+/// A canvas on `window` whose active layer is a FLAT fill of `color`.
+///
+/// The flat fill matters for the translucent-stroke test: a composite at effective alpha
+/// `a` over base `c` is `(1-a)*c`, so with a NON-uniform base a once-covered pixel at one
+/// coordinate legitimately differs from a once-covered pixel at another. That would make
+/// a crossing-vs-single-cover equality fail against a CORRECT implementation. See
+/// `run_stroke_self_overlap_does_not_darken_check`.
+fn canvas_with_flat_fill(
+    window: &gtk::Window,
+    size: (i32, i32),
+    color: [u8; 4],
+) -> LpDrawCanvas {
+    let (w, h) = size;
+    let canvas = glib::Object::new::<LpDrawCanvas>();
+    window.set_child(Some(&canvas));
+    window.set_default_size(480, 360);
+    window.present();
+    flush_gtk_events();
+    assert!(canvas.load_surface(make_surface(w, h, move |_, _| color)));
+    flush_gtk_events();
+    canvas.allocate(480, 360, -1, None);
+    flush_gtk_events();
+    canvas
+}
+
+/// **W7-1: a grouped translucent stroke must NOT darken where it crosses itself.**
+///
+/// THE DEFECT THIS PINS, and why it needs a pixel test rather than an objects.rs unit
+/// test. `paint_stroke` (objects.rs:707-763) paints every segment at alpha 1.0 into a
+/// Cairo GROUP when `grouped` is set, then composites that group ONCE at the stroke's
+/// alpha. Drop the grouping and each segment composites separately, so a pixel covered
+/// twice becomes `1 - (1-a)^2` instead of `a`: at a = 0.5 that is 0.75 vs 0.5. On a white
+/// base that is ~64/255 versus ~127/255 — a 63-level error the user sees as a dark blob
+/// at every place the stroke crosses itself, and it reappears after any rebake.
+///
+/// THE ORACLE IS INTERNAL — no reference render is needed, and NONE of this is a
+/// tolerance. Grouping means "flatten the path to full opacity, then scale by alpha once",
+/// so the coverage COUNT cannot affect the result: a twice-covered pixel must be
+/// byte-identical to a once-covered pixel of the same stroke. The equality is exact and
+/// self-calibrating — it does not depend on what alpha the product chose, what colour it
+/// used, or on Cairo's rounding.
+///
+/// WHY THE BASE MUST BE UNIFORM. `read` the composite: ink at effective alpha `a` over
+/// base `c` yields `(1-a)*c` plus ink. With a non-uniform base, a once-covered pixel at
+/// one coordinate legitimately differs from a once-covered pixel at another — so the
+/// comparison would fail even against a CORRECT implementation, and a test that fails for
+/// the wrong reason is worse than no test. A flat white base makes "once-covered" a single
+/// number, so any difference is attributable to coverage count alone. (This is exactly the
+/// mistake an earlier draft of this test made: it used the colour ramp and would have
+/// compared two different bases.)
+///
+/// WHY PENCIL. `stroke_line_width` returns a constant 1.5 px for Pencil and
+/// `paint_pencil_step` turns ANTIALIASING OFF below 2 px, so coverage is all-or-nothing:
+/// a pixel is either fully covered or untouched, with no partial-coverage fringe. A soft
+/// Brush dab's coverage varies with distance from the centreline, so "crossing vs single
+/// cover" there would compare two different coverages and mean nothing. That is why
+/// softness is deliberately NOT exercised here rather than papered over with a tolerance.
+///
+/// WHY ONE STROKE, NOT TWO. Grouping is per OBJECT: two separate drags produce two
+/// `DrawObject::Stroke` values and therefore two groups, so their intersection composites
+/// twice by design and must be darker. The self-overlap under test is a single stroke
+/// crossing its own path, so the whole X is one continuous drag.
+///
+/// THE PROBES ARE READ FROM THE ACTUAL INK, not guessed from the geometry. Each probe is
+/// the darkest (most-covered) pixel in a small window, so it lands on a fully-covered
+/// pixel whichever row the rasteriser chose. Comparing most-covered to most-covered is
+/// what makes the assertion about GROUPING rather than sub-pixel placement.
+fn run_stroke_self_overlap_does_not_darken_check() {
+    let window = gtk::Window::new();
+    window.set_default_size(480, 360);
+
+    // Flat white, for the reason argued above.
+    let canvas = canvas_with_flat_fill(&window, (480, 360), [255, 255, 255, 255]);
+
+    let crossing = (150.0, 150.0);
+    let single_cover = (125.0, 125.0);
+
+    // Sanity BEFORE any ink: the two probe sites must hold the SAME base value, or the
+    // equality below could be measuring the base rather than the composite.
+    let base_cross = read_layer_px(&canvas, crossing.0 as i32, crossing.1 as i32);
+    let base_single = read_layer_px(&canvas, single_cover.0 as i32, single_cover.1 as i32);
+    assert_eq!(
+        base_cross, base_single,
+        "this test needs a UNIFORM base at both probe sites: {crossing:?} reads \
+         {base_cross:?} but {single_cover:?} reads {base_single:?}"
+    );
+
+    canvas.set_tool(DrawTool::Pencil);
+    // alpha 0.5 makes `commit_stroke_points` derive `grouped = true` AND makes a broken
+    // group composite twice (0.75) — a large, unambiguous signal rather than a subtle one.
+    canvas.set_color(gdk::RGBA::new(0.0, 0.0, 0.0, 0.5));
+
+    // ONE continuous path that crosses ITSELF. Three legs:
+    //   leg 1  (100,100) -> (200,200)   the "\" arm
+    //   leg 2  (200,200) -> (200,100)   a vertical return, well clear of the crossing
+    //   leg 3  (200,100) -> (100,200)   the "/" arm
+    // Legs 1 and 3 cross transversally at (150,150). Legs are sampled DENSELY and
+    // COLLINEARLY: `SmoothStroke` emits quadratic midpoints, but for collinear control
+    // points that quad is the straight line, so each arm stays straight and the crossing
+    // really is at (150,150) rather than wherever smoothing put it.
+    let mut path: Vec<(f64, f64)> = Vec::new();
+    let push_segment = |from: (f64, f64), to: (f64, f64), path: &mut Vec<(f64, f64)>| {
+        let len = (to.0 - from.0).hypot(to.1 - from.1);
+        let steps = (len / 5.0).ceil().max(1.0) as usize;
+        for i in 0..=steps {
+            let t = i as f64 / steps as f64;
+            let p = (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
+            // Skip a point identical to the previous one: the legs share endpoints, and a
+            // duplicated point would make `push_point` emit a zero-length step.
+            if path.last().is_none_or(|&last| (last.0 - p.0).hypot(last.1 - p.1) > 0.3) {
+                path.push(p);
+            }
+        }
+    };
+    push_segment((100.0, 100.0), (200.0, 200.0), &mut path);
+    push_segment((200.0, 200.0), (200.0, 100.0), &mut path);
+    push_segment((200.0, 100.0), (100.0, 200.0), &mut path);
+    drag_stroke(&canvas, &path);
+
+    // THE FIXTURE PREMISE: exactly ONE translucent grouped stroke object. If a future
+    // change split this into two objects the test would start measuring inter-object
+    // compositing (which is SUPPOSED to darken), so pin it.
+    assert_eq!(
+        layer_object_count(&canvas),
+        1,
+        "the whole X must be ONE stroke object; two objects would each get their own group \
+         and their intersection is supposed to darken"
+    );
+    let crate::widgets::draw::objects::DrawObject::Stroke {
+        alpha,
+        grouped,
+        points,
+        ..
+    } = last_object(&canvas)
+    else {
+        panic!("the fixture must hold a DrawObject::Stroke");
+    };
+    assert!(
+        (alpha - 0.5).abs() < 1e-9,
+        "the stroke must record alpha 0.5, got {alpha}"
+    );
+    assert!(
+        grouped,
+        "a 0.5-alpha stroke MUST be recorded as grouped, or its self-overlap composites \
+         twice. This is the product property under test."
+    );
+    assert!(
+        points.len() > 40,
+        "the fixture must be densely sampled for the arms to stay straight; got {} points",
+        points.len()
+    );
+
+    /// The darkest (most-covered) pixel in a square window, with its coordinates.
+    fn darkest_in(canvas: &LpDrawCanvas, cx: i32, cy: i32, r: i32) -> ((i32, i32), [u8; 4]) {
+        let mut best: Option<((i32, i32), [u8; 4], u32)> = None;
+        for y in cy - r..=cy + r {
+            for x in cx - r..=cx + r {
+                let px = read_layer_px(canvas, x, y);
+                let luma = px[0] as u32 + px[1] as u32 + px[2] as u32;
+                if best.is_none_or(|(_, _, b)| luma < b) {
+                    best = Some(((x, y), px, luma));
+                }
+            }
+        }
+        let ((x, y), px, _) = best.expect("the window must contain at least one pixel");
+        ((x, y), px)
+    }
+
+    let (cross_pt, cross_px) = darkest_in(&canvas, crossing.0 as i32, crossing.1 as i32, 3);
+    let (single_pt, single_px) = darkest_in(&canvas, single_cover.0 as i32, single_cover.1 as i32, 2);
+
+    // Both probes must genuinely be INK. Without this, a mis-placed probe would compare
+    // two untouched white pixels and the equality below would pass while proving nothing.
+    for (label, pt, px) in [
+        ("crossing", cross_pt, cross_px),
+        ("single-cover", single_pt, single_px),
+    ] {
+        assert!(
+            px[0] < 240 && px[1] < 240 && px[2] < 240,
+            "the {label} probe {pt:?} = {px:?} is not covered by the stroke at all; the \
+             probe missed the ink and this test would compare base pixels"
+        );
+    }
+    // The SINGLE-COVER probe must additionally be TRANSLUCENT, not near-black. This is
+    // the check that "the translucent path is exercised at all": one cover at alpha 0.5
+    // over white lands around 127, so a value near 0 would mean the stroke was composited
+    // at alpha 1.0 and the grouping question is moot.
+    //
+    // It is deliberately NOT applied to the CROSSING probe. A crossing under a broken
+    // group is composited 2..N times and legitimately goes almost black, so demanding
+    // "not near-black" there would fire on the very defect this test exists to find and
+    // would report it as a fixture problem. That is exactly what an earlier draft did:
+    // forcing `grouped=false` in `paint_stroke` tripped this premise check instead of the
+    // equality below, which is a worse failure message for the same bug.
+    assert!(
+        single_px[0] > 40 && single_px[1] > 40 && single_px[2] > 40,
+        "the single-cover probe {single_pt:?} = {single_px:?} is nearly opaque black, so \
+         this stroke was composited at alpha 1.0 and the translucent path is not \
+         exercised; the grouping comparison would be vacuous"
+    );
+
+    // THE ASSERTION. Grouped painting composites once, so coverage count is irrelevant:
+    // a twice-covered pixel is byte-identical to a once-covered one.
+    assert_eq!(
+        cross_px, single_px,
+        "A GROUPED TRANSLUCENT STROKE DARKENED WHERE IT CROSSED ITSELF: the crossing at \
+         {cross_pt:?} reads {cross_px:?}, but the single-cover stretch at {single_pt:?} \
+         reads {single_px:?}. The crossing is darker by {}/255. With `grouped` the path is \
+         painted at 1.0 into a group and composited ONCE at alpha 0.5, so both pixels must \
+         be identical. A darker crossing means the segments were composited separately \
+         (0.5 twice -> 0.75 effective), i.e. `paint_stroke` lost its push_group / \
+         pop_group_to_source / paint_with_alpha sequence.",
+        (single_px[0] as i32 - cross_px[0] as i32).abs()
+    );
+
+    // The property must survive the REPLAY, not just the commit: this is the path a save
+    // or an export takes, and it is where a grouping bug in `paint_stroke` lands.
+    assert!(canvas.imp().rebake_layer(0), "the layer must rebake");
+    flush_gtk_events();
+    let cross_after = read_layer_px(&canvas, cross_pt.0, cross_pt.1);
+    let single_after = read_layer_px(&canvas, single_pt.0, single_pt.1);
+    assert_eq!(
+        cross_after, single_after,
+        "AFTER A REBAKE the self-crossing darkened: crossing {cross_pt:?} = {cross_after:?} \
+         vs single cover {single_pt:?} = {single_after:?}. The replay in `paint_stroke` \
+         must composite the group once on the rebake path too."
+    );
+    assert_eq!(
+        cross_after, cross_px,
+        "the rebake must reproduce the committed pixels exactly at the crossing: \
+         {cross_px:?} -> {cross_after:?}"
     );
 
     window.close();

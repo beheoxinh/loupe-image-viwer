@@ -316,6 +316,18 @@ impl BlendMode {
     }
 }
 
+/// Lightweight metadata snapshot of a layer's non-pixel properties for
+/// [`super::history::UndoAction::UndoLayerProps`] so visibility, lock, opacity,
+/// blend mode, and rename edits never clone full layer surfaces.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LayerMeta {
+    pub name: String,
+    pub visible: bool,
+    pub locked: bool,
+    pub opacity: f64,
+    pub blend_mode: BlendMode,
+}
+
 /// Lightweight metadata snapshot of a layer for UI panels.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LayerSummary {
@@ -377,6 +389,26 @@ pub struct Layer {
 }
 
 impl Layer {
+    /// Snapshot this layer's mutable metadata properties (no pixel clone).
+    pub fn meta(&self) -> LayerMeta {
+        LayerMeta {
+            name: self.name.clone(),
+            visible: self.visible,
+            locked: self.locked,
+            opacity: self.opacity,
+            blend_mode: self.blend_mode,
+        }
+    }
+
+    /// Restore metadata properties captured via [`Layer::meta`].
+    pub fn apply_meta(&mut self, meta: &LayerMeta) {
+        self.name = meta.name.clone();
+        self.visible = meta.visible;
+        self.locked = meta.locked;
+        self.opacity = meta.opacity;
+        self.blend_mode = meta.blend_mode;
+    }
+
     /// Install a different surface, flattening any live objects into it first.
     ///
     /// This is the CHOKE POINT for every path that swaps a layer's pixels: resize
@@ -514,6 +546,11 @@ impl LayerStack {
     /// Returns `true` when the active layer exists and is not locked.
     pub fn is_active_editable(&self) -> bool {
         self.active_layer().is_some_and(|layer| !layer.locked)
+    }
+
+    /// Total number of re-editable objects across all layers in the stack.
+    pub fn total_object_count(&self) -> usize {
+        self.layers.iter().map(|layer| layer.objects.len()).sum()
     }
 
     /// Zero-overhead single-layer fast path: returns `Some(&Layer)` when there is

@@ -56,6 +56,17 @@ use crate::deps::*;
 /// says nothing about which is the "from" and which is the "to".
 pub(super) type Rect = (f64, f64, f64, f64);
 
+/// Union of two axis-aligned layer-local rectangles `(x0, y0, x1, y1)`.
+#[inline]
+pub(super) fn union_rect(a: Rect, b: Rect) -> Rect {
+    (
+        a.0.min(a.2).min(b.0.min(b.2)),
+        a.1.min(a.3).min(b.1.min(b.3)),
+        a.0.max(a.2).max(b.0.max(b.2)),
+        a.1.max(a.3).max(b.1.max(b.3)),
+    )
+}
+
 /// A re-editable piece of content on a layer, in layer-local coordinates.
 ///
 /// Paint order is insertion order; there is no z-order UI in v1.
@@ -93,6 +104,9 @@ pub enum DrawObject {
         color: gdk::RGBA,
         /// Commit-time marquee clip, layer-local. See [`DrawObject::Shape::clip`].
         clip: Option<(f64, f64, f64, f64)>,
+        /// Cached Pango-measured bounds in layer-local space, refreshed on creation,
+        /// translate, resize remap, and restyle so [`DrawObject::bounds`] is O(1).
+        cached_bounds: Option<Rect>,
     },
     /// A speech/annotation bubble, re-editable like any other object.
     ///
@@ -163,10 +177,9 @@ impl DrawObject {
     /// A shape's bounds are exact: its stroke half-width (and, for an arrow, its
     /// head) is added the same way [`super::tools::shape_dirty`] does it.
     ///
-    /// Text bounds are an ESTIMATE, because measuring Pango text needs a font map
-    /// and this is called from places that hold no Cairo or Pango context. It is
-    /// used only for the selection affordance and hit-testing, both of which are
-    /// display concerns; nothing baked into pixels comes from here.
+    /// Text bounds come from `cached_bounds` (measured via Pango on creation and
+    /// refreshed on every mutation), so hit-testing and dirty-rect rebake are O(1)
+    /// and enclose wrapped multiline text, outlines, pill backdrops, and shadows.
     pub fn bounds(&self) -> (f64, f64, f64, f64) {
         match self {
             DrawObject::Shape {
@@ -184,9 +197,41 @@ impl DrawObject {
                     start.1.max(end.1) + margin,
                 )
             }
-            DrawObject::Text { state, .. } => text_estimate_bounds(state),
+            DrawObject::Text {
+                state,
+                cached_bounds,
+                ..
+            } => (*cached_bounds).unwrap_or_else(|| measure_text_object_bounds(state)),
             DrawObject::Callout { state, .. } => super::text::callout_dirty_bounds(state),
             DrawObject::Stroke { points, width, .. } => stroke_bounds(points, *width),
+        }
+    }
+
+    /// Construct a `DrawObject::Text` with pre-measured cached bounds.
+    pub(super) fn new_text(
+        state: TextBoxState,
+        color: gdk::RGBA,
+        clip: Option<(f64, f64, f64, f64)>,
+        image_width: Option<f64>,
+    ) -> Self {
+        let cached = measure_text_object_bounds_with_width(&state, image_width);
+        DrawObject::Text {
+            state,
+            color,
+            clip,
+            cached_bounds: Some(cached),
+        }
+    }
+
+    /// Re-measure and cache bounds after mutating style/layout fields.
+    pub(super) fn refresh_bounds_for_width(&mut self, image_width: Option<f64>) {
+        if let DrawObject::Text {
+            state,
+            cached_bounds,
+            ..
+        } = self
+        {
+            *cached_bounds = Some(measure_text_object_bounds_with_width(state, image_width));
         }
     }
 
@@ -321,6 +366,7 @@ impl DrawObject {
                 state,
                 color,
                 clip,
+                ..
             } => {
                 let _ = cr.save();
                 if let Some((x0, y0, x1, y1)) = *clip {
@@ -400,9 +446,18 @@ impl DrawObject {
                 end.0 += dx;
                 end.1 += dy;
             }
-            DrawObject::Text { state, .. } => {
+            DrawObject::Text {
+                state,
+                cached_bounds,
+                ..
+            } => {
                 state.x += dx;
                 state.y += dy;
+                if let Some(b) = cached_bounds {
+                    *b = (b.0 + dx, b.1 + dy, b.2 + dx, b.3 + dy);
+                } else {
+                    *cached_bounds = Some(measure_text_object_bounds(state));
+                }
             }
             DrawObject::Callout { state, .. } => {
                 // Both the bubble and the tail move, or the tail would stay pinned to
@@ -456,7 +511,11 @@ impl DrawObject {
                 *start = (map_x(start.0), map_y(start.1));
                 *end = (map_x(end.0), map_y(end.1));
             }
-            DrawObject::Text { state, .. } => {
+            DrawObject::Text {
+                state,
+                cached_bounds,
+                ..
+            } => {
                 state.x = map_x(state.x);
                 state.y = map_y(state.y);
                 // A text box with an explicit width is what "resize" can act on, so
@@ -469,6 +528,7 @@ impl DrawObject {
                 // the BOX, which re-wraps the text; it is not a font-size control.
                 // Scaling it here would also fight the style setters, which own
                 // font size.
+                *cached_bounds = Some(measure_text_object_bounds(state));
             }
             DrawObject::Callout { state, .. } => {
                 // Remap the bubble's two corners, then the tail tip with the SAME
@@ -786,7 +846,62 @@ fn stroke_bounds(points: &[(f64, f64)], width: f64) -> (f64, f64, f64, f64) {
     (x0 - margin, y0 - margin, x1 + margin, y1 + margin)
 }
 
-/// Rough text bounds; see [`DrawObject::bounds`] for why this is an estimate.
+/// Exact Pango-measured bounds for a [`TextBoxState`] in layer-local coordinates.
+///
+/// Accounts for line wrapping (`box_width` or `wrap`), `outline_width`, pill
+/// backdrop padding, and `drop_shadow` offset, falling back to
+/// [`text_estimate_bounds`] only if Cairo surface/context creation fails.
+pub(super) fn measure_text_object_bounds(state: &TextBoxState) -> Rect {
+    measure_text_object_bounds_with_width(state, None)
+}
+
+/// Width-aware variant of [`measure_text_object_bounds`] so layers can pass their
+/// actual pixel width when `state.wrap` is enabled without an explicit `box_width`.
+pub(super) fn measure_text_object_bounds_with_width(
+    state: &TextBoxState,
+    image_width: Option<f64>,
+) -> Rect {
+    let Ok(surf) = cairo::ImageSurface::create(cairo::Format::ARgb32, 1, 1) else {
+        return text_estimate_bounds(state);
+    };
+    let Ok(cr) = cairo::Context::new(&surf) else {
+        return text_estimate_bounds(state);
+    };
+    let layout = pangocairo::functions::create_layout(&cr);
+    let layout_width = image_width.unwrap_or_else(|| (state.x + 1000.0).max(1000.0));
+    let rel_bounds = if uses_plain_text_layout(state) {
+        let at = state.to_active_text();
+        configure_text_layout(&layout, &at, &state.text, layout_width)
+    } else {
+        configure_text_box_layout(&layout, state, &state.text, layout_width)
+    };
+    let mut bounds = super::text::text_box_dirty_bounds(state, rel_bounds);
+    // `render_text_box` clamps the pill backdrop to at least `font_size * 0.5` × `font_size`;
+    // ensure short/single-glyph pill bounds enclose the full backdrop too.
+    if let Some(bg) = state.pill_bg_color
+        && bg.alpha() > 0.0
+    {
+        let (ink, logical) = layout.pixel_extents();
+        let rel_x0 = ink.x().min(logical.x()) as f64;
+        let rel_y0 = ink.y().min(logical.y()) as f64;
+        let mut rel_x1 = (ink.x() + ink.width()).max(logical.x() + logical.width()) as f64;
+        let rel_y1 = (ink.y() + ink.height()).max(logical.y() + logical.height()) as f64;
+        if let Some(bw) = state.box_width {
+            rel_x1 = rel_x1.max(bw);
+        }
+        let px = (state.font_size * 0.45).clamp(6.0, 24.0);
+        let py = (state.font_size * 0.25).clamp(4.0, 16.0);
+        let pill_right =
+            state.x + rel_x0 - px + (rel_x1 - rel_x0).max(state.font_size * 0.5) + px * 2.0;
+        let pill_bottom =
+            state.y + rel_y0 - py + (rel_y1 - rel_y0).max(state.font_size) + py * 2.0;
+        bounds.2 = bounds.2.max(pill_right + 2.0);
+        bounds.3 = bounds.3.max(pill_bottom + 2.0);
+    }
+    bounds
+}
+
+/// Rough text bounds fallback used only when a Cairo context cannot be created.
 fn text_estimate_bounds(state: &TextBoxState) -> (f64, f64, f64, f64) {
     let lines = state.text.lines().count().max(1) as f64;
     let longest = state
@@ -847,6 +962,17 @@ impl Layer {
     /// A layer that has no base and no objects is left completely untouched, which
     /// is what keeps a layer that never had an object byte-identical.
     pub(super) fn rebake(&mut self) -> bool {
+        self.rebake_rect(None)
+    }
+
+    /// Bake the object list into pixels within `dirty` (or the full surface if `None`).
+    ///
+    /// When `dirty` is `Some((x0, y0, x1, y1))`, expands by 2 px for antialiasing,
+    /// clamps to the surface dimensions, clips Cairo to that integer rectangle, clears,
+    /// blits the base slice, and paints only objects whose `bounds()` intersect it
+    /// (skipping `hidden_object`). Keeping the clip on integer pixel boundaries prevents
+    /// sub-pixel clear/source fringes along the dirty box.
+    pub(super) fn rebake_rect(&mut self, dirty: Option<Rect>) -> bool {
         if self.base.is_none() && self.objects.is_empty() {
             return true;
         }
@@ -855,10 +981,38 @@ impl Layer {
         if width <= 0 || height <= 0 {
             return false;
         }
+
+        let clip_rect = dirty.and_then(|(x0, y0, x1, y1)| {
+            if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() {
+                return None;
+            }
+            let nx0 = x0.min(x1);
+            let ny0 = y0.min(y1);
+            let nx1 = x0.max(x1);
+            let ny1 = y0.max(y1);
+            let ix0 = ((nx0 - 2.0).floor() as i32).clamp(0, width);
+            let iy0 = ((ny0 - 2.0).floor() as i32).clamp(0, height);
+            let ix1 = ((nx1 + 2.0).ceil() as i32).clamp(0, width);
+            let iy1 = ((ny1 + 2.0).ceil() as i32).clamp(0, height);
+            Some((ix0, iy0, ix1, iy1))
+        });
+
+        if let Some((ix0, iy0, ix1, iy1)) = clip_rect
+            && (ix1 <= ix0 || iy1 <= iy0)
+        {
+            return true;
+        }
+
         self.surface.flush();
         let Ok(cr) = cairo::Context::new(&self.surface) else {
             return false;
         };
+
+        if let Some((ix0, iy0, ix1, iy1)) = clip_rect {
+            let _ = cr.save();
+            cr.rectangle(ix0 as f64, iy0 as f64, (ix1 - ix0) as f64, (iy1 - iy0) as f64);
+            cr.clip();
+        }
 
         cr.set_operator(cairo::Operator::Clear);
         let _ = cr.paint();
@@ -890,8 +1044,18 @@ impl Layer {
             if Some(idx) == skip {
                 continue;
             }
+            if let Some((cx0, cy0, cx1, cy1)) = clip_rect {
+                let (ox0, oy0, ox1, oy1) = obj.bounds();
+                if ox1 < cx0 as f64 || ox0 > cx1 as f64 || oy1 < cy0 as f64 || oy0 > cy1 as f64 {
+                    continue;
+                }
+            }
             // Each object clips itself to its own commit-time marquee.
             obj.paint(&cr, image_width);
+        }
+
+        if clip_rect.is_some() {
+            let _ = cr.restore();
         }
 
         drop(cr);
@@ -919,6 +1083,7 @@ impl Layer {
         let count = self.objects.len();
         self.objects.clear();
         self.base = None;
+        self.hidden_object = None;
         count
     }
 }
@@ -962,11 +1127,7 @@ mod tests {
             box_width,
         );
         state.box_width = box_width;
-        DrawObject::Text {
-            state,
-            color: gdk::RGBA::new(1., 1., 1., 1.),
-            clip: None,
-        }
+        DrawObject::new_text(state, gdk::RGBA::new(1., 1., 1., 1.), None, None)
     }
 
     /// The raw `(start, end)` of a shape, which is what `remap_bounds` actually
@@ -2098,8 +2259,8 @@ mod tests {
         assert!((ax - (bx + 10.)).abs() < 1e-9);
         assert!((ay - (by + 20.)).abs() < 1e-9);
 
-        let mut text = DrawObject::Text {
-            state: TextBoxState {
+        let mut text = DrawObject::new_text(
+            TextBoxState {
                 x: 5.,
                 y: 6.,
                 text: "hi".into(),
@@ -2118,9 +2279,10 @@ mod tests {
                 strikethrough: false,
                 drop_shadow: false,
             },
-            color: gdk::RGBA::new(1., 1., 1., 1.),
-            clip: None,
-        };
+            gdk::RGBA::new(1., 1., 1., 1.),
+            None,
+            None,
+        );
         let (x0, y0, ..) = text.bounds();
         text.translate(7., -3.);
         let (nx0, ny0, ..) = text.bounds();
@@ -2191,5 +2353,157 @@ mod tests {
         assert_eq!(at.text, "abc");
         assert!(at.bold);
         assert!(!at.wrap);
+    }
+
+    /// **Dirty-rect `rebake_rect` must be byte-identical to a full `rebake`.**
+    ///
+    /// Tests object translation (`union(old, new)`), `hidden_object` suppression,
+    /// and object deletion with overlapping and disjoint sibling objects.
+    #[test]
+    fn unit_rebake_rect_matches_full_rebake_across_mutations() {
+        let mut layer = Layer::for_test(96, 96);
+        paint_block(&mut layer, (0., 0., 48., 96.), (0.2, 0.4, 0.8));
+        paint_block(&mut layer, (48., 0., 48., 96.), (0.1, 0.7, 0.3));
+        assert!(layer.ensure_base());
+
+        layer.objects = vec![
+            rect((10., 10.), (34., 34.), [1., 0., 0., 1.]),
+            rect((24., 24.), (56., 56.), [0., 0., 1., 0.6]),
+            rect((68., 68.), (88., 88.), [1., 1., 0., 1.]),
+        ];
+        assert!(layer.rebake());
+
+        // 1. Translate object 0 across the split backdrop and into object 1's overlap.
+        let old_b = layer.objects[0].bounds();
+        layer.objects[0].translate(6., 8.);
+        let new_b = layer.objects[0].bounds();
+        let dirty = union_rect(old_b, new_b);
+        assert!(layer.rebake_rect(Some(dirty)));
+        let partial_translate = surface_bytes(&mut layer);
+        assert!(layer.rebake());
+        assert_eq!(
+            partial_translate,
+            surface_bytes(&mut layer),
+            "rebake_rect after object translate drifted from full rebake"
+        );
+
+        // 2. Transient `hidden_object` suppression inside dirty rect.
+        let hide_b = layer.objects[1].bounds();
+        layer.hidden_object = Some(1);
+        assert!(layer.rebake_rect(Some(hide_b)));
+        let partial_hidden = surface_bytes(&mut layer);
+        assert!(layer.rebake());
+        assert_eq!(
+            partial_hidden,
+            surface_bytes(&mut layer),
+            "rebake_rect with hidden_object drifted from full rebake"
+        );
+        layer.hidden_object = None;
+        assert!(layer.rebake_rect(Some(hide_b)));
+        let partial_unhidden = surface_bytes(&mut layer);
+        assert!(layer.rebake());
+        assert_eq!(
+            partial_unhidden,
+            surface_bytes(&mut layer),
+            "rebake_rect clearing hidden_object drifted from full rebake"
+        );
+
+        // 3. Delete object 1 and rebake only its bounds.
+        let removed_b = layer.objects.remove(1).bounds();
+        assert!(layer.rebake_rect(Some(removed_b)));
+        let partial_delete = surface_bytes(&mut layer);
+        assert!(layer.rebake());
+        assert_eq!(
+            partial_delete,
+            surface_bytes(&mut layer),
+            "rebake_rect after object delete drifted from full rebake"
+        );
+    }
+
+    /// **Exact Pango text bounds must account for wrapping, outline, pill, and shadow,
+    /// and enclose every painted pixel so dirty-rect rebake never clips text ink.**
+    #[test]
+    fn unit_measure_text_object_bounds_covers_wrapped_multiline_ink() {
+        let plain_wrapped = TextBoxState {
+            x: 32.,
+            y: 36.,
+            text: "WordOne WordTwo WordThree WordFour WordFive WordSix".into(),
+            family: "Sans".into(),
+            font_size: 16.0,
+            bold: false,
+            italic: false,
+            wrap: true,
+            box_width: Some(84.0),
+            align: TextAlign::Left,
+            outline_color: None,
+            outline_width: 2.0,
+            pill_bg_color: None,
+            pill_radius: 8.0,
+            underline: false,
+            strikethrough: false,
+            drop_shadow: false,
+        };
+        let plain_bounds = measure_text_object_bounds(&plain_wrapped);
+        let est_bounds = text_estimate_bounds(&plain_wrapped);
+        // Without newlines, `text_estimate_bounds` predicted 1 line (~21.6px); Pango
+        // wraps across multiple lines so the measured height must exceed 2 lines.
+        assert!(
+            (plain_bounds.3 - plain_bounds.1) > (est_bounds.3 - est_bounds.1) * 1.5,
+            "wrapped Pango height ({}) must far exceed single-line estimate ({})",
+            plain_bounds.3 - plain_bounds.1,
+            est_bounds.3 - est_bounds.1
+        );
+
+        let styled_wrapped = TextBoxState {
+            outline_color: Some(gdk::RGBA::BLACK),
+            outline_width: 3.0,
+            pill_bg_color: Some(gdk::RGBA::new(1.0, 0.9, 0.2, 1.0)),
+            drop_shadow: true,
+            ..plain_wrapped
+        };
+        let obj = DrawObject::new_text(
+            styled_wrapped.clone(),
+            gdk::RGBA::WHITE,
+            None,
+            Some(256.0),
+        );
+        let bounds = obj.bounds();
+        assert!(bounds.0 < styled_wrapped.x, "pill+outline must extend left of anchor");
+        assert!(bounds.1 < styled_wrapped.y, "pill+outline must extend above anchor");
+        assert!(
+            bounds.2 > plain_bounds.2 && bounds.3 > plain_bounds.3,
+            "pill+outline+shadow must expand bottom-right bounds: styled={bounds:?} plain={plain_bounds:?}"
+        );
+
+        let mut layer = Layer::for_test(256, 256);
+        assert!(layer.ensure_base());
+        layer.objects.push(obj.clone());
+        assert!(layer.rebake());
+
+        let min_x = bounds.0.floor() as i32;
+        let min_y = bounds.1.floor() as i32;
+        let max_x = bounds.2.ceil() as i32;
+        let max_y = bounds.3.ceil() as i32;
+        for py in 0..256 {
+            for px_x in 0..256 {
+                let p = read_px(&mut layer, px_x, py);
+                if p != [0, 0, 0, 0] {
+                    assert!(
+                        px_x >= min_x && px_x <= max_x && py >= min_y && py <= max_y,
+                        "painted text pixel at ({px_x},{py}) escaped measured bounds {bounds:?}"
+                    );
+                }
+            }
+        }
+
+        // Shrinking `box_width` via `remap_bounds` must refresh `cached_bounds` taller.
+        let mut resized = obj;
+        let before_h = resized.bounds().3 - resized.bounds().1;
+        resized.remap_bounds((32., 36., 116., 100.), (32., 36., 84., 100.));
+        let after_h = resized.bounds().3 - resized.bounds().1;
+        assert!(
+            after_h >= before_h,
+            "narrowing box_width should keep or grow wrapped height: {before_h} -> {after_h}"
+        );
     }
 }

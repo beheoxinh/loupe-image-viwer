@@ -24,7 +24,7 @@ use std::sync::Arc;
 use crate::deps::*;
 
 use super::filters::{Adjustments, FilterPreset};
-use super::layers::LayerStack;
+use super::layers::{LayerMeta, LayerStack};
 use super::layout::{
     flip_layer_stack_horizontal, flip_layer_stack_vertical, rotate_layer_stack_90,
 };
@@ -867,7 +867,22 @@ impl UndoTransform {
     }
 }
 
+fn base_surface_bytes(rc: &std::rc::Rc<cairo::ImageSurface>, seen_bases: &mut HashSet<usize>) -> u64 {
+    let ptr = std::rc::Rc::as_ptr(rc) as usize;
+    if seen_bases.insert(ptr) {
+        let w = rc.width().max(0) as u64;
+        let h = rc.height().max(0) as u64;
+        w.saturating_mul(h).saturating_mul(4)
+    } else {
+        0
+    }
+}
+
 fn layer_stack_bytes(stack: &LayerStack) -> u64 {
+    layer_stack_bytes_with_seen(stack, &mut HashSet::new())
+}
+
+fn layer_stack_bytes_with_seen(stack: &LayerStack, seen_bases: &mut HashSet<usize>) -> u64 {
     stack
         .layers
         .iter()
@@ -876,14 +891,11 @@ fn layer_stack_bytes(stack: &LayerStack) -> u64 {
             let h = l.surface.height().max(0) as u64;
             let surface = w * h * 4;
             // The object base is a real allocation that the snapshot keeps alive via
-            // its `Rc`, so the 512 MB guard must see it. Counting only `surface`
-            // would report about half the footprint of a layer holding objects.
+            // its `Rc`, so the 512 MB guard must see it once per distinct allocation.
             let base = l
                 .base
                 .as_ref()
-                .map(|b| {
-                    (b.width().max(0) as u64) * (b.height().max(0) as u64) * 4
-                })
+                .map(|b| base_surface_bytes(b, seen_bases))
                 .unwrap_or(0);
             let objects = super::objects::objects_bytes(&l.objects);
             surface + base + objects
@@ -923,6 +935,13 @@ pub(super) enum UndoAction {
         pixels: UndoPixels,
     },
     UndoLayerStack(LayerStack),
+    /// Non-pixel metadata edit (visibility, lock, opacity, blend mode, rename)
+    /// requiring zero surface clones.
+    UndoLayerProps {
+        layer_index: usize,
+        before: LayerMeta,
+        after: LayerMeta,
+    },
     MoveLayer {
         layer_index: usize,
         offset: (i32, i32),
@@ -948,9 +967,10 @@ pub(super) enum UndoAction {
     ///
     /// The cost of carrying it is one `Rc` refcount bump per entry, never a pixel copy.
     ///
-    /// Cloning an `Rc` base is a refcount bump, not a pixel copy, and the pixel cost is
-    /// NOT counted here (see `byte_len`) so a shared base is never double-charged
-    /// against `MAX_UNDO_BYTES`.
+    /// Cloning an `Rc` base is a refcount bump, not a pixel copy. `byte_len` reports
+    /// only object heap bytes, while `UndoHistory::undo_stack_bytes` deduplicates
+    /// `BaseChange` across the stack by `Rc::as_ptr` so shared bases are charged once
+    /// and distinct post-flatten bases are bounded by `MAX_UNDO_BYTES`.
     UndoObjects {
         layer_index: usize,
         before: Vec<crate::widgets::draw::objects::DrawObject>,
@@ -971,24 +991,48 @@ impl UndoAction {
         match self {
             UndoAction::Pixels { pixels, .. } => pixels.byte_len(),
             UndoAction::UndoLayerStack(stack) => layer_stack_bytes(stack),
+            UndoAction::UndoLayerProps { before, after, .. } => {
+                (std::mem::size_of::<LayerMeta>() * 2) as u64
+                    + before.name.capacity() as u64
+                    + after.name.capacity() as u64
+            }
             UndoAction::MoveLayer { .. } => 0,
             UndoAction::Transform(tr) => tr.byte_len(),
             UndoAction::UndoObjects {
                 before, after, ..
             } => {
-                // Real heap cost, not surface area: an object list holds strings and
-                // structs, and reporting pixels here would over-charge the budget and
-                // evict history for a few hundred bytes of text.
-                //
-                // The captured base is deliberately NOT
-                // charged: its allocation is shared by every entry that references it
-                // via `Rc`, so counting it per entry would multiply one real allocation
-                // by the history depth and evict legitimate steps.
+                // Real heap cost of the object lists; `BaseChange` is deduplicated
+                // across the stack in `UndoHistory::undo_stack_bytes` so a shared
+                // `Rc` is counted once while distinct bases are still bounded.
                 super::objects::objects_bytes(before) + super::objects::objects_bytes(after)
             }
             UndoAction::UndoAdjustments { pixels, .. } => {
                 pixels.as_ref().map_or(0, TiledUndoSnapshot::byte_len)
             }
+        }
+    }
+
+    fn stack_budget_bytes(&self, seen_bases: &mut HashSet<usize>) -> u64 {
+        match self {
+            UndoAction::UndoLayerStack(stack) => layer_stack_bytes_with_seen(stack, seen_bases),
+            UndoAction::Transform(UndoTransform::StackSnapshot(stack)) => {
+                layer_stack_bytes_with_seen(stack, seen_bases)
+            }
+            UndoAction::UndoObjects {
+                before,
+                after,
+                base_change,
+                ..
+            } => {
+                let obj_bytes =
+                    super::objects::objects_bytes(before) + super::objects::objects_bytes(after);
+                let base_bytes = base_change
+                    .0
+                    .as_ref()
+                    .map_or(0, |rc| base_surface_bytes(rc, seen_bases));
+                obj_bytes.saturating_add(base_bytes)
+            }
+            _ => self.byte_len(),
         }
     }
 }
@@ -1065,6 +1109,16 @@ impl UndoHistory {
         );
     }
 
+    /// Total memory footprint of `undo_stack` for budget enforcement, charging each
+    /// distinct `Rc<cairo::ImageSurface>` base at most once across all entries.
+    pub(super) fn undo_stack_bytes(&self) -> u64 {
+        let mut seen_bases = HashSet::new();
+        self.undo_stack
+            .iter()
+            .map(|entry| entry.action.stack_budget_bytes(&mut seen_bases))
+            .fold(0u64, u64::saturating_add)
+    }
+
     #[allow(clippy::type_complexity)]
     pub(super) fn push_action(
         &mut self,
@@ -1092,12 +1146,7 @@ impl UndoHistory {
 
         while self.undo_stack.len() > 1
             && (self.undo_stack.len() > MAX_UNDO_STEPS
-                || self
-                    .undo_stack
-                    .iter()
-                    .map(|entry| entry.action.byte_len())
-                    .sum::<u64>()
-                    > MAX_UNDO_BYTES as u64)
+                || self.undo_stack_bytes() > MAX_UNDO_BYTES as u64)
         {
             self.undo_stack.remove(0);
         }
@@ -1107,6 +1156,10 @@ impl UndoHistory {
 
     pub(super) fn discard_last(&mut self) {
         if let Some(popped) = self.undo_stack.pop() {
+            debug_assert_eq!(
+                self.current_revision, popped.next_revision,
+                "discard_last must only pop the step whose revision is currently live"
+            );
             self.current_revision = popped.prev_revision;
         }
     }
@@ -1415,6 +1468,31 @@ fn apply_action_on_stack(
             Ok((
                 UndoAction::UndoLayerStack(prev_stack),
                 dims_changed,
+                true,
+                None,
+            ))
+        }
+        UndoAction::UndoLayerProps {
+            layer_index,
+            before,
+            after,
+        } => {
+            let Some(layer) = stack.layers.get_mut(layer_index) else {
+                return Err(Box::new(UndoAction::UndoLayerProps {
+                    layer_index,
+                    before,
+                    after,
+                }));
+            };
+            let current = layer.meta();
+            layer.apply_meta(&before);
+            Ok((
+                UndoAction::UndoLayerProps {
+                    layer_index,
+                    before: current,
+                    after: before,
+                },
+                false,
                 true,
                 None,
             ))
@@ -2117,5 +2195,208 @@ mod tests {
             second_px,
             "the redone object must actually be PAINTED, not just installed"
         );
+    }
+
+    /// **Shared `Rc` bases charge once across the undo stack; distinct bases charge per
+    /// allocation and are trimmed against `MAX_UNDO_BYTES`.**
+    #[test]
+    fn unit_undo_stack_bytes_dedups_shared_base_and_trims_distinct_bases() {
+        let make_base = |w: i32, h: i32| {
+            std::rc::Rc::new(
+                cairo::ImageSurface::create(cairo::Format::ARgb32, w, h).expect("base surface"),
+            )
+        };
+
+        // 1. 40 entries sharing ONE 64×64 Rc base must charge 64*64*4 = 16_384 bytes ONCE.
+        let shared_base = make_base(64, 64);
+        let expected_base_bytes = 64u64 * 64 * 4;
+        let mut shared_hist = UndoHistory::default();
+        shared_hist.reset();
+        for i in 0..40 {
+            let obj = rect((i as f64, 0.0), (i as f64 + 10.0, 10.0));
+            shared_hist.push_action(
+                UndoAction::UndoObjects {
+                    layer_index: 0,
+                    before: Vec::new(),
+                    after: vec![obj],
+                    base_change: BaseChange(Some(std::rc::Rc::clone(&shared_base))),
+                },
+                None,
+            );
+        }
+        assert_eq!(shared_hist.undo_stack.len(), 40);
+        let obj_only: u64 = shared_hist
+            .undo_stack
+            .iter()
+            .map(|e| e.action.byte_len())
+            .sum();
+        assert_eq!(
+            shared_hist.undo_stack_bytes(),
+            obj_only + expected_base_bytes,
+            "shared Rc base must be charged exactly once across 40 entries"
+        );
+
+        // 2. 40 entries with 40 DISTINCT 64×64 bases must charge 40× the base size.
+        let mut distinct_hist = UndoHistory::default();
+        distinct_hist.reset();
+        for i in 0..40 {
+            let obj = rect((i as f64, 0.0), (i as f64 + 10.0, 10.0));
+            distinct_hist.push_action(
+                UndoAction::UndoObjects {
+                    layer_index: 0,
+                    before: Vec::new(),
+                    after: vec![obj],
+                    base_change: BaseChange(Some(make_base(64, 64))),
+                },
+                None,
+            );
+        }
+        let distinct_obj_only: u64 = distinct_hist
+            .undo_stack
+            .iter()
+            .map(|e| e.action.byte_len())
+            .sum();
+        assert_eq!(
+            distinct_hist.undo_stack_bytes(),
+            distinct_obj_only + 40 * expected_base_bytes,
+            "distinct Rc bases must each be charged"
+        );
+
+        // 3. Budget trim: 16000×2500 ARGB32 = 160_000_000 bytes (~152.6 MiB).
+        //    6 shared entries stay (160 MB <= 512 MiB); 4 distinct entries exceed
+        //    512 MiB (640 MB) so the oldest entry is evicted down to 3 entries.
+        let big_shared = make_base(16_000, 2_500);
+        let mut big_shared_hist = UndoHistory::default();
+        big_shared_hist.reset();
+        for _ in 0..6 {
+            big_shared_hist.push_action(
+                UndoAction::UndoObjects {
+                    layer_index: 0,
+                    before: Vec::new(),
+                    after: vec![rect((0., 0.), (4., 4.))],
+                    base_change: BaseChange(Some(std::rc::Rc::clone(&big_shared))),
+                },
+                None,
+            );
+        }
+        assert_eq!(
+            big_shared_hist.undo_stack.len(),
+            6,
+            "shared 160 MB base across 6 entries must not be evicted"
+        );
+
+        let mut big_distinct_hist = UndoHistory::default();
+        big_distinct_hist.reset();
+        for _ in 0..4 {
+            big_distinct_hist.push_action(
+                UndoAction::UndoObjects {
+                    layer_index: 0,
+                    before: Vec::new(),
+                    after: vec![rect((0., 0.), (4., 4.))],
+                    base_change: BaseChange(Some(make_base(16_000, 2_500))),
+                },
+                None,
+            );
+        }
+        assert_eq!(
+            big_distinct_hist.undo_stack.len(),
+            3,
+            "4 distinct 160 MB bases (640 MB > 512 MiB) must trim oldest to 3 entries"
+        );
+        assert!(
+            big_distinct_hist.undo_stack_bytes() <= MAX_UNDO_BYTES as u64,
+            "trimmed stack bytes ({}) must fit inside MAX_UNDO_BYTES ({MAX_UNDO_BYTES})",
+            big_distinct_hist.undo_stack_bytes()
+        );
+    }
+
+    /// **Lightweight `UndoLayerProps` round-trips all metadata fields with zero surface
+    /// clones across multiple undo/redo cycles.**
+    #[test]
+    fn unit_undo_layer_props_roundtrip_and_zero_surface_bytes() {
+        use crate::widgets::draw::layers::{BlendMode, LayerMeta};
+
+        let mut stack = stack_with_photo(32, 32, (0.2, 0.4, 0.6));
+        stack.add_empty_layer(Some("Overlay".into())).expect("layer 1");
+        let before = stack.layers[1].meta();
+        let after = LayerMeta {
+            name: "Renamed".into(),
+            visible: false,
+            locked: true,
+            opacity: 0.42,
+            blend_mode: BlendMode::Multiply,
+        };
+        stack.layers[1].apply_meta(&after);
+
+        let action = UndoAction::UndoLayerProps {
+            layer_index: 1,
+            before: before.clone(),
+            after: after.clone(),
+        };
+        assert!(
+            action.byte_len() < 1024,
+            "UndoLayerProps must never clone surfaces (got {} bytes)",
+            action.byte_len()
+        );
+
+        let mut history = UndoHistory::default();
+        history.reset();
+        history.push_action(action, None);
+
+        let mut slot = Some(stack);
+        let mut adj = Adjustments::default();
+        let mut preset = FilterPreset::default();
+
+        for cycle in 0..2 {
+            let undo_out = history.undo_layers(&mut slot, &mut adj, &mut preset);
+            assert!(
+                matches!(
+                    undo_out,
+                    LayerUndoOutcome::Applied {
+                        dimensions_changed: false,
+                        layers_changed: true,
+                        ..
+                    }
+                ),
+                "cycle {cycle} undo must apply with layers_changed=true"
+            );
+            assert_eq!(
+                slot.as_ref().unwrap().layers[1].meta(),
+                before,
+                "cycle {cycle} undo must restore original LayerMeta"
+            );
+
+            let redo_out = history.redo_layers(&mut slot, &mut adj, &mut preset);
+            assert!(
+                matches!(
+                    redo_out,
+                    LayerUndoOutcome::Applied {
+                        dimensions_changed: false,
+                        layers_changed: true,
+                        ..
+                    }
+                ),
+                "cycle {cycle} redo must apply with layers_changed=true"
+            );
+            assert_eq!(
+                slot.as_ref().unwrap().layers[1].meta(),
+                after,
+                "cycle {cycle} redo must restore updated LayerMeta"
+            );
+        }
+
+        // `discard_last` restores previous revision cleanly.
+        let rev_before = history.current_revision;
+        history.push_action(
+            UndoAction::UndoLayerProps {
+                layer_index: 1,
+                before: after.clone(),
+                after: before,
+            },
+            None,
+        );
+        assert_ne!(history.current_revision, rev_before);
+        history.discard_last();
+        assert_eq!(history.current_revision, rev_before);
     }
 }

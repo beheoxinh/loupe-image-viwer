@@ -27,6 +27,25 @@ use super::layers::LayerStack;
 use super::tools::normalized_selection;
 use super::{MAX_CANVAS_SIDE, canvas_size_error};
 
+/// Upper bound on output pixel count for layout/collage allocations (128 MP ≈ 512 MiB ARGB32).
+pub(super) const MAX_LAYOUT_PIXELS: u64 = 128_000_000;
+
+/// Validate layout/collage output dimensions against both per-side limits and
+/// [`MAX_LAYOUT_PIXELS`] so huge square dimensions (e.g. 16k × 16k = 1 GiB) are
+/// rejected before allocation.
+fn layout_size_error(width: i32, height: i32) -> Option<String> {
+    if let Some(err) = canvas_size_error(width, height) {
+        return Some(err);
+    }
+    let pixels = (width as u64).saturating_mul(height as u64);
+    if pixels > MAX_LAYOUT_PIXELS {
+        return Some(format!(
+            "Output dimensions {width}×{height} ({pixels} px) exceed maximum {MAX_LAYOUT_PIXELS} pixels"
+        ));
+    }
+    None
+}
+
 /// Aspect ratio presets for interactive crop (consumed by WS-5/WS-7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CropAspect {
@@ -2028,7 +2047,7 @@ pub fn apply_canvas_layout(
     src: &cairo::ImageSurface,
     config: &CanvasLayoutConfig,
 ) -> anyhow::Result<cairo::ImageSurface> {
-    if let Some(err) = canvas_size_error(config.target_width, config.target_height) {
+    if let Some(err) = layout_size_error(config.target_width, config.target_height) {
         anyhow::bail!("{err}");
     }
     let src_w = src.width();
@@ -2130,7 +2149,7 @@ pub fn render_collage(
     out_w: i32,
     out_h: i32,
 ) -> anyhow::Result<cairo::ImageSurface> {
-    if let Some(err) = canvas_size_error(out_w, out_h) {
+    if let Some(err) = layout_size_error(out_w, out_h) {
         anyhow::bail!("{err}");
     }
 
@@ -2579,5 +2598,25 @@ mod tests {
         let layer = stack.layers.first().expect("layer");
         assert_eq!(layer.objects.len(), 1, "the U2 fixture lost its object");
         assert!(layer.base.is_some(), "the U2 fixture lost its base");
+    }
+
+    #[test]
+    fn unit_layout_and_collage_reject_excessive_total_pixels() {
+        let src = make_solid_surface(16, 16, 100, 120, 140, 255);
+        let cfg = CanvasLayoutConfig {
+            target_width: 16_000,
+            target_height: 16_000,
+            ..CanvasLayoutConfig::default()
+        };
+        assert!(
+            apply_canvas_layout(&src, &cfg).is_err(),
+            "16000x16000 exceeds MAX_LAYOUT_PIXELS and must fail before allocation"
+        );
+
+        let collage_cfg = CollageConfig::default();
+        assert!(
+            render_collage(&[Some(src)], &collage_cfg, 16_000, 16_000).is_err(),
+            "16000x16000 collage exceeds MAX_LAYOUT_PIXELS and must fail before allocation"
+        );
     }
 }

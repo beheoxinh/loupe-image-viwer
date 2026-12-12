@@ -4896,8 +4896,13 @@ fn canvas_with_rectangle_object(
     let (sx, sy) = to_widget(x0, y0);
     let (ex, ey) = to_widget(x1, y1);
     canvas.imp().handle_drag_begin(sx, sy);
-    canvas.imp().handle_drag_update(ex, ey, false);
-    canvas.imp().handle_drag_end(ex, ey, false);
+    // OFFSET, not absolute. `handle_drag_update`/`_end` compute the endpoint as
+    // `preview.start_widget + offset` (draw.rs:7720-7733), so passing `ex, ey` made the
+    // committed rectangle run from `rect.0` to `rect.2 + (rect.2 - rect.0)` — for the
+    // (100,100,200,180) fixture, a rect 200 wide where the caller asked for 100, drawn
+    // off the intended geometry. Nothing asserted the committed size, so it passed.
+    canvas.imp().handle_drag_update(ex - sx, ey - sy, false);
+    canvas.imp().handle_drag_end(ex - sx, ey - sy, false);
     flush_gtk_events();
     // Same synthetic-gesture gap: the shape commit branch arms `suppress_click`.
     release_gesture(&canvas);
@@ -5086,8 +5091,12 @@ fn canvas_with_objects(window: &gtk::Window, count: usize) -> LpDrawCanvas {
         let (ex, ey) = to_widget(120.0 + dx, 120.0);
         canvas.set_tool(DrawTool::Rectangle);
         canvas.imp().handle_drag_begin(sx, sy);
-        canvas.imp().handle_drag_update(ex, ey, false);
-        canvas.imp().handle_drag_end(ex, ey, false);
+        // OFFSET, not absolute — see `canvas_with_rectangle_object`. As absolute coords
+        // these "non-overlapping" fixtures committed rects ~280px wide starting at
+        // 40+dx, so they OVERLAPPED each other and the z-order test was picking through
+        // a pile rather than three separate objects.
+        canvas.imp().handle_drag_update(ex - sx, ey - sy, false);
+        canvas.imp().handle_drag_end(ex - sx, ey - sy, false);
         flush_gtk_events();
     }
     assert_eq!(
@@ -5409,8 +5418,13 @@ fn commit_rect_object(canvas: &LpDrawCanvas, rect: (f64, f64, f64, f64)) {
     let (sx, sy) = to_widget(x0, y0);
     let (ex, ey) = to_widget(x1, y1);
     canvas.imp().handle_drag_begin(sx, sy);
-    canvas.imp().handle_drag_update(ex, ey, false);
-    canvas.imp().handle_drag_end(ex, ey, false);
+    // OFFSET, not absolute. `handle_drag_update`/`_end` take a press-relative delta and
+    // compute the endpoint as `preview.start_widget + offset` (draw.rs:7720-7733), so
+    // passing `ex, ey` committed a rect running from `x0` to `x1 + (x1 - x0)` — for
+    // (60,60,160,140) a 200x160 box where 100x80 was asked for. Nothing asserted the
+    // committed size, so every caller silently operated on the wrong geometry.
+    canvas.imp().handle_drag_update(ex - sx, ey - sy, false);
+    canvas.imp().handle_drag_end(ex - sx, ey - sy, false);
     flush_gtk_events();
     // `handle_drag_end` arms `suppress_click` on its commit branch (draw.rs:8180), not
     // inside `commit_shape` — so this helper leaves the flag set even though the shape
@@ -5621,8 +5635,13 @@ fn run_undo_flatten_restores_objects_and_base_check() {
     let (rx0, ry0) = to_widget(300.0, 220.0);
     let (rx1, ry1) = to_widget(360.0, 280.0);
     canvas.imp().handle_drag_begin(rx0, ry0);
-    canvas.imp().handle_drag_update(rx1, ry1, false);
-    canvas.imp().handle_drag_end(rx1, ry1, false);
+    // OFFSET, not absolute: the end lands at `(rx0 + offset)`. Passing `rx1, ry1` made
+    // the redaction cover (300,220)->(660,500), clamped over the probe at (450,330), so
+    // the probe read `SolidBlack` ink. It still passed because this test then undoes the
+    // redaction, but it was exercising a redaction that had nothing to do with the rect
+    // it documents.
+    canvas.imp().handle_drag_update(rx1 - rx0, ry1 - ry0, false);
+    canvas.imp().handle_drag_end(rx1 - rx0, ry1 - ry0, false);
     flush_gtk_events();
 
     assert_eq!(

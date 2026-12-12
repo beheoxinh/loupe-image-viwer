@@ -757,6 +757,15 @@ fn live_draw_canvas_text_apply_and_all_tools_no_crash() {
     run_stroke_object_resize_check();
     run_stroke_self_overlap_does_not_darken_check();
     run_undo_redo_around_raster_edit_keeps_photo_check();
+
+    // Wave 2: comprehensive regression & live GTK4 widget suites for Waves 1A-1C.
+    run_live_object_drag_resize_dirty_tile_check();
+    run_wrapped_multiline_text_pango_hittest_check();
+    run_bucket_noop_preserves_objects_and_undo_check();
+    run_locked_layer_transient_commits_and_has_changes_check();
+    run_transforms_merge_flatten_undo_hygiene_and_delete_layer_check();
+    run_callout_reedit_and_stroke_callout_restyle_check();
+    run_object_duplicate_nudge_clipboard_and_edit_window_controls_check();
 }
 
 #[test]
@@ -6960,4 +6969,1058 @@ fn run_stroke_self_overlap_does_not_darken_check() {
     window.close();
     window.destroy();
     flush_gtk_events();
+}
+
+// ---------------------------------------------------------------------------
+// Wave 2: comprehensive regression & live widget suites for Waves 1A-1C
+// ---------------------------------------------------------------------------
+
+/// **Wave 2-1: Live object drag and resize dirty-tile invalidation.**
+///
+/// Populate `TiledDisplayCache` tiles on a `1024x1024` canvas (`2x2` 512px tiles) so
+/// every tile starts clean (`!cache.any_dirty()`). Select a committed shape in tile
+/// `(0, 0)` and perform one live drag-update tick (without releasing) and one live
+/// resize-update tick (without releasing): tile `(0, 0)` must become dirty while far
+/// tile `(1, 1)` stays clean.
+fn run_live_object_drag_resize_dirty_tile_check() {
+    use crate::widgets::draw::DrawTool;
+
+    let window = gtk::Window::new();
+    window.set_default_size(540, 540);
+    let canvas = glib::Object::new::<LpDrawCanvas>();
+    window.set_child(Some(&canvas));
+    window.present();
+    flush_gtk_events();
+
+    assert!(canvas.load_surface(make_surface(1024, 1024, |_, _| [255, 255, 255, 255])));
+    flush_gtk_events();
+    canvas.allocate(540, 540, -1, None);
+    flush_gtk_events();
+
+    commit_rect_object(&canvas, (20.0, 20.0, 120.0, 120.0));
+
+    let populate_clean_tiles = || {
+        let snap = gtk::Snapshot::new();
+        canvas.imp().snapshot(&snap);
+        let _ = snap.to_node();
+        flush_gtk_events();
+        let cache = canvas.imp().display_cache.borrow();
+        assert_eq!((cache.cols, cache.rows), (2, 2));
+        assert!(cache.has_cached_tiles(), "snapshot must populate tiled GPU cache");
+        assert!(!cache.any_dirty(), "all visible tiles must start clean");
+    };
+    populate_clean_tiles();
+
+    canvas.set_tool(DrawTool::Select);
+    let (scale, ox, oy) = canvas.imp().fit().expect("canvas must be fitted");
+    let to_widget = |x: f64, y: f64| (ox + x * scale, oy + y * scale);
+
+    // One drag-update tick without releasing.
+    let (sx, sy) = to_widget(70.0, 70.0);
+    canvas.imp().handle_drag_begin(sx, sy);
+    assert_eq!(canvas.test_active_object_index(), Some(0));
+    assert!(canvas.imp().object_drag_orig.get().is_some());
+    canvas.imp().handle_drag_update(24.0 * scale, 18.0 * scale, false);
+    {
+        let cache = canvas.imp().display_cache.borrow();
+        assert!(
+            cache.dirty[0],
+            "live object drag tick in tile (0,0) must dirty tile (0,0)"
+        );
+        assert!(
+            !cache.dirty[3],
+            "far tile (1,1) must stay clean during live object drag in tile (0,0)"
+        );
+    }
+    canvas.imp().handle_drag_end(24.0 * scale, 18.0 * scale, false);
+    release_gesture(&canvas);
+    flush_gtk_events();
+
+    populate_clean_tiles();
+
+    // One resize-update tick without releasing.
+    let bounds = canvas
+        .test_active_object_bounds()
+        .expect("dragged object must stay selected");
+    let (rx, ry) = to_widget(bounds.2, bounds.3);
+    canvas.imp().handle_drag_begin(rx, ry);
+    assert!(
+        canvas.imp().object_resize_orig.borrow().is_some(),
+        "pressing BottomRight bounds corner must initiate object resize"
+    );
+    canvas.imp().handle_drag_update(30.0 * scale, 24.0 * scale, false);
+    {
+        let cache = canvas.imp().display_cache.borrow();
+        assert!(
+            cache.dirty[0],
+            "live object resize tick in tile (0,0) must dirty tile (0,0)"
+        );
+        assert!(
+            !cache.dirty[3],
+            "far tile (1,1) must stay clean during live object resize in tile (0,0)"
+        );
+    }
+    canvas.imp().handle_drag_end(30.0 * scale, 24.0 * scale, false);
+    release_gesture(&canvas);
+    flush_gtk_events();
+
+    window.close();
+    window.destroy();
+    flush_gtk_events();
+}
+
+/// **Wave 2-2: Wrapped multiline Text Pango bounds hit-test.**
+///
+/// Commit a narrow wrapped Text object spanning multiple lines and verify clicking
+/// on the lower wrapped line hits and selects the Text object.
+fn run_wrapped_multiline_text_pango_hittest_check() {
+    use crate::widgets::draw::DrawTool;
+
+    let window = gtk::Window::new();
+    window.set_default_size(400, 320);
+    let canvas = glib::Object::new::<LpDrawCanvas>();
+    window.set_child(Some(&canvas));
+    window.present();
+    flush_gtk_events();
+
+    assert!(canvas.load_surface(make_surface(240, 320, |_, _| [255, 255, 255, 255])));
+    flush_gtk_events();
+    canvas.allocate(400, 320, -1, None);
+    flush_gtk_events();
+
+    canvas.set_tool(DrawTool::Text);
+    canvas.begin_text_at(20.0, 20.0);
+    canvas.set_active_text_style("Sans", 22.0, false, false, true);
+    canvas.imp().active_text_box_width.set(Some(90.0));
+    canvas.set_active_text_content("Wrapped multiline text reaches lower lines cleanly");
+    assert!(canvas.commit_active_text());
+    flush_gtk_events();
+    assert_eq!(layer_object_count(&canvas), 1);
+
+    let (bx0, by0, bx1, by1) = object_bounds(&canvas, 0);
+    assert!(
+        by1 - by0 > 45.0,
+        "narrow wrapped text must span multiple lines vertically, got bounds ({bx0}, {by0}, {bx1}, {by1})"
+    );
+    assert!(
+        bx1 - bx0 <= 125.0,
+        "explicit box width must constrain wrapped text width, got bounds ({bx0}, {by0}, {bx1}, {by1})"
+    );
+
+    canvas.set_tool(DrawTool::Select);
+    let (scale, ox, oy) = canvas.imp().fit().expect("canvas must be fitted");
+
+    // Click empty area first so selection is cleared.
+    canvas
+        .imp()
+        .handle_drag_begin(ox + 220.0 * scale, oy + 300.0 * scale);
+    canvas.imp().handle_drag_end(0.0, 0.0, false);
+    release_gesture(&canvas);
+    assert_eq!(canvas.test_active_object_index(), None);
+
+    // Click lower wrapped line well below the first line.
+    let hit_x = (bx0 + bx1) * 0.5;
+    let hit_y = (by1 - 8.0).max(by0 + 30.0);
+    canvas
+        .imp()
+        .handle_drag_begin(ox + hit_x * scale, oy + hit_y * scale);
+    canvas.imp().handle_drag_end(0.0, 0.0, false);
+    release_gesture(&canvas);
+    assert_eq!(
+        canvas.test_active_object_index(),
+        Some(0),
+        "clicking lower wrapped line ({hit_x}, {hit_y}) inside ({bx0}..{bx1}, {by0}..{by1}) must hit Text object"
+    );
+
+    canvas.imp().set_active_object(None);
+    assert!(
+        canvas.test_select_object_at(hit_x, hit_y),
+        "test_select_object_at on lower wrapped line must hit Text object"
+    );
+
+    window.close();
+    window.destroy();
+    flush_gtk_events();
+}
+
+/// **Wave 2-3: Bucket no-op preserves live objects and undo; different-color fill
+/// flattens cleanly and restores both pixels and objects on Undo.**
+fn run_bucket_noop_preserves_objects_and_undo_check() {
+    use crate::widgets::draw::DrawTool;
+
+    let window = gtk::Window::new();
+    window.set_default_size(320, 240);
+    let canvas = glib::Object::new::<LpDrawCanvas>();
+    window.set_child(Some(&canvas));
+    window.present();
+    flush_gtk_events();
+
+    // Cairo ARgb32 little-endian `[B, G, R, A]` = `[255, 0, 0, 255]` is opaque blue.
+    assert!(canvas.load_surface(make_surface(160, 120, |_, _| [255, 0, 0, 255])));
+    flush_gtk_events();
+    canvas.allocate(320, 240, -1, None);
+    flush_gtk_events();
+
+    canvas.set_color(gdk::RGBA::new(1.0, 0.0, 0.0, 1.0));
+    commit_rect_object(&canvas, (90.0, 60.0, 145.0, 110.0));
+    assert_eq!(layer_object_count(&canvas), 1);
+    assert!(layer_has_base(&canvas));
+
+    let flattened: std::rc::Rc<RefCell<Vec<u32>>> = std::rc::Rc::new(RefCell::new(Vec::new()));
+    let flattened_c = flattened.clone();
+    canvas.connect_local("objects-flattened", false, move |values| {
+        if let Some(count) = values.get(1).and_then(|v| v.get::<u32>().ok()) {
+            flattened_c.borrow_mut().push(count);
+        }
+        None
+    });
+
+    let undo_before = undo_depth(&canvas);
+    let same_blue = gdk::RGBA::new(0.0, 0.0, 1.0, 1.0);
+    assert!(
+        !canvas.imp().bucket_fill(20.0, 20.0, same_blue),
+        "same-color bucket_fill must return false"
+    );
+
+    canvas.set_tool(DrawTool::Bucket);
+    canvas.set_color(same_blue);
+    let (scale, ox, oy) = canvas.imp().fit().expect("canvas must be fitted");
+    canvas.imp().handle_click(ox + 20.0 * scale, oy + 20.0 * scale);
+    flush_gtk_events();
+
+    assert_eq!(layer_object_count(&canvas), 1, "no-op bucket must keep objects");
+    assert!(layer_has_base(&canvas), "no-op bucket must keep layer.base");
+    assert_eq!(undo_depth(&canvas), undo_before, "no-op bucket must not push undo");
+    assert!(
+        flattened.borrow().is_empty(),
+        "no-op bucket must not emit objects-flattened"
+    );
+    assert_eq!(read_layer_px(&canvas, 20, 20), [255, 0, 0, 255]);
+
+    // Now click Bucket with a different color (opaque green).
+    let diff_green = gdk::RGBA::new(0.0, 1.0, 0.0, 1.0);
+    canvas.set_color(diff_green);
+    canvas.imp().handle_click(ox + 20.0 * scale, oy + 20.0 * scale);
+    flush_gtk_events();
+
+    assert_eq!(
+        flattened.borrow().as_slice(),
+        &[1],
+        "effective bucket fill must emit objects-flattened(1)"
+    );
+    assert_eq!(layer_object_count(&canvas), 0);
+    assert!(!layer_has_base(&canvas));
+    assert_eq!(read_layer_px(&canvas, 20, 20), [0, 255, 0, 255]);
+
+    // Undo restores both pre-fill pixels and the re-editable object.
+    canvas.undo();
+    flush_gtk_events();
+    assert_eq!(
+        read_layer_px(&canvas, 20, 20),
+        [255, 0, 0, 255],
+        "first undo must restore un-filled background pixel"
+    );
+    if layer_object_count(&canvas) == 0 && undo_depth(&canvas) > undo_before {
+        canvas.undo();
+        flush_gtk_events();
+    }
+    assert_eq!(layer_object_count(&canvas), 1, "undo must restore editable object");
+    assert!(layer_has_base(&canvas), "undo must restore layer base");
+    assert_eq!(undo_depth(&canvas), undo_before);
+    assert_eq!(read_layer_px(&canvas, 20, 20), [255, 0, 0, 255]);
+    assert!(
+        read_layer_px(&canvas, 90, 60)[2] > 200,
+        "restored rectangle border must still render red"
+    );
+
+    window.close();
+    window.destroy();
+    flush_gtk_events();
+}
+
+/// **Wave 2-4: Locked-layer transient commit guards & `has_changes()` fidelity.**
+///
+/// Verify `has_changes()` returns `true` as soon as `active_text`, `active_callout`, or
+/// `floating_selection` is active (before committing). When the active layer is locked,
+/// each commit returns `false`, emits `layer-locked-blocked`, and preserves the draft
+/// intact; unlocking lets each commit succeed and preserve its content.
+fn run_locked_layer_transient_commits_and_has_changes_check() {
+    use crate::widgets::draw::DrawTool;
+    use crate::widgets::draw::objects::DrawObject;
+    use crate::widgets::draw::text::CalloutState;
+
+    let window = gtk::Window::new();
+    window.set_default_size(320, 240);
+    let canvas = glib::Object::new::<LpDrawCanvas>();
+    window.set_child(Some(&canvas));
+    window.present();
+    flush_gtk_events();
+
+    assert!(canvas.load_surface(make_surface(160, 120, |_, _| [255, 255, 255, 255])));
+    flush_gtk_events();
+    canvas.allocate(320, 240, -1, None);
+    flush_gtk_events();
+
+    assert!(!canvas.has_changes(), "fresh canvas must start clean");
+
+    let locked_hits = std::rc::Rc::new(std::cell::Cell::new(0u32));
+    let locked_hits_c = locked_hits.clone();
+    canvas.connect_local("layer-locked-blocked", false, move |_| {
+        locked_hits_c.set(locked_hits_c.get() + 1);
+        None
+    });
+
+    // A. active_text
+    canvas.set_tool(DrawTool::Text);
+    canvas.begin_text_at(20.0, 20.0);
+    canvas.set_active_text_content("Locked draft text");
+    assert!(canvas.is_text_editing());
+    assert!(
+        canvas.has_changes(),
+        "uncommitted active_text must mark canvas dirty via has_changes()"
+    );
+    assert!(canvas.set_layer_locked(0, true));
+    assert!(
+        !canvas.commit_active_text(),
+        "commit_active_text on locked layer must return false"
+    );
+    assert_eq!(locked_hits.get(), 1);
+    assert!(
+        canvas.is_text_editing(),
+        "failed locked commit must keep active_text draft intact"
+    );
+    assert!(canvas.has_changes());
+    assert!(canvas.set_layer_locked(0, false));
+    assert!(canvas.commit_active_text());
+    assert!(!canvas.is_text_editing());
+    assert_eq!(layer_object_count(&canvas), 1);
+    match last_object(&canvas) {
+        DrawObject::Text { state, .. } => assert_eq!(state.text, "Locked draft text"),
+        other => panic!("expected committed Text object, got {other:?}"),
+    }
+
+    // B. active_callout
+    canvas.mark_saved();
+    assert!(!canvas.has_changes());
+    let mut callout = CalloutState::new(
+        (20.0, 50.0, 130.0, 95.0),
+        (40.0, 112.0),
+        gdk::RGBA::new(1.0, 1.0, 0.85, 1.0),
+        gdk::RGBA::new(0.1, 0.1, 0.1, 1.0),
+        2.0,
+    );
+    callout.caption = "Locked callout draft".to_string();
+    canvas.set_active_callout(Some(callout));
+    assert!(canvas.has_active_callout());
+    assert!(
+        canvas.has_changes(),
+        "uncommitted active_callout must mark canvas dirty via has_changes()"
+    );
+    assert!(canvas.set_layer_locked(0, true));
+    assert!(
+        !canvas.commit_active_callout(),
+        "commit_active_callout on locked layer must return false"
+    );
+    assert_eq!(locked_hits.get(), 2);
+    assert!(
+        canvas.has_active_callout(),
+        "failed locked commit must keep active_callout draft intact"
+    );
+    assert!(canvas.has_changes());
+    assert!(canvas.set_layer_locked(0, false));
+    assert!(canvas.commit_active_callout());
+    assert!(!canvas.has_active_callout());
+    assert_eq!(layer_object_count(&canvas), 2);
+    match last_object(&canvas) {
+        DrawObject::Callout { state, .. } => assert_eq!(state.caption, "Locked callout draft"),
+        other => panic!("expected committed Callout object, got {other:?}"),
+    }
+
+    // C. floating_selection: paste distinctive red patch first, select it, mark saved, then lift.
+    let mut red_bytes = vec![0u8; 8 * 8 * 4];
+    for px in red_bytes.as_chunks_mut::<4>().0 {
+        *px = [0, 0, 255, 255];
+    }
+    let red_tex: gdk::Texture = gdk::MemoryTexture::new(
+        8,
+        8,
+        gdk::MemoryFormat::B8g8r8a8Premultiplied,
+        &glib::Bytes::from(&red_bytes),
+        32,
+    )
+    .upcast();
+    assert!(canvas.paste_texture(&red_tex));
+    flush_gtk_events();
+    assert_eq!(read_layer_px(&canvas, 4, 4), [0, 0, 255, 255]);
+
+    canvas.set_tool(DrawTool::Select);
+    let (scale, ox, oy) = canvas.imp().fit().expect("canvas must be fitted");
+    let sx = ox;
+    let sy = oy;
+    let ex = ox + 16.0 * scale;
+    let ey = oy + 16.0 * scale;
+    canvas.imp().handle_drag_begin(sx, sy);
+    canvas.imp().handle_drag_update(ex - sx, ey - sy, false);
+    canvas.imp().handle_drag_end(ex - sx, ey - sy, false);
+    release_gesture(&canvas);
+    flush_gtk_events();
+    assert!(canvas.has_selection());
+
+    canvas.mark_saved();
+    assert!(!canvas.has_changes());
+    assert!(canvas.lift_selection_as_floating());
+    assert!(canvas.has_floating_selection());
+    assert!(
+        canvas.has_changes(),
+        "uncommitted floating_selection must mark canvas dirty via has_changes()"
+    );
+    assert!(canvas.set_layer_locked(0, true));
+    assert!(
+        !canvas.commit_floating_selection(),
+        "commit_floating_selection on locked layer must return false"
+    );
+    assert_eq!(locked_hits.get(), 3);
+    assert!(
+        canvas.has_floating_selection(),
+        "failed locked commit must keep floating_selection intact"
+    );
+    assert!(canvas.has_changes());
+    assert!(canvas.set_layer_locked(0, false));
+    assert!(canvas.commit_floating_selection());
+    assert!(!canvas.has_floating_selection());
+    assert_eq!(
+        read_layer_px(&canvas, 4, 4),
+        [0, 0, 255, 255],
+        "unlocked floating_selection commit must preserve lifted red pixels"
+    );
+
+    window.close();
+    window.destroy();
+    flush_gtk_events();
+}
+
+/// **Wave 2-5: Transforms, merge/flatten `objects-flattened` + `active_object` clearing,
+/// Undo/Redo transient hygiene, and Delete-Layer Undo restoration of pixels + objects.**
+fn run_transforms_merge_flatten_undo_hygiene_and_delete_layer_check() {
+    use crate::widgets::draw::DrawTool;
+    use crate::widgets::draw::text::CalloutState;
+
+    let window = gtk::Window::new();
+    window.set_default_size(320, 240);
+    let canvas = glib::Object::new::<LpDrawCanvas>();
+    window.set_child(Some(&canvas));
+    window.present();
+    flush_gtk_events();
+
+    let flattened: std::rc::Rc<RefCell<Vec<u32>>> = std::rc::Rc::new(RefCell::new(Vec::new()));
+    let flattened_c = flattened.clone();
+    canvas.connect_local("objects-flattened", false, move |values| {
+        if let Some(count) = values.get(1).and_then(|v| v.get::<u32>().ok()) {
+            flattened_c.borrow_mut().push(count);
+        }
+        None
+    });
+
+    let prepare_single_selected = |canvas: &LpDrawCanvas| {
+        assert!(canvas.load_surface(make_surface(160, 120, |_, _| [255, 255, 255, 255])));
+        flush_gtk_events();
+        canvas.allocate(320, 240, -1, None);
+        flush_gtk_events();
+        commit_rect_object(canvas, (20.0, 20.0, 80.0, 70.0));
+        canvas.set_tool(DrawTool::Select);
+        assert!(canvas.test_select_object_at(50.0, 45.0));
+        assert_eq!(canvas.test_active_object_index(), Some(0));
+    };
+
+    // 1. flip_horizontal
+    prepare_single_selected(&canvas);
+    flattened.borrow_mut().clear();
+    assert!(canvas.flip_horizontal());
+    assert_eq!(flattened.borrow().as_slice(), &[1]);
+    assert_eq!(canvas.test_active_object_index(), None);
+
+    // 2. flip_vertical
+    prepare_single_selected(&canvas);
+    flattened.borrow_mut().clear();
+    assert!(canvas.flip_vertical());
+    assert_eq!(flattened.borrow().as_slice(), &[1]);
+    assert_eq!(canvas.test_active_object_index(), None);
+
+    // 3. rotate_90
+    prepare_single_selected(&canvas);
+    flattened.borrow_mut().clear();
+    assert!(canvas.rotate_90(true));
+    assert_eq!(flattened.borrow().as_slice(), &[1]);
+    assert_eq!(canvas.test_active_object_index(), None);
+
+    // 4. resize_image
+    prepare_single_selected(&canvas);
+    flattened.borrow_mut().clear();
+    assert!(canvas.resize_image(120, 90).is_ok());
+    assert_eq!(flattened.borrow().as_slice(), &[1]);
+    assert_eq!(canvas.test_active_object_index(), None);
+
+    // 5. apply_interactive_crop
+    prepare_single_selected(&canvas);
+    canvas.set_tool(DrawTool::Crop);
+    {
+        let mut slot = canvas.imp().crop_state.borrow_mut();
+        let st = slot.as_mut().expect("Crop tool must initialize crop_state");
+        st.rect = (10.0, 10.0, 120.0, 90.0);
+    }
+    assert_eq!(canvas.test_active_object_index(), Some(0));
+    flattened.borrow_mut().clear();
+    assert!(canvas.apply_interactive_crop().is_ok());
+    assert_eq!(flattened.borrow().as_slice(), &[1]);
+    assert_eq!(canvas.test_active_object_index(), None);
+
+    // 6. merge_down (objects on both lower & upper layers -> count 2)
+    prepare_single_selected(&canvas);
+    assert!(canvas.add_empty_layer(Some("Upper".to_string())));
+    commit_rect_object(&canvas, (40.0, 30.0, 110.0, 90.0));
+    canvas.set_tool(DrawTool::Select);
+    assert!(canvas.test_select_object_at(75.0, 60.0));
+    assert_eq!(canvas.test_active_object_index(), Some(0));
+    flattened.borrow_mut().clear();
+    assert!(canvas.merge_down(1));
+    assert_eq!(flattened.borrow().as_slice(), &[2]);
+    assert_eq!(canvas.test_active_object_index(), None);
+
+    // 7. flatten_layers (objects across 2 layers -> count 2)
+    prepare_single_selected(&canvas);
+    assert!(canvas.add_empty_layer(Some("Top".to_string())));
+    commit_rect_object(&canvas, (40.0, 30.0, 110.0, 90.0));
+    canvas.set_tool(DrawTool::Select);
+    assert!(canvas.test_select_object_at(75.0, 60.0));
+    assert_eq!(canvas.test_active_object_index(), Some(0));
+    flattened.borrow_mut().clear();
+    assert!(canvas.flatten_layers());
+    assert_eq!(flattened.borrow().as_slice(), &[2]);
+    assert_eq!(canvas.test_active_object_index(), None);
+
+    // Undo / Redo clears active_object and hidden_object.
+    assert!(canvas.load_surface(make_surface(160, 120, |_, _| [255, 255, 255, 255])));
+    flush_gtk_events();
+    canvas.allocate(320, 240, -1, None);
+    flush_gtk_events();
+    commit_rect_object(&canvas, (10.0, 10.0, 45.0, 45.0));
+    let callout = CalloutState::new(
+        (60.0, 20.0, 145.0, 70.0),
+        (80.0, 95.0),
+        gdk::RGBA::new(1.0, 1.0, 0.9, 1.0),
+        gdk::RGBA::new(0.1, 0.1, 0.1, 1.0),
+        2.0,
+    );
+    canvas.set_active_callout(Some(callout));
+    assert!(canvas.commit_active_callout());
+    assert_eq!(layer_object_count(&canvas), 2);
+
+    // Active object selected before undo -> cleared; selected before redo -> cleared.
+    canvas.set_tool(DrawTool::Select);
+    assert!(canvas.test_select_object_at(10.0, 10.0));
+    assert_eq!(canvas.test_active_object_index(), Some(0));
+    canvas.undo();
+    flush_gtk_events();
+    assert_eq!(canvas.test_active_object_index(), None);
+    assert!(canvas.test_select_object_at(10.0, 10.0));
+    assert_eq!(canvas.test_active_object_index(), Some(0));
+    canvas.redo();
+    flush_gtk_events();
+    assert_eq!(canvas.test_active_object_index(), None);
+    assert_eq!(canvas.test_hidden_object_index(), None);
+
+    // Double-click Callout sets hidden_object; undo clears hidden_object cleanly.
+    assert!(canvas.test_double_click_at(100.0, 45.0));
+    assert_eq!(canvas.test_hidden_object_index(), Some(1));
+    canvas.undo();
+    flush_gtk_events();
+    assert_eq!(canvas.test_hidden_object_index(), None);
+    assert_eq!(canvas.test_active_object_index(), None);
+    canvas.imp().set_hidden_object(0, Some(0));
+    assert_eq!(canvas.test_hidden_object_index(), Some(0));
+    canvas.redo();
+    flush_gtk_events();
+    assert_eq!(canvas.test_hidden_object_index(), None);
+
+    // Deleting a layer with BOTH raster pixels and an editable object, then Undo, restores BOTH.
+    assert!(canvas.load_surface(make_surface(160, 120, |_, _| [255, 255, 255, 255])));
+    flush_gtk_events();
+    canvas.allocate(320, 240, -1, None);
+    flush_gtk_events();
+    assert!(canvas.add_empty_layer(Some("Overlay".to_string())));
+    assert_eq!(canvas.layer_count(), 2);
+    assert_eq!(canvas.active_layer_index(), Some(1));
+
+    let mut red_bytes = vec![0u8; 12 * 12 * 4];
+    for px in red_bytes.as_chunks_mut::<4>().0 {
+        *px = [0, 0, 255, 255];
+    }
+    let red_tex: gdk::Texture = gdk::MemoryTexture::new(
+        12,
+        12,
+        gdk::MemoryFormat::B8g8r8a8Premultiplied,
+        &glib::Bytes::from(&red_bytes),
+        48,
+    )
+    .upcast();
+    assert!(canvas.paste_texture(&red_tex));
+    flush_gtk_events();
+    canvas.set_color(gdk::RGBA::new(0.0, 1.0, 0.0, 1.0));
+    commit_rect_object(&canvas, (50.0, 45.0, 120.0, 100.0));
+    assert_eq!(layer_object_count(&canvas), 1);
+    assert!(layer_has_base(&canvas));
+    assert_eq!(read_layer_px(&canvas, 4, 4), [0, 0, 255, 255]);
+
+    assert!(canvas.remove_active_layer());
+    flush_gtk_events();
+    assert_eq!(canvas.layer_count(), 1);
+    assert_eq!(canvas.active_layer_index(), Some(0));
+
+    canvas.undo();
+    flush_gtk_events();
+    assert_eq!(canvas.layer_count(), 2);
+    assert_eq!(canvas.active_layer_index(), Some(1));
+    assert_eq!(
+        layer_object_count(&canvas),
+        1,
+        "undoing deleted layer must restore its editable objects"
+    );
+    assert!(layer_has_base(&canvas));
+    assert_eq!(
+        read_layer_px(&canvas, 4, 4),
+        [0, 0, 255, 255],
+        "undoing deleted layer must restore its raster pixels"
+    );
+    assert!(canvas.imp().rebake_layer(1));
+    assert_eq!(read_layer_px(&canvas, 4, 4), [0, 0, 255, 255]);
+    assert!(read_layer_px(&canvas, 50, 45)[1] > 200);
+
+    window.close();
+    window.destroy();
+    flush_gtk_events();
+}
+
+/// **Wave 2-6: Callout double-click re-edit and live restyling of Highlight, Brush,
+/// and Callout objects.**
+fn run_callout_reedit_and_stroke_callout_restyle_check() {
+    use crate::widgets::draw::DrawTool;
+    use crate::widgets::draw::objects::DrawObject;
+    use crate::widgets::draw::text::CalloutState;
+
+    let window = gtk::Window::new();
+    window.set_default_size(360, 280);
+    let canvas = glib::Object::new::<LpDrawCanvas>();
+    window.set_child(Some(&canvas));
+    window.present();
+    flush_gtk_events();
+
+    assert!(canvas.load_surface(make_surface(240, 180, |_, _| [255, 255, 255, 255])));
+    flush_gtk_events();
+    canvas.allocate(360, 280, -1, None);
+    flush_gtk_events();
+
+    // 1. Callout double-click re-edit: cancel restores visibility, commit replaces slot in-place.
+    let mut callout = CalloutState::new(
+        (25.0, 20.0, 145.0, 80.0),
+        (45.0, 120.0),
+        gdk::RGBA::new(1.0, 1.0, 0.9, 1.0),
+        gdk::RGBA::new(0.1, 0.1, 0.1, 1.0),
+        2.0,
+    );
+    callout.caption = "Initial".to_string();
+    canvas.set_active_callout(Some(callout));
+    assert!(canvas.commit_active_callout());
+    flush_gtk_events();
+    assert_eq!(layer_object_count(&canvas), 1);
+
+    let before_bubble_patch = sample_layer_patch(&canvas, 35, 30, 100, 40);
+
+    assert!(canvas.test_double_click_at(85.0, 50.0));
+    assert!(canvas.has_active_callout());
+    assert_eq!(canvas.test_hidden_object_index(), Some(0));
+
+    canvas.cancel_active_callout();
+    flush_gtk_events();
+    assert!(!canvas.has_active_callout());
+    assert_eq!(canvas.test_hidden_object_index(), None);
+    assert_eq!(layer_object_count(&canvas), 1);
+
+    assert!(canvas.test_double_click_at(85.0, 50.0));
+    assert!(canvas.has_active_callout());
+    assert_eq!(canvas.test_hidden_object_index(), Some(0));
+    let mut edited = canvas
+        .active_callout()
+        .expect("double-click must populate active_callout");
+    edited.caption = "Edited XYZ".to_string();
+    edited.tail_tip = (120.0, 128.0);
+    canvas.set_active_callout(Some(edited));
+    assert!(canvas.commit_active_callout());
+    flush_gtk_events();
+    assert!(!canvas.has_active_callout());
+    assert_eq!(canvas.test_hidden_object_index(), None);
+    assert_eq!(
+        layer_object_count(&canvas),
+        1,
+        "callout re-edit commit must replace slot 0 in-place"
+    );
+    match last_object(&canvas) {
+        DrawObject::Callout { state, .. } => {
+            assert_eq!(state.caption, "Edited XYZ");
+            assert_eq!(state.tail_tip, (120.0, 128.0));
+        }
+        other => panic!("expected Callout object at slot 0, got {other:?}"),
+    }
+    let after_bubble_patch = sample_layer_patch(&canvas, 35, 30, 100, 40);
+    assert_ne!(
+        after_bubble_patch, before_bubble_patch,
+        "re-edited callout caption must re-render on the layer surface"
+    );
+
+    // 2. Highlight stroke live restyle keeps alpha == 0.35 and grouped == true while updating RGB.
+    canvas.set_tool(DrawTool::Highlight);
+    canvas.set_line_width(12.0);
+    canvas.set_color(gdk::RGBA::new(1.0, 1.0, 0.0, 1.0));
+    drag_stroke(&canvas, &[(20.0, 150.0), (140.0, 150.0)]);
+    assert_eq!(layer_object_count(&canvas), 2);
+
+    canvas.set_tool(DrawTool::Select);
+    assert!(canvas.test_select_object_at(80.0, 150.0));
+    assert_eq!(canvas.test_active_object_index(), Some(1));
+    canvas.set_color(gdk::RGBA::new(0.15, 0.85, 0.35, 0.95));
+    flush_gtk_events();
+    match last_object(&canvas) {
+        DrawObject::Stroke {
+            tool,
+            stroke_color,
+            alpha,
+            grouped,
+            ..
+        } => {
+            assert_eq!(tool, DrawTool::Highlight);
+            assert!(
+                (alpha - 0.35).abs() < 1e-6,
+                "Highlight restyle must keep alpha 0.35, got {alpha}"
+            );
+            assert!(grouped, "Highlight restyle must keep grouped == true");
+            assert!((stroke_color[0] - 0.15).abs() < 0.01);
+            assert!((stroke_color[1] - 0.85).abs() < 0.01);
+            assert!((stroke_color[2] - 0.35).abs() < 0.01);
+        }
+        other => panic!("expected Highlight Stroke object, got {other:?}"),
+    }
+
+    // 3. Brush stroke live restyle (`set_line_width` & `set_brush_softness`) updates pixels and undoes cleanly.
+    canvas.set_tool(DrawTool::Brush);
+    canvas.set_color(gdk::RGBA::new(0.9, 0.1, 0.1, 1.0));
+    canvas.set_line_width(4.0);
+    canvas.set_brush_softness(0.8);
+    drag_stroke(&canvas, &[(165.0, 40.0), (225.0, 40.0)]);
+    assert_eq!(layer_object_count(&canvas), 3);
+
+    let edge_before = read_layer_px(&canvas, 195, 32);
+    canvas.set_tool(DrawTool::Select);
+    assert!(canvas.test_select_object_at(195.0, 40.0));
+    assert_eq!(canvas.test_active_object_index(), Some(2));
+    canvas.set_line_width(22.0);
+    canvas.set_brush_softness(0.0);
+    flush_gtk_events();
+    match last_object(&canvas) {
+        DrawObject::Stroke {
+            tool,
+            width,
+            softness,
+            ..
+        } => {
+            assert_eq!(tool, DrawTool::Brush);
+            assert!(width >= 20.0, "expected updated brush width >= 20, got {width}");
+            assert!((softness - 0.0).abs() < 1e-6);
+        }
+        other => panic!("expected Brush Stroke object, got {other:?}"),
+    }
+    let edge_after = read_layer_px(&canvas, 195, 32);
+    assert_ne!(
+        edge_after, edge_before,
+        "widening selected Brush stroke must update pixels outside original narrow width"
+    );
+
+    // Undo both restyle steps (softness then width).
+    canvas.undo();
+    canvas.undo();
+    flush_gtk_events();
+    assert_eq!(
+        read_layer_px(&canvas, 195, 32),
+        edge_before,
+        "undoing Brush restyles must restore original pixel coverage"
+    );
+    match last_object(&canvas) {
+        DrawObject::Stroke {
+            width, softness, ..
+        } => {
+            assert!((width - 4.0).abs() < 0.1, "expected reverted width ~4.0, got {width}");
+            assert!((softness - 0.8).abs() < 1e-6);
+        }
+        other => panic!("expected Brush Stroke after undo, got {other:?}"),
+    }
+
+    // 4. Callout live restyle (`set_color`, `set_fill_color`, `set_line_width`).
+    canvas.set_tool(DrawTool::Select);
+    assert!(canvas.test_select_object_at(85.0, 50.0));
+    assert_eq!(canvas.test_active_object_index(), Some(0));
+    let new_stroke = gdk::RGBA::new(0.1, 0.2, 0.9, 1.0);
+    let new_fill = gdk::RGBA::new(0.85, 0.95, 0.75, 1.0);
+    canvas.set_color(new_stroke);
+    canvas.set_fill_color(new_fill);
+    canvas.set_line_width(8.0);
+    flush_gtk_events();
+    {
+        let slot = canvas.imp().layers.borrow();
+        let stack = slot.as_ref().expect("layer stack must exist");
+        let obj = &stack.layers[stack.active_index].objects[0];
+        match obj {
+            DrawObject::Callout { state, .. } => {
+                assert_eq!(state.stroke_color, new_stroke);
+                assert_eq!(state.text_color, new_stroke);
+                assert_eq!(state.fill_color, new_fill);
+                assert!((state.stroke_width - 8.0).abs() < 1e-6);
+            }
+            other => panic!("expected Callout object at index 0, got {other:?}"),
+        }
+    }
+
+    window.close();
+    window.destroy();
+    flush_gtk_events();
+}
+
+/// **Wave 2-7: Duplicate, Arrow Nudge, Object Copy/Cut/Paste (including locked refusals),
+/// live `LpEditWindow` Select context-bar sensitivity, `objects-flattened` wiring, and
+/// `shortcuts-dialog.ui` warning-free instantiation.**
+fn run_object_duplicate_nudge_clipboard_and_edit_window_controls_check() {
+    use crate::widgets::draw::DrawTool;
+
+    let window = gtk::Window::new();
+    window.set_default_size(360, 280);
+    let canvas = glib::Object::new::<LpDrawCanvas>();
+    window.set_child(Some(&canvas));
+    window.present();
+    flush_gtk_events();
+
+    assert!(canvas.load_surface(make_surface(240, 180, |_, _| [255, 255, 255, 255])));
+    flush_gtk_events();
+    canvas.allocate(360, 280, -1, None);
+    flush_gtk_events();
+
+    let locked_hits = std::rc::Rc::new(std::cell::Cell::new(0u32));
+    let locked_hits_c = locked_hits.clone();
+    canvas.connect_local("layer-locked-blocked", false, move |_| {
+        locked_hits_c.set(locked_hits_c.get() + 1);
+        None
+    });
+
+    commit_rect_object(&canvas, (20.0, 20.0, 80.0, 60.0));
+    canvas.set_tool(DrawTool::Select);
+    assert!(canvas.test_select_object_at(50.0, 40.0));
+    assert_eq!(canvas.test_active_object_index(), Some(0));
+
+    // 1. duplicate_active_object: +16/+16 offset, count 1 -> 2, and clean undo.
+    let orig_b = canvas.test_active_object_bounds().unwrap();
+    assert!(canvas.duplicate_active_object());
+    flush_gtk_events();
+    assert_eq!(layer_object_count(&canvas), 2);
+    assert_eq!(canvas.test_active_object_index(), Some(1));
+    let dup_b = canvas.test_active_object_bounds().unwrap();
+    assert!((dup_b.0 - (orig_b.0 + 16.0)).abs() < 0.01);
+    assert!((dup_b.1 - (orig_b.1 + 16.0)).abs() < 0.01);
+
+    canvas.undo();
+    flush_gtk_events();
+    assert_eq!(layer_object_count(&canvas), 1);
+
+    // 2. nudge_active_object(10.0, -5.0): shifts bounds and undoes cleanly.
+    assert!(canvas.test_select_object_at(50.0, 40.0));
+    let before_nudge = canvas.test_active_object_bounds().unwrap();
+    assert!(canvas.nudge_active_object(10.0, -5.0));
+    flush_gtk_events();
+    let after_nudge = canvas.test_active_object_bounds().unwrap();
+    assert!((after_nudge.0 - (before_nudge.0 + 10.0)).abs() < 0.01);
+    assert!((after_nudge.1 - (before_nudge.1 - 5.0)).abs() < 0.01);
+
+    canvas.undo();
+    flush_gtk_events();
+    assert!(canvas.test_select_object_at(50.0, 40.0));
+    let reverted = canvas.test_active_object_bounds().unwrap();
+    assert!((reverted.0 - before_nudge.0).abs() < 0.01);
+    assert!((reverted.1 - before_nudge.1).abs() < 0.01);
+
+    // 3. copy_active_object / paste_copied_object + locked paste/cut refusals.
+    assert!(canvas.copy_active_object().is_some());
+    assert!(canvas.paste_copied_object());
+    flush_gtk_events();
+    assert_eq!(layer_object_count(&canvas), 2);
+    assert_eq!(canvas.test_active_object_index(), Some(1));
+
+    assert!(canvas.set_layer_locked(0, true));
+    assert!(
+        !canvas.paste_copied_object(),
+        "locked layer must refuse paste_copied_object"
+    );
+    assert_eq!(locked_hits.get(), 1);
+    assert_eq!(layer_object_count(&canvas), 2);
+
+    // Drag a marquee selection on empty bottom-right canvas and verify locked cut_selection refuses.
+    let (scale, ox, oy) = canvas.imp().fit().expect("canvas must be fitted");
+    let sx = ox + 150.0 * scale;
+    let sy = oy + 120.0 * scale;
+    let ex = ox + 200.0 * scale;
+    let ey = oy + 160.0 * scale;
+    canvas.imp().handle_drag_begin(sx, sy);
+    canvas.imp().handle_drag_update(ex - sx, ey - sy, false);
+    canvas.imp().handle_drag_end(ex - sx, ey - sy, false);
+    release_gesture(&canvas);
+    flush_gtk_events();
+    assert!(canvas.has_selection());
+    assert!(
+        canvas.cut_selection().is_none(),
+        "locked layer must refuse cut_selection"
+    );
+    assert_eq!(
+        locked_hits.get(),
+        2,
+        "locked cut_selection must emit layer-locked-blocked"
+    );
+    assert!(canvas.set_layer_locked(0, false));
+
+    window.close();
+    window.destroy();
+    flush_gtk_events();
+
+    // 4. Live LpEditWindow widget tree: Select Z-order + Duplicate buttons, `objects-flattened`,
+    // and `shortcuts-dialog.ui` warning-free instantiation under `G_DEBUG=fatal-warnings`.
+    let shortcuts_builder = gtk::Builder::from_string(include_str!(
+        "../../../data/resources/shortcuts-dialog.ui"
+    ));
+    assert!(
+        shortcuts_builder
+            .object::<adw::ShortcutsDialog>("shortcuts_dialog")
+            .is_some(),
+        "shortcuts-dialog.ui must instantiate AdwShortcutsDialog cleanly"
+    );
+
+    let css = include_str!("../../../data/resources/edit.css");
+    let provider = gtk::CssProvider::new();
+    provider.load_from_string(css);
+    let registered_display = gdk::Display::default();
+    if let Some(ref display) = registered_display {
+        gtk::style_context_add_provider_for_display(
+            display,
+            &provider,
+            gtk::STYLE_PROVIDER_PRIORITY_USER + 1,
+        );
+    }
+
+    crate::widgets::LpWindow::ensure_type();
+    let edit_win = crate::widgets::LpEditWindow::new(crate::widgets::LpImage::new_still());
+    let gtk_win = gtk::Window::new();
+    gtk_win.set_default_size(1100, 720);
+    gtk_win.set_child(Some(&edit_win));
+    gtk_win.present();
+    flush_gtk_events();
+
+    fn find_descendants(
+        root: &gtk::Widget,
+        found_canvas: &mut Option<LpDrawCanvas>,
+        select_toggle: &mut Option<gtk::ToggleButton>,
+        z_order_btns: &mut Vec<gtk::Button>,
+    ) {
+        if let Some(c) = root.downcast_ref::<LpDrawCanvas>() {
+            *found_canvas = Some(c.clone());
+        }
+        if let Some(tb) = root.downcast_ref::<gtk::ToggleButton>()
+            && tb.icon_name().as_deref() == Some("edit-select-all-symbolic")
+        {
+            *select_toggle = Some(tb.clone());
+        }
+        if let Some(btn) = root.downcast_ref::<gtk::Button>()
+            && let Some(tip) = btn.tooltip_text()
+        {
+            let tip_s = tip.as_str();
+            if tip_s.contains("Bring to Front")
+                || tip_s.contains("Raise Object")
+                || tip_s.contains("Lower Object")
+                || tip_s.contains("Send to Back")
+                || tip_s.contains("Duplicate Object")
+            {
+                z_order_btns.push(btn.clone());
+            }
+        }
+        let mut child = root.first_child();
+        while let Some(c) = child {
+            let next = c.next_sibling();
+            find_descendants(&c, found_canvas, select_toggle, z_order_btns);
+            child = next;
+        }
+    }
+
+    let mut live_canvas: Option<LpDrawCanvas> = None;
+    let mut select_toggle: Option<gtk::ToggleButton> = None;
+    let mut z_order_btns: Vec<gtk::Button> = Vec::new();
+    find_descendants(
+        edit_win.upcast_ref::<gtk::Widget>(),
+        &mut live_canvas,
+        &mut select_toggle,
+        &mut z_order_btns,
+    );
+
+    let live_canvas = live_canvas.expect("LpEditWindow must contain LpDrawCanvas");
+    let select_toggle = select_toggle.expect("LpEditWindow must contain Select ToggleButton");
+    assert_eq!(
+        z_order_btns.len(),
+        5,
+        "LpEditWindow Select context bar must contain the 4 Z-order buttons + Duplicate button"
+    );
+
+    assert!(live_canvas.load_surface(make_surface(160, 120, |_, _| [255, 255, 255, 255])));
+    flush_gtk_events();
+    select_toggle.set_active(true);
+    flush_gtk_events();
+    assert!(!live_canvas.has_active_object());
+    for btn in &z_order_btns {
+        assert!(
+            !btn.is_sensitive(),
+            "Select context-bar Z-order/Duplicate buttons must start insensitive with no selection"
+        );
+    }
+
+    commit_rect_object(&live_canvas, (15.0, 15.0, 75.0, 55.0));
+    commit_rect_object(&live_canvas, (85.0, 20.0, 140.0, 80.0));
+    select_toggle.set_active(true);
+    flush_gtk_events();
+    assert!(live_canvas.test_select_object_at(45.0, 35.0));
+    flush_gtk_events();
+    for btn in &z_order_btns {
+        assert!(
+            btn.is_sensitive(),
+            "Select context-bar Z-order/Duplicate buttons must become sensitive when an object is selected"
+        );
+    }
+
+    let flattened_counts: std::rc::Rc<RefCell<Vec<u32>>> =
+        std::rc::Rc::new(RefCell::new(Vec::new()));
+    let flattened_counts_c = flattened_counts.clone();
+    live_canvas.connect_local("objects-flattened", false, move |values| {
+        if let Some(count) = values.get(1).and_then(|v| v.get::<u32>().ok()) {
+            flattened_counts_c.borrow_mut().push(count);
+        }
+        None
+    });
+    assert!(live_canvas.flip_horizontal());
+    flush_gtk_events();
+    assert_eq!(flattened_counts.borrow().as_slice(), &[2]);
+
+    gtk_win.close();
+    gtk_win.destroy();
+    flush_gtk_events();
+    if let Some(ref display) = registered_display {
+        gtk::style_context_remove_provider_for_display(display, &provider);
+    }
 }

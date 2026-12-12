@@ -638,6 +638,17 @@ pub(super) fn place_text_object(
     }
 }
 
+/// Extension mirroring `TextBoxState::to_active_text` for double-click Callout re-edit.
+pub(super) trait CalloutStateExt {
+    fn to_active_callout(&self) -> CalloutState;
+}
+
+impl CalloutStateExt for CalloutState {
+    fn to_active_callout(&self) -> CalloutState {
+        self.clone()
+    }
+}
+
 /// Topmost-first hit test. Iterates in reverse because paint order is insertion
 /// order, so the last-painted object is the one the user sees on top.
 pub(super) fn hit_test_topmost(objects: &[DrawObject], p: (f64, f64), slack: f64) -> Option<usize> {
@@ -2459,7 +2470,7 @@ mod tests {
             outline_width: 3.0,
             pill_bg_color: Some(gdk::RGBA::new(1.0, 0.9, 0.2, 1.0)),
             drop_shadow: true,
-            ..plain_wrapped
+            ..plain_wrapped.clone()
         };
         let obj = DrawObject::new_text(
             styled_wrapped.clone(),
@@ -2505,5 +2516,92 @@ mod tests {
             after_h >= before_h,
             "narrowing box_width should keep or grow wrapped height: {before_h} -> {after_h}"
         );
+
+        // On a narrow (<1000 px) layer, `refresh_bounds_for_width(Some(layer_width))`
+        // must wrap against the real layer width even as `x` shifts toward the edge.
+        let narrow = TextBoxState {
+            x: 10.0,
+            y: 10.0,
+            box_width: None,
+            ..plain_wrapped
+        };
+        let mut narrow_obj = DrawObject::new_text(narrow, gdk::RGBA::BLACK, None, Some(140.0));
+        let narrow_h0 = narrow_obj.bounds().3 - narrow_obj.bounds().1;
+        narrow_obj.translate(50.0, 0.0);
+        narrow_obj.refresh_bounds_for_width(Some(140.0));
+        let narrow_h1 = narrow_obj.bounds().3 - narrow_obj.bounds().1;
+        assert!(
+            narrow_h1 > narrow_h0,
+            "translating right on narrow layer (140px) must re-wrap taller: {narrow_h0} -> {narrow_h1}"
+        );
+    }
+
+    #[test]
+    fn unit_callout_reedit_replace_translate_and_restyle_dirty_bounds() {
+        let initial = CalloutState::new(
+            (20.0, 30.0, 120.0, 90.0),
+            (40.0, 125.0),
+            gdk::RGBA::new(1.0, 1.0, 0.9, 1.0),
+            gdk::RGBA::new(0.1, 0.2, 0.3, 1.0),
+            3.0,
+        );
+        let obj = DrawObject::Callout {
+            state: initial.clone(),
+            clip: None,
+        };
+        let mut objects = vec![obj];
+
+        let mut edited = initial.to_active_callout();
+        edited.caption = "Updated".to_string();
+        edited.stroke_width = 10.0;
+        edited.fill_color = gdk::RGBA::new(0.2, 0.6, 0.9, 1.0);
+        let mut replacement = DrawObject::Callout {
+            state: edited,
+            clip: None,
+        };
+        let dirty = union_rect(objects[0].bounds(), replacement.bounds());
+        place_text_object(&mut objects, Some(0), replacement.clone());
+        assert_eq!(objects.len(), 1, "re-edit replace must keep count at 1");
+
+        // Verify rebake_rect matches full rebake across Callout + restyled Stroke.
+        let mut stroke = stroke_object(vec![(40.0, 40.0), (140.0, 110.0)], 6.0);
+        if let DrawObject::Stroke {
+            tool,
+            stroke_color,
+            alpha,
+            grouped,
+            softness,
+            ..
+        } = &mut stroke
+        {
+            *tool = DrawTool::Brush;
+            *stroke_color = [0.0, 0.8, 0.4, 0.5];
+            *alpha = 0.5;
+            *grouped = true;
+            *softness = 0.8;
+        }
+        replacement.translate(12.0, 8.0);
+        assert!(dirty.2 > dirty.0 && dirty.3 > dirty.1);
+
+        let mut partial = Layer::for_test(200, 200);
+        let mut full = Layer::for_test(200, 200);
+        assert!(partial.ensure_base() && full.ensure_base());
+        partial.objects = vec![objects[0].clone(), stroke.clone()];
+        full.objects = partial.objects.clone();
+        assert!(partial.rebake());
+        assert!(full.rebake());
+
+        let old_b = partial.objects[0].bounds();
+        partial.objects[0] = replacement.clone();
+        full.objects[0] = replacement;
+        let new_b = partial.objects[0].bounds();
+        assert!(partial.rebake_rect(Some(union_rect(old_b, new_b))));
+        assert!(full.rebake());
+
+        partial.surface.flush();
+        full.surface.flush();
+        let pd = partial.surface.data().unwrap();
+        let fd = full.surface.data().unwrap();
+        assert_eq!(&*pd, &*fd, "partial callout rebake must match full rebake");
     }
 }

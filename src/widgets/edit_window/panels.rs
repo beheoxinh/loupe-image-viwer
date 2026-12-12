@@ -266,23 +266,6 @@ async fn load_file_as_surface(file: gio::File) -> Result<cairo::ImageSurface, St
     Ok(surface)
 }
 
-fn clone_cairo_surface(src: &cairo::ImageSurface) -> Option<cairo::ImageSurface> {
-    src.flush();
-    let w = src.width();
-    let h = src.height();
-    if w < 1 || h < 1 {
-        return None;
-    }
-    let dst = cairo::ImageSurface::create(cairo::Format::ARgb32, w, h).ok()?;
-    let cr = cairo::Context::new(&dst).ok()?;
-    cr.set_operator(cairo::Operator::Source);
-    let _ = cr.set_source_surface(src, 0.0, 0.0);
-    let _ = cr.paint();
-    drop(cr);
-    dst.flush();
-    Some(dst)
-}
-
 fn append_rounded_rect(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
     let radius = r.max(0.0).min(w * 0.5).min(h * 0.5);
     if radius <= 0.1 {
@@ -2571,14 +2554,13 @@ impl LayoutPanel {
                         backdrop,
                     };
                     let count = tmpl.slot_count();
-                    let cloned_slots: Vec<Option<cairo::ImageSurface>> = slots_rc
-                        .borrow()
-                        .iter()
-                        .take(count)
-                        .map(|opt| opt.as_ref().and_then(clone_cairo_surface))
-                        .collect();
+                    let result = {
+                        let slots = slots_rc.borrow();
+                        let slice = &slots[..count.min(slots.len())];
+                        canvas_c.apply_collage(slice, &cfg, out_w, out_h)
+                    };
 
-                    if let Err(err) = canvas_c.apply_collage(&cloned_slots, &cfg, out_w, out_h) {
+                    if let Err(err) = result {
                         window.window_show_toast(
                             &format!("{}: {err}", collage_failed_msg),
                             adw::ToastPriority::Normal,

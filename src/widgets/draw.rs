@@ -63,7 +63,7 @@ use history::{
     UndoHistory, UndoPixels, UndoSnapshot, UndoTransform, restore_snapshot,
 };
 use layers::{Layer, LayerStack, clone_surface};
-use objects::{DrawObject, Rect, hit_test_topmost, union_rect};
+use objects::{CalloutStateExt, DrawObject, Rect, hit_test_topmost, place_text_object, union_rect};
 use layout::{
     apply_canvas_layout, apply_straighten_and_crop, compute_paste_placement, crop_layer_stack,
     encode_cropped_png, flip_layer_stack_horizontal, flip_layer_stack_vertical,
@@ -309,6 +309,13 @@ mod imp {
         /// index into ONE layer's vec, so it must be cleared wherever
         /// `active_object` is cleared.
         pub(super) editing_text_object: Cell<Option<usize>>,
+        /// When set, the active callout editor is EDITING an existing
+        /// [`DrawObject::Callout`] at `(layer_index, object_index)` instead of
+        /// creating a new one.
+        pub(super) editing_callout_object: Cell<Option<(usize, usize)>>,
+        /// Cloned `DrawObject` for intra-app copy/cut/paste so copied objects
+        /// return re-editably instead of flattening to pixels.
+        pub(super) copied_object: RefCell<Option<DrawObject>>,
     }
 
     impl Default for LpDrawCanvas {
@@ -400,6 +407,8 @@ mod imp {
                 object_drag_orig: Cell::new(None),
                 object_resize_orig: RefCell::new(None),
                 editing_text_object: Cell::new(None),
+                editing_callout_object: Cell::new(None),
+                copied_object: RefCell::new(None),
             }
         }
     }
@@ -636,8 +645,7 @@ mod imp {
                             }
                         }
                         gdk::Key::Left | gdk::Key::Right | gdk::Key::Up | gdk::Key::Down
-                            if imp.tool.get() == DrawTool::Move
-                                && imp.active_text.borrow().is_none()
+                            if imp.active_text.borrow().is_none()
                                 && imp.active_callout.borrow().is_none() =>
                         {
                             let step = if state.contains(gdk::ModifierType::SHIFT_MASK) {
@@ -652,7 +660,13 @@ mod imp {
                                 gdk::Key::Down => (0, step),
                                 _ => (0, 0),
                             };
-                            if canvas.nudge_active_layer(dx, dy) {
+                            if imp.tool.get() == DrawTool::Select && canvas.has_active_object() {
+                                let _ = canvas.nudge_active_object(dx as f64, dy as f64);
+                                return glib::Propagation::Stop;
+                            }
+                            if imp.tool.get() == DrawTool::Move
+                                && canvas.nudge_active_layer(dx, dy)
+                            {
                                 return glib::Propagation::Stop;
                             }
                         }
@@ -684,6 +698,8 @@ mod imp {
             self.smooth_stroke.borrow_mut().clear();
             *self.cached_text_layout.borrow_mut() = None;
             *self.cached_rich_text_layout.borrow_mut() = None;
+            *self.copied_object.borrow_mut() = None;
+            self.editing_callout_object.set(None);
             *self.adjustment_proxy_parts.borrow_mut() = None;
             *self.adjustment_proxy_active_scratch.borrow_mut() = None;
             *self.adjustment_proxy_dst.borrow_mut() = None;
@@ -1333,7 +1349,7 @@ impl LpDrawCanvas {
     ///
     /// Emits `preview-blocked` so the UI can raise a toast instead of leaving the
     /// click looking dead. Returns `true` when the caller must bail out.
-    fn refuses_while_preview_armed(&self) -> bool {
+    pub(super) fn refuses_while_preview_armed(&self) -> bool {
         if self.has_pending_live_adjustments() {
             self.emit_by_name::<()>("preview-blocked", &[]);
             true
@@ -1362,7 +1378,7 @@ impl LpDrawCanvas {
         }
         // The object index refers to the layer being removed, so it can never be
         // carried over to whichever layer becomes active next.
-        self.imp().active_object.set(None);
+        self.imp().set_active_object(None);
         self.mutate_layers(|stack| stack.remove_active_layer())
     }
 
@@ -1389,7 +1405,7 @@ impl LpDrawCanvas {
             // `active_object` indexes the OLD layer's object vec, so it must be
             // dropped: left stale it would point at an unrelated object on the new
             // layer, and Delete would then remove something the user never picked.
-            self.imp().active_object.set(None);
+            self.imp().set_active_object(None);
             self.imp().object_drag_orig.set(None);
             // Same for a resize in flight: its object index and saved original both
             // belong to the layer being left behind.
@@ -1569,9 +1585,7 @@ impl LpDrawCanvas {
         };
         let (before, after, clear_active_selection) = transition;
         if clear_active_selection {
-            imp.active_object.set(None);
-            imp.object_drag_orig.set(None);
-            *imp.object_resize_orig.borrow_mut() = None;
+            imp.reset_transient_object_state(0);
         }
         imp.history.borrow_mut().push_action(
             UndoAction::UndoLayerProps {
@@ -2263,14 +2277,10 @@ impl LpDrawCanvas {
         let Some(callout) = imp.active_callout.borrow_mut().take() else {
             return false;
         };
+        let editing = imp.editing_callout_object.take();
+        imp.clear_hidden_objects();
         self.set_cursor_from_name(Some(tool_cursor(imp.tool.get())));
 
-        // The callout becomes a real OBJECT, so this is a pure object-list mutation
-        // followed by a rebake. The old code painted the bubble straight into
-        // `layer.surface`, which is why it needed a flatten, a `push_undo`, and a
-        // `discard_last` on every failure path — a callout made of pixels could not be
-        // undone without all that. As an object it is re-editable and costs one
-        // `UndoObjects` entry.
         let (index, local) = {
             let slot = imp.layers.borrow();
             let Some(stack) = slot.as_ref() else {
@@ -2283,9 +2293,6 @@ impl LpDrawCanvas {
             };
             let ox = layer.offset_x as f64;
             let oy = layer.offset_y as f64;
-            // Object geometry is LAYER-LOCAL. Both the bubble and the tail move: the
-            // tail is what makes it a callout, and leaving it in canvas coordinates
-            // would pin it to the wrong corner.
             let mut local = callout.clone();
             local.bubble_rect = (
                 callout.bubble_rect.0 - ox,
@@ -2297,12 +2304,14 @@ impl LpDrawCanvas {
             (stack.active_index, local)
         };
 
-        // Read the clip with NO borrow held: `local_selection_clip` takes
-        // `self.layers.borrow()`, so calling it inside the `borrow_mut()` below would
-        // be a shared borrow under a unique one. Same ordering as `commit_active_text`.
         let clip = imp.local_selection_clip(index);
+        let replace_idx = editing
+            .filter(|&(edit_layer, edit_idx)| {
+                edit_layer == index && imp.layer_object_is_callout(edit_idx, index)
+            })
+            .map(|(_, edit_idx)| edit_idx);
 
-        let before_list = {
+        let (before_list, dirty) = {
             let mut slot = imp.layers.borrow_mut();
             let Some(layer) = slot.as_mut().and_then(|s| s.layers.get_mut(index)) else {
                 self.queue_draw();
@@ -2313,44 +2322,32 @@ impl LpDrawCanvas {
                 return false;
             }
             let before = layer.objects.clone();
-            layer.objects.push(DrawObject::Callout {
-                state: local,
-                clip,
-            });
-            before
+            let old_bounds = replace_idx
+                .and_then(|idx| layer.objects.get(idx))
+                .map(DrawObject::bounds);
+            let new_object = DrawObject::Callout { state: local, clip };
+            let new_bounds = new_object.bounds();
+            place_text_object(&mut layer.objects, replace_idx, new_object);
+            let dirty = old_bounds
+                .map(|ob| union_rect(ob, new_bounds))
+                .unwrap_or(new_bounds);
+            (before, dirty)
         };
 
-        if !imp.rebake_layer(index) {
-            // Roll the list back so a failed bake cannot leave an object claiming
-            // pixels that were never painted.
+        if !imp.rebake_layer_dirty(index, Some(dirty)) {
             let mut slot = imp.layers.borrow_mut();
             if let Some(layer) = slot.as_mut().and_then(|s| s.layers.get_mut(index)) {
                 layer.objects = before_list;
-                let _ = layer.rebake();
+                if layer.objects.is_empty() {
+                    layer.base = None;
+                }
+                let _ = layer.rebake_rect(Some(dirty));
             }
             self.queue_draw();
             return false;
         }
 
-        let (after_list, base_after) = {
-            let slot = imp.layers.borrow();
-            slot.as_ref()
-                .and_then(|s| s.layers.get(index))
-                .map(|l| (l.objects.clone(), l.base.clone()))
-                .unwrap_or_default()
-        };
-        imp.history.borrow_mut().push_action(
-            UndoAction::UndoObjects {
-                layer_index: index,
-                before: before_list,
-                after: after_list,
-                base_change: BaseChange(base_after),
-            },
-            None,
-        );
-
-        imp.invalidate_display_all();
-        imp.mark_changed();
+        imp.push_undo_objects(index, before_list);
         true
     }
 
@@ -2359,6 +2356,8 @@ impl LpDrawCanvas {
         let had = imp.active_callout.borrow_mut().take().is_some();
         *imp.callout_drag_orig.borrow_mut() = None;
         imp.callout_creating_start.set(None);
+        imp.editing_callout_object.set(None);
+        imp.clear_hidden_objects();
         if had {
             self.set_cursor_from_name(Some(tool_cursor(imp.tool.get())));
             self.queue_draw();
@@ -2613,11 +2612,31 @@ impl LpDrawCanvas {
                 *tc = color;
                 true
             }
-            // A callout carries its own fill/stroke/text colours, which are set in the
-            // callout editor, so the shape colour must not overwrite them.
-            DrawObject::Callout { .. } => false,
-            // A stroke captures its own width, colour, softness and alpha at commit.
-            DrawObject::Stroke { .. } => false,
+            DrawObject::Callout { state, .. } => {
+                state.stroke_color = color;
+                state.text_color = color;
+                true
+            }
+            DrawObject::Stroke {
+                tool,
+                stroke_color,
+                alpha,
+                grouped,
+                ..
+            } => {
+                if *tool == DrawTool::Highlight {
+                    stroke_color[0] = c[0];
+                    stroke_color[1] = c[1];
+                    stroke_color[2] = c[2];
+                    *alpha = 0.35;
+                    *grouped = true;
+                } else {
+                    *stroke_color = c;
+                    *alpha = c[3];
+                    *grouped = *alpha < 1.0 - f64::EPSILON;
+                }
+                true
+            }
         });
         if !restyled && (imp.active_text.borrow().is_some() || imp.preview.borrow().is_some()) {
             self.queue_draw();
@@ -2638,10 +2657,19 @@ impl LpDrawCanvas {
                 true
             }
             DrawObject::Text { .. } => false,
-            // Stroke width of a bubble is `stroke_width`, set in the callout editor.
-            DrawObject::Callout { .. } => false,
-            // A stroke captures its own width, colour, softness and alpha at commit.
-            DrawObject::Stroke { .. } => false,
+            DrawObject::Callout { state, .. } => {
+                state.stroke_width = clamped;
+                true
+            }
+            DrawObject::Stroke { tool, width: w, .. } => {
+                let target = stroke_line_width(*tool, clamped);
+                if (*w - target).abs() < f64::EPSILON {
+                    false
+                } else {
+                    *w = target;
+                    true
+                }
+            }
         });
     }
 
@@ -2725,7 +2753,10 @@ impl LpDrawCanvas {
                 true
             }
             DrawObject::Text { .. } => false,
-            DrawObject::Callout { .. } => false,
+            DrawObject::Callout { state, .. } => {
+                state.fill_color = color;
+                true
+            }
             // A stroke captures its own width, colour, softness and alpha at commit.
             DrawObject::Stroke { .. } => false,
         });
@@ -2745,6 +2776,17 @@ impl LpDrawCanvas {
             0.45
         };
         self.imp().brush_softness.set(clamped);
+        self.imp().with_active_object(|obj| match obj {
+            DrawObject::Stroke {
+                tool: DrawTool::Brush,
+                softness: s,
+                ..
+            } => {
+                *s = clamped;
+                true
+            }
+            _ => false,
+        });
     }
 
     pub fn brush_softness(&self) -> f64 {
@@ -4250,6 +4292,14 @@ impl LpDrawCanvas {
         true
     }
 
+    pub fn has_active_object(&self) -> bool {
+        self.imp().active_object.get().is_some()
+    }
+
+    pub(super) fn emit_layer_locked_blocked(&self) {
+        self.emit_by_name::<()>("layer-locked-blocked", &[]);
+    }
+
     /// Delete the selected object, or fall back to the selected PIXELS.
     ///
     /// The object wins because it is the more specific selection: if the user
@@ -4257,6 +4307,137 @@ impl LpDrawCanvas {
     /// underneath it.
     pub fn delete_selected_object(&self) -> bool {
         self.imp().delete_active_object()
+    }
+
+    /// Clone the selected object, offset by `(+16, +16)`, insert above it, and select it.
+    pub fn duplicate_active_object(&self) -> bool {
+        if self.refuses_while_preview_armed() {
+            return false;
+        }
+        if self.is_text_editing() {
+            let _ = self.commit_active_text();
+        }
+        if self.has_active_callout() {
+            let _ = self.commit_active_callout();
+        }
+        self.imp().duplicate_active_object()
+    }
+
+    /// Nudge the selected object by `(dx, dy)` in layer-local pixels as one undo step.
+    pub fn nudge_active_object(&self, dx: f64, dy: f64) -> bool {
+        if (dx == 0.0 && dy == 0.0) || !dx.is_finite() || !dy.is_finite() {
+            return false;
+        }
+        self.imp().with_active_object(|obj| {
+            obj.translate(dx, dy);
+            true
+        })
+    }
+
+    /// Clone the selected object into intra-app storage and render its tight bounds
+    /// onto a transparent texture for external clipboard compatibility.
+    pub fn copy_active_object(&self) -> Option<gdk::Texture> {
+        let imp = self.imp();
+        let idx = imp.active_object.get()?;
+        let (obj, layer_width) = {
+            let slot = imp.layers.borrow();
+            let stack = slot.as_ref()?;
+            let layer = stack.layers.get(stack.active_index)?;
+            let obj = layer.objects.get(idx)?.clone();
+            (obj, layer.surface.width().max(1) as f64)
+        };
+
+        let (bx0, by0, bx1, by1) = obj.bounds();
+        let x0 = bx0.floor();
+        let y0 = by0.floor();
+        let x1 = bx1.ceil();
+        let y1 = by1.ceil();
+        if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() {
+            return None;
+        }
+        let w = (x1 - x0).ceil().max(1.0) as i32;
+        let h = (y1 - y0).ceil().max(1.0) as i32;
+        if canvas_size_error(w, h).is_some() {
+            return None;
+        }
+
+        let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, w, h).ok()?;
+        {
+            let cr = cairo::Context::new(&surf).ok()?;
+            cr.translate(-x0, -y0);
+            obj.paint(&cr, layer_width);
+        }
+        surf.flush();
+        let texture: gdk::Texture = build_memory_texture_from_surface(&mut surf)?.upcast();
+        *imp.copied_object.borrow_mut() = Some(obj);
+        Some(texture)
+    }
+
+    pub fn clear_copied_object(&self) {
+        *self.imp().copied_object.borrow_mut() = None;
+    }
+
+    /// Paste the stored `copied_object` onto the active layer translated by `(+16, +16)`.
+    pub fn paste_copied_object(&self) -> bool {
+        if self.refuses_while_preview_armed() {
+            return false;
+        }
+        let imp = self.imp();
+        let Some(mut pasted) = imp.copied_object.borrow().clone() else {
+            return false;
+        };
+        if imp.image_size().is_none() {
+            return false;
+        }
+        if !imp.active_layer_editable() {
+            self.emit_by_name::<()>("layer-locked-blocked", &[]);
+            return false;
+        }
+        if self.is_text_editing() {
+            let _ = self.commit_active_text();
+        }
+        if self.has_active_callout() {
+            let _ = self.commit_active_callout();
+        }
+        let _ = self.commit_floating_selection();
+
+        pasted.translate(16.0, 16.0);
+        let Some((layer_index, before, new_idx, dirty)) = ({
+            let mut slot = imp.layers.borrow_mut();
+            slot.as_mut().and_then(|stack| {
+                let layer_index = stack.active_index;
+                let layer = stack.layers.get_mut(layer_index)?;
+                if layer.locked || !layer.ensure_base() {
+                    return None;
+                }
+                let layer_width = layer.surface.width() as f64;
+                pasted.refresh_bounds_for_width(Some(layer_width));
+                let dirty = pasted.bounds();
+                let before = layer.objects.clone();
+                let new_idx = layer.objects.len();
+                layer.objects.push(pasted.clone());
+                Some((layer_index, before, new_idx, dirty))
+            })
+        }) else {
+            return false;
+        };
+
+        if !imp.rebake_layer_dirty(layer_index, Some(dirty)) {
+            let mut slot = imp.layers.borrow_mut();
+            if let Some(layer) = slot.as_mut().and_then(|s| s.layers.get_mut(layer_index)) {
+                layer.objects = before;
+                if layer.objects.is_empty() {
+                    layer.base = None;
+                }
+                let _ = layer.rebake_rect(Some(dirty));
+            }
+            return false;
+        }
+
+        *imp.copied_object.borrow_mut() = Some(pasted);
+        imp.set_active_object(Some(new_idx));
+        imp.push_undo_objects(layer_index, before);
+        true
     }
 
     /// Move the selected object one step towards the top of its layer.
@@ -4294,9 +4475,11 @@ impl LpDrawCanvas {
         let Some(selection) = self.selection() else {
             return false;
         };
-        if !self.imp().selection_intersects_canvas(selection)
-            || !self.imp().active_layer_editable()
-        {
+        if !self.imp().selection_intersects_canvas(selection) {
+            return false;
+        }
+        if !self.imp().active_layer_editable() {
+            self.emit_by_name::<()>("layer-locked-blocked", &[]);
             return false;
         }
 
@@ -4309,8 +4492,17 @@ impl LpDrawCanvas {
 
     /// Cut the selection and return it as PNG data for the clipboard.
     pub fn cut_selection(&self) -> Option<Vec<u8>> {
+        self.commit_active_text();
+        self.commit_active_callout();
         self.commit_floating_selection();
         let selection = self.selection()?;
+        if !self.imp().selection_intersects_canvas(selection) {
+            return None;
+        }
+        if !self.imp().active_layer_editable() {
+            self.emit_by_name::<()>("layer-locked-blocked", &[]);
+            return None;
+        }
         let cropped = self.cropped_png(selection)?;
         self.delete_selection();
         Some(cropped)
@@ -4318,6 +4510,8 @@ impl LpDrawCanvas {
 
     /// Copy the selection, or the whole image when nothing is selected.
     pub fn copy_selection(&self) -> Option<Vec<u8>> {
+        self.commit_active_text();
+        self.commit_active_callout();
         self.commit_floating_selection();
         let selection = self.selection().or_else(|| {
             let (width, height) = self.imp().image_size()?;
@@ -4367,6 +4561,7 @@ impl LpDrawCanvas {
             return false;
         };
         if !self.imp().active_layer_editable() {
+            self.emit_by_name::<()>("layer-locked-blocked", &[]);
             return false;
         }
         let Some((target_x, target_y, width, height)) =
@@ -4571,6 +4766,7 @@ impl LpDrawCanvas {
         self.commit_active_callout();
         self.commit_floating_selection();
         if !self.imp().active_layer_editable() {
+            self.emit_by_name::<()>("layer-locked-blocked", &[]);
             return false;
         }
         // A filter rewrites layer pixels in place, so live objects must be baked first
@@ -4719,6 +4915,69 @@ impl LpDrawCanvas {
         with_export_surface(stack, &pending, |surf_ref| {
             encode_cropped_png(surf_ref, float, selection)
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_drag_image(&self, x0: f64, y0: f64, x1: f64, y1: f64) {
+        let Some((scale, ox, oy)) = self.imp().fit() else {
+            return;
+        };
+        let wx0 = ox + x0 * scale;
+        let wy0 = oy + y0 * scale;
+        let wx1 = ox + x1 * scale;
+        let wy1 = oy + y1 * scale;
+        self.imp().handle_drag_begin(wx0, wy0);
+        self.imp().handle_drag_update(wx1 - wx0, wy1 - wy0, false);
+        self.imp().handle_drag_end(wx1 - wx0, wy1 - wy0, false);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_select_object_at(&self, image_x: f64, image_y: f64) -> bool {
+        let Some((idx, _)) = self.imp().hit_test_active_object((image_x, image_y)) else {
+            self.imp().set_active_object(None);
+            return false;
+        };
+        self.imp().set_active_object(Some(idx));
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_double_click_at(&self, image_x: f64, image_y: f64) -> bool {
+        let Some((scale, ox, oy)) = self.imp().fit() else {
+            return false;
+        };
+        self.imp()
+            .begin_text_object_edit(ox + image_x * scale, oy + image_y * scale)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_active_layer_object_count(&self) -> usize {
+        self.imp()
+            .layers
+            .borrow()
+            .as_ref()
+            .and_then(|s| s.active_layer())
+            .map_or(0, |l| l.objects.len())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_active_object_index(&self) -> Option<usize> {
+        self.imp().active_object.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_active_object_bounds(&self) -> Option<(f64, f64, f64, f64)> {
+        self.imp().active_object_bounds()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_hidden_object_index(&self) -> Option<usize> {
+        self.imp()
+            .layers
+            .borrow()
+            .as_ref()
+            .and_then(|s| s.active_layer())
+            .and_then(|l| l.hidden_object)
     }
 }
 
@@ -4951,6 +5210,52 @@ impl imp::LpDrawCanvas {
         )
     }
 
+    fn layer_object_is_callout(&self, obj_index: usize, layer_index: usize) -> bool {
+        let slot = self.layers.borrow();
+        let Some(layer) = slot.as_ref().and_then(|s| s.layers.get(layer_index)) else {
+            return false;
+        };
+        if layer.locked {
+            return false;
+        }
+        matches!(
+            layer.objects.get(obj_index),
+            Some(DrawObject::Callout { .. })
+        )
+    }
+
+    /// Update `active_object` and emit `"selection-changed"` when the selection changes.
+    ///
+    /// Callers MUST NOT hold any `RefCell` borrow on `self.layers` here because signal
+    /// handlers read layer/selection state from the canvas.
+    fn set_active_object(&self, next: Option<usize>) {
+        if self.active_object.replace(next) != next {
+            self.obj().emit_by_name::<()>("selection-changed", &[]);
+        }
+    }
+
+    /// Capture the post-edit object list and base on `layer_index`, push one
+    /// `UndoAction::UndoObjects` entry, and mark the canvas changed.
+    fn push_undo_objects(&self, layer_index: usize, before: Vec<DrawObject>) {
+        let (after, base_after) = {
+            let slot = self.layers.borrow();
+            slot.as_ref()
+                .and_then(|s| s.layers.get(layer_index))
+                .map(|l| (l.objects.clone(), l.base.clone()))
+                .unwrap_or_default()
+        };
+        self.history.borrow_mut().push_action(
+            UndoAction::UndoObjects {
+                layer_index,
+                before,
+                after,
+                base_change: BaseChange(base_after),
+            },
+            None,
+        );
+        self.mark_changed();
+    }
+
     /// Rebake layer `index` from its object list.
     ///
     /// Takes NO clip: each object carries the marquee that was active when it was
@@ -5013,11 +5318,15 @@ impl imp::LpDrawCanvas {
     /// Clear transient object interaction/edit state after a flatten, transform, or
     /// undo/redo step, and emit `objects-flattened` when `flattened_count > 0`.
     fn reset_transient_object_state(&self, flattened_count: usize) {
-        self.active_object.set(None);
+        let had_active = self.active_object.replace(None).is_some();
         self.object_drag_orig.set(None);
         *self.object_resize_orig.borrow_mut() = None;
         self.editing_text_object.set(None);
+        self.editing_callout_object.set(None);
         self.clear_hidden_objects();
+        if had_active {
+            self.obj().emit_by_name::<()>("selection-changed", &[]);
+        }
         if flattened_count > 0 {
             self.obj()
                 .emit_by_name::<()>("objects-flattened", &[&(flattened_count as u32)]);
@@ -5088,10 +5397,13 @@ impl imp::LpDrawCanvas {
             }
             changed
         };
+        let empty = changed.is_empty();
         for (index, dirty) in changed {
             let _ = self.rebake_layer_dirty(index, dirty);
         }
-        self.obj().queue_draw();
+        if !empty {
+            self.obj().queue_draw();
+        }
     }
 
     /// Bake live objects into pixels so a raster tool or a transform can run
@@ -5107,19 +5419,28 @@ impl imp::LpDrawCanvas {
     /// pixels — erasing whatever raster edit this flatten was protecting. Callers
     /// that need to undo this must save the `Rc` first; see `flatten_for_raster_edit`.
     fn flatten_active_objects(&self) -> usize {
-        let mut slot = self.layers.borrow_mut();
-        let Some(stack) = slot.as_mut() else {
-            return 0;
+        let (count, had_active) = {
+            let mut slot = self.layers.borrow_mut();
+            let Some(stack) = slot.as_mut() else {
+                return 0;
+            };
+            let Some(layer) = stack.active_layer_mut() else {
+                return 0;
+            };
+            let count = layer.flatten_objects();
+            let had_active = if count > 0 {
+                self.object_drag_orig.set(None);
+                *self.object_resize_orig.borrow_mut() = None;
+                self.editing_text_object.set(None);
+                self.editing_callout_object.set(None);
+                self.active_object.replace(None).is_some()
+            } else {
+                false
+            };
+            (count, had_active)
         };
-        let Some(layer) = stack.active_layer_mut() else {
-            return 0;
-        };
-        let count = layer.flatten_objects();
-        if count > 0 {
-            self.active_object.set(None);
-            self.object_drag_orig.set(None);
-            *self.object_resize_orig.borrow_mut() = None;
-            self.editing_text_object.set(None);
+        if had_active {
+            self.obj().emit_by_name::<()>("selection-changed", &[]);
         }
         count
     }
@@ -5230,10 +5551,16 @@ impl imp::LpDrawCanvas {
             return false;
         };
 
+        enum ReeditTarget {
+            Text(TextBoxState),
+            Callout(CalloutState),
+        }
+
         // Read the object's state with NO borrow held for the writes below: the
-        // `text_box_style` / `active_text` cells are separate, but `local_selection_clip`
-        // and `image_size` both take `self.layers`, so nothing else may be borrowed here.
-        let (state, layer_index, ox, oy) = {
+        // `text_box_style` / `active_text` / `active_callout` cells are separate, but
+        // `local_selection_clip` and `image_size` both take `self.layers`, so nothing
+        // else may be borrowed here.
+        let (target, layer_index, ox, oy) = {
             let slot = self.layers.borrow();
             let Some(stack) = slot.as_ref() else {
                 return false;
@@ -5241,13 +5568,15 @@ impl imp::LpDrawCanvas {
             let Some(layer) = stack.layers.get(stack.active_index) else {
                 return false;
             };
-            let Some(DrawObject::Text { state, .. }) = layer.objects.get(idx) else {
-                // A shape or a callout is genuinely not editable this way; refuse rather
-                // than open an empty editor over it.
-                return false;
+            let target = match layer.objects.get(idx) {
+                Some(DrawObject::Text { state, .. }) => ReeditTarget::Text(state.clone()),
+                Some(DrawObject::Callout { state, .. }) => {
+                    ReeditTarget::Callout(state.to_active_callout())
+                }
+                _ => return false,
             };
             (
-                state.clone(),
+                target,
                 stack.active_index,
                 layer.offset_x as f64,
                 layer.offset_y as f64,
@@ -5258,42 +5587,57 @@ impl imp::LpDrawCanvas {
         // user gesture, and committing a NEW (empty) active text would append an object
         // the user never asked for. Cancel instead: an empty draft has nothing to keep.
         self.obj().cancel_active_text();
+        self.obj().cancel_active_callout();
 
-        // Object geometry is layer-local; the editor works in canvas coordinates.
-        let mut at = state.to_active_text();
-        at.x += ox;
-        at.y += oy;
-        let _ = layer_index;
+        match target {
+            ReeditTarget::Text(state) => {
+                // Object geometry is layer-local; the editor works in canvas coordinates.
+                let mut at = state.to_active_text();
+                at.x += ox;
+                at.y += oy;
 
-        *self.active_text.borrow_mut() = Some(at);
-        *self.text_box_style.borrow_mut() = TextBoxStyle {
-            align: state.align,
-            outline_color: state.outline_color,
-            outline_width: state.outline_width,
-            pill_bg_color: state.pill_bg_color,
-            pill_radius: state.pill_radius,
-            underline: state.underline,
-            strikethrough: state.strikethrough,
-            drop_shadow: state.drop_shadow,
-        };
-        self.active_text_box_width.set(state.box_width);
-        self.editing_text_object.set(Some(idx));
-        // Suppress the object's own paint while it is being edited: `draw_overlays`
-        // renders the same content over it, so painting both made the text look
-        // bolder than it is. This must come AFTER `cancel_active_text()` above, which
-        // clears every suppression; setting it earlier would be undone.
-        //
-        // The borrow inside the helper is scoped and the rebake is a separate call, so
-        // this cannot nest a `borrow_mut()` under another.
-        self.set_hidden_object(layer_index, Some(idx));
-        self.active_object.set(Some(idx));
-        self.text_version.set(self.text_version.get().wrapping_add(1));
-        self.cached_text_layout.borrow_mut().take();
-        self.cached_rich_text_layout.borrow_mut().take();
-        self.obj().set_cursor_from_name(Some("text"));
-        self.obj().queue_draw();
-        self.obj().emit_by_name::<()>("changed", &[]);
-        true
+                *self.active_text.borrow_mut() = Some(at);
+                *self.text_box_style.borrow_mut() = TextBoxStyle {
+                    align: state.align,
+                    outline_color: state.outline_color,
+                    outline_width: state.outline_width,
+                    pill_bg_color: state.pill_bg_color,
+                    pill_radius: state.pill_radius,
+                    underline: state.underline,
+                    strikethrough: state.strikethrough,
+                    drop_shadow: state.drop_shadow,
+                };
+                self.active_text_box_width.set(state.box_width);
+                self.editing_text_object.set(Some(idx));
+                self.set_hidden_object(layer_index, Some(idx));
+                self.set_active_object(Some(idx));
+                self.text_version.set(self.text_version.get().wrapping_add(1));
+                self.cached_text_layout.borrow_mut().take();
+                self.cached_rich_text_layout.borrow_mut().take();
+                self.obj().set_cursor_from_name(Some("text"));
+                self.obj().queue_draw();
+                self.obj().emit_by_name::<()>("changed", &[]);
+                true
+            }
+            ReeditTarget::Callout(mut callout) => {
+                callout.bubble_rect = (
+                    callout.bubble_rect.0 + ox,
+                    callout.bubble_rect.1 + oy,
+                    callout.bubble_rect.2 + ox,
+                    callout.bubble_rect.3 + oy,
+                );
+                callout.tail_tip = (callout.tail_tip.0 + ox, callout.tail_tip.1 + oy);
+                *self.active_callout.borrow_mut() = Some(callout);
+                *self.callout_drag_orig.borrow_mut() = None;
+                self.callout_creating_start.set(None);
+                self.editing_callout_object.set(Some((layer_index, idx)));
+                self.set_hidden_object(layer_index, Some(idx));
+                self.set_active_object(Some(idx));
+                self.obj().queue_draw();
+                self.obj().emit_by_name::<()>("changed", &[]);
+                true
+            }
+        }
     }
 
     fn hit_test_active_object(&self, image_pt: (f64, f64)) -> Option<(usize, (f64, f64))> {
@@ -5386,23 +5730,7 @@ impl imp::LpDrawCanvas {
             return false;
         }
 
-        let (after, base_after) = {
-            let slot = self.layers.borrow();
-            slot.as_ref()
-                .and_then(|s| s.layers.get(layer_index))
-                .map(|l| (l.objects.clone(), l.base.clone()))
-                .unwrap_or_default()
-        };
-        self.history.borrow_mut().push_action(
-            UndoAction::UndoObjects {
-                layer_index,
-                before,
-                after,
-                base_change: BaseChange(base_after),
-            },
-            None,
-        );
-        self.mark_changed();
+        self.push_undo_objects(layer_index, before);
         true
     }
 
@@ -5422,15 +5750,7 @@ impl imp::LpDrawCanvas {
         // Captured BEFORE the mutation so the failure rollback can put the edit session
         // back exactly as it was: re-arming these unconditionally would open a phantom
         // text-editing session on a layer the user was not editing.
-        let was_editing = self.editing_text_object.get() == Some(idx);
-        let was_hidden = {
-            let slot = self.layers.borrow();
-            slot.as_ref()
-                .and_then(|s| s.layers.get(s.active_index))
-                .map(|l| l.hidden_object)
-                .unwrap_or(None)
-        };
-        let (layer_index, before) = {
+        let (layer_index, before, locked, was_hidden) = {
             let slot = self.layers.borrow();
             let Some(stack) = slot.as_ref() else {
                 return false;
@@ -5438,11 +5758,22 @@ impl imp::LpDrawCanvas {
             let Some(layer) = stack.layers.get(stack.active_index) else {
                 return false;
             };
-            if layer.locked || idx >= layer.objects.len() {
+            if idx >= layer.objects.len() {
                 return false;
             }
-            (stack.active_index, layer.objects.clone())
+            (
+                stack.active_index,
+                layer.objects.clone(),
+                layer.locked,
+                layer.hidden_object,
+            )
         };
+        if locked {
+            self.obj().emit_by_name::<()>("layer-locked-blocked", &[]);
+            return false;
+        }
+        let was_editing = self.editing_text_object.get() == Some(idx);
+        let was_editing_callout = self.editing_callout_object.get() == Some((layer_index, idx));
 
         let old_bounds = {
             let mut slot = self.layers.borrow_mut();
@@ -5450,66 +5781,100 @@ impl imp::LpDrawCanvas {
                 return false;
             };
             let removed = layer.objects.remove(idx);
-            // Drop the text-edit paint suppression in the SAME borrow, BEFORE any
-            // rebake runs. `hidden_object` is an INDEX, so removing `idx` slides the
-            // next object into that slot and a still-armed suppression would hide the
-            // WRONG object — the user would watch something unrelated disappear.
-            //
-            // Cleared here rather than after the rebake on purpose: `rebake_layer_dirty`
-            // below is the first paint, and it is the one that would do the damage.
             layer.hidden_object = None;
             removed.bounds()
         };
-        self.active_object.set(None);
-        // The edit marker points at a slot that no longer holds that text. Leaving it
-        // armed would make the next commit try to REPLACE an unrelated object;
-        // clearing it downgrades that commit to an append, which is the honest
-        // outcome for "the thing you were editing was deleted".
-        if self.editing_text_object.get() == Some(idx) {
+        let prev_active = self.active_object.replace(None);
+        if was_editing {
             self.editing_text_object.set(None);
+        }
+        if was_editing_callout {
+            self.editing_callout_object.set(None);
         }
 
         if !self.rebake_layer_dirty(layer_index, Some(old_bounds)) {
-            // Put it back so a failed bake cannot delete an object that is still in
-            // the pixels. The suppression and the edit marker were cleared above;
-            // restoring the list means the object is back at `idx`, so restore both to
-            // exactly what they were instead of guessing.
             let mut slot = self.layers.borrow_mut();
             if let Some(layer) = slot.as_mut().and_then(|s| s.layers.get_mut(layer_index)) {
                 layer.objects = before;
                 layer.hidden_object = was_hidden;
                 let _ = layer.rebake_rect(Some(old_bounds));
             }
-            self.active_object.set(Some(idx));
+            self.active_object.set(prev_active);
             if was_editing {
                 self.editing_text_object.set(Some(idx));
+            }
+            if was_editing_callout {
+                self.editing_callout_object.set(Some((layer_index, idx)));
             }
             return false;
         }
 
-        let mut after = before.clone();
-        if idx < after.len() {
-            after.remove(idx);
+        self.push_undo_objects(layer_index, before);
+        if prev_active.is_some() {
+            self.obj().emit_by_name::<()>("selection-changed", &[]);
         }
-        // The base this entry must be baked against, captured AFTER the successful
-        // rebake so it is the one the surviving objects are currently drawn on.
-        let base_after = {
-            let slot = self.layers.borrow();
-            slot.as_ref()
-                .and_then(|s| s.layers.get(layer_index))
-                .and_then(|l| l.base.clone())
+        true
+    }
+
+    fn duplicate_active_object(&self) -> bool {
+        if self.obj().refuses_while_preview_armed() {
+            return false;
+        }
+        let Some(idx) = self.active_object.get() else {
+            return false;
         };
-        self.history.borrow_mut().push_action(
-            UndoAction::UndoObjects {
-                layer_index,
-                before,
-                after,
-                base_change: BaseChange(base_after),
-            },
-            None,
-        );
-        self.mark_changed();
-        self.obj().queue_draw();
+        let (layer_index, before, locked) = {
+            let slot = self.layers.borrow();
+            let Some(stack) = slot.as_ref() else {
+                return false;
+            };
+            let Some(layer) = stack.layers.get(stack.active_index) else {
+                return false;
+            };
+            if idx >= layer.objects.len() {
+                return false;
+            }
+            (stack.active_index, layer.objects.clone(), layer.locked)
+        };
+        if locked {
+            self.obj().emit_by_name::<()>("layer-locked-blocked", &[]);
+            return false;
+        }
+
+        let Some((insert_idx, dirty)) = ({
+            let mut slot = self.layers.borrow_mut();
+            slot.as_mut().and_then(|stack| {
+                let layer = stack.layers.get_mut(layer_index)?;
+                if !layer.ensure_base() {
+                    return None;
+                }
+                let layer_width = layer.surface.width() as f64;
+                let mut dup = layer.objects.get(idx)?.clone();
+                dup.translate(16.0, 16.0);
+                dup.refresh_bounds_for_width(Some(layer_width));
+                let dirty = dup.bounds();
+                let insert_idx = idx + 1;
+                layer.objects.insert(insert_idx, dup);
+                Some((insert_idx, dirty))
+            })
+        }) else {
+            return false;
+        };
+
+        if !self.rebake_layer_dirty(layer_index, Some(dirty)) {
+            let mut slot = self.layers.borrow_mut();
+            if let Some(layer) = slot.as_mut().and_then(|s| s.layers.get_mut(layer_index)) {
+                layer.objects = before;
+                if layer.objects.is_empty() {
+                    layer.base = None;
+                }
+                let _ = layer.rebake_rect(Some(dirty));
+            }
+            return false;
+        }
+
+        self.set_active_object(Some(insert_idx));
+        self.push_undo_objects(layer_index, before);
         true
     }
 
@@ -5524,9 +5889,6 @@ impl imp::LpDrawCanvas {
     /// for adjacent indices. For "bring to front" from index 0 of 5 a swap would put
     /// the object at rank 1, not rank 4.
     fn move_active_object_z(&self, target: usize) -> bool {
-        // Structural for the same reason as `with_active_object`: reordering changes
-        // which object covers which, so the pixels an armed preview was built from no
-        // longer describe the document.
         if self.obj().refuses_while_preview_armed() {
             return false;
         }
@@ -5546,9 +5908,6 @@ impl imp::LpDrawCanvas {
             }
             (stack.active_index, layer.objects.clone(), layer.objects.len())
         };
-        // Clamp rather than reject: "bring to front" is "topmost", which is the last
-        // index, and a caller that computes it from a stale length should still land
-        // at the top rather than silently do nothing.
         let target = target.min(len.saturating_sub(1));
         if target == idx {
             return false;
@@ -5567,63 +5926,47 @@ impl imp::LpDrawCanvas {
             layer.objects.insert(target.min(layer.objects.len()), obj);
             bounds
         };
-        // The selection must follow the object to its new index, or the next Delete or
-        // restyle would act on whatever object slid into the old slot.
+        let is_callout = self.editing_callout_object.get() == Some((layer_index, idx));
         self.active_object.set(Some(target));
-        // The text-edit marker is an INDEX too, so it must follow as well. If it did
-        // not: the paint suppression would hide whatever object slid into the OLD slot,
-        // the edited text would be painted twice again, and — worst — the commit's
-        // `replace_idx` would fail validation and APPEND a duplicate text box instead
-        // of replacing it. One z-order step during an edit could silently duplicate
-        // content.
         if self.editing_text_object.get() == Some(idx) {
             self.editing_text_object.set(Some(target));
         }
-        // Re-aim the suppression at the object's new slot. `set_hidden_object` no-ops
-        // when unchanged and rebakes when it moved, so this is safe on both paths and
-        // for a layer with no edit in progress (`None` == `None`).
-        self.set_hidden_object(layer_index, self.editing_text_object.get());
+        if is_callout {
+            self.editing_callout_object.set(Some((layer_index, target)));
+        }
+        let hidden = self.editing_text_object.get().or_else(|| {
+            self.editing_callout_object
+                .get()
+                .filter(|&(l, _)| l == layer_index)
+                .map(|(_, i)| i)
+        });
+        self.set_hidden_object(layer_index, hidden);
 
         if !self.rebake_layer_dirty(layer_index, Some(obj_bounds)) {
-            // Put the order back so a failed bake cannot leave the list describing
-            // pixels that were never painted in that order.
             let mut slot = self.layers.borrow_mut();
             if let Some(layer) = slot.as_mut().and_then(|s| s.layers.get_mut(layer_index)) {
                 layer.objects = before;
                 let _ = layer.rebake_rect(Some(obj_bounds));
             }
             self.active_object.set(Some(idx));
-            // Restore the edit marker AND the suppression to the original index, which
-            // is where the object really is again after the rollback.
             if self.editing_text_object.get() == Some(target) {
                 self.editing_text_object.set(Some(idx));
             }
-            self.set_hidden_object(layer_index, self.editing_text_object.get());
+            if is_callout {
+                self.editing_callout_object.set(Some((layer_index, idx)));
+            }
+            let hidden = self.editing_text_object.get().or_else(|| {
+                self.editing_callout_object
+                    .get()
+                    .filter(|&(l, _)| l == layer_index)
+                    .map(|(_, i)| i)
+            });
+            self.set_hidden_object(layer_index, hidden);
             return false;
         }
 
-        // List AND base in one borrow: the entry must carry the base this layer is
-        // actually baked against, not inherit whatever the previous undo/redo left in
-        // `layer.base`. Reordering never changes the base, but the entry still states
-        // it, which is what makes replay independent of history order.
-        let (after, base_after) = {
-            let slot = self.layers.borrow();
-            let Some(layer) = slot.as_ref().and_then(|s| s.layers.get(layer_index)) else {
-                return false;
-            };
-            (layer.objects.clone(), layer.base.clone())
-        };
-        self.history.borrow_mut().push_action(
-            UndoAction::UndoObjects {
-                layer_index,
-                before,
-                after,
-                base_change: BaseChange(base_after),
-            },
-            None,
-        );
-        self.mark_changed();
-        self.obj().queue_draw();
+        self.push_undo_objects(layer_index, before);
+        self.obj().emit_by_name::<()>("selection-changed", &[]);
         true
     }
 
@@ -5694,10 +6037,7 @@ impl imp::LpDrawCanvas {
             };
             let old_bounds = obj.bounds();
             obj.translate(dx, dy);
-            if matches!(obj, DrawObject::Text { state, .. } if state.wrap && state.box_width.is_none())
-            {
-                obj.refresh_bounds_for_width(Some(layer_width));
-            }
+            obj.refresh_bounds_for_width(Some(layer_width));
             let new_bounds = obj.bounds();
             union_rect(old_bounds, new_bounds)
         };
@@ -5761,10 +6101,7 @@ impl imp::LpDrawCanvas {
             // instead of compounding. See the doc comment above.
             *obj = original.clone();
             obj.remap_bounds(from, to);
-            if matches!(obj, DrawObject::Text { state, .. } if state.wrap && state.box_width.is_none())
-            {
-                obj.refresh_bounds_for_width(Some(layer_width));
-            }
+            obj.refresh_bounds_for_width(Some(layer_width));
             let new_bounds = obj.bounds();
             union_rect(old_bounds, new_bounds)
         };
@@ -7251,6 +7588,24 @@ impl imp::LpDrawCanvas {
 
         if tool == DrawTool::Select {
             let scale = self.fit().map(|(s, _, _)| s).unwrap_or(1.0);
+            if self.active_callout.borrow().is_some() {
+                let existing_hit = self
+                    .active_callout
+                    .borrow()
+                    .as_ref()
+                    .and_then(|c| hit_test_callout(c, (image_x, image_y), scale).map(|h| (c.clone(), h)));
+                if let Some((orig, handle)) = existing_hit {
+                    let cursor = match handle {
+                        CalloutHandle::TailTip => "crosshair",
+                        CalloutHandle::Move => "grabbing",
+                        CalloutHandle::Resize(sel_h) => sel_h.cursor_name(),
+                    };
+                    *self.callout_drag_orig.borrow_mut() = Some(CalloutDragOrig { orig, handle });
+                    self.obj().set_cursor_from_name(Some(cursor));
+                    return;
+                }
+                let _ = self.obj().commit_active_callout();
+            }
             let float_rect = self.floating_selection.borrow().as_ref().map(|f| {
                 (
                     f.current_pos.0,
@@ -7319,7 +7674,7 @@ impl imp::LpDrawCanvas {
             // interior of an object under it). A miss here falls through so the drag
             // still starts a marquee, exactly as before.
             if let Some((idx, local)) = self.hit_test_active_object((image_x, image_y)) {
-                self.active_object.set(Some(idx));
+                self.set_active_object(Some(idx));
                 self.object_drag_orig.set(Some((idx, (0.0, 0.0))));
                 let _ = local;
                 self.obj().set_cursor_from_name(Some("grabbing"));
@@ -7329,7 +7684,7 @@ impl imp::LpDrawCanvas {
 
             // A miss on an object clears the object selection, so Delete cannot act
             // on an object the user is no longer pointing at.
-            self.active_object.set(None);
+            self.set_active_object(None);
         }
 
         if tool == DrawTool::Move {
@@ -8116,9 +8471,11 @@ impl imp::LpDrawCanvas {
                     let Some(layer) = stack.layers.get(stack.active_index) else {
                         return;
                     };
+                    let layer_width = layer.surface.width() as f64;
                     let mut before = layer.objects.clone();
                     if let Some(obj) = before.get_mut(obj_idx) {
                         obj.translate(-applied.0, -applied.1);
+                        obj.refresh_bounds_for_width(Some(layer_width));
                     }
                     // Base captured in the same borrow, as on the resize path.
                     (

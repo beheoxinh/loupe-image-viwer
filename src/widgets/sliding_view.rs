@@ -360,10 +360,9 @@ mod imp {
         }
 
         fn direction_changed(&self, _previous_direction: gtk::TextDirection) {
-            self.swipe_tracker
-                .get()
-                .unwrap()
-                .set_reversed(self.is_rtl());
+            if let Some(tracker) = self.swipe_tracker.get() {
+                tracker.set_reversed(self.is_rtl());
+            }
         }
     }
 

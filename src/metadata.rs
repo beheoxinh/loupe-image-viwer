@@ -23,6 +23,7 @@ mod file;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::sync::Mutex;
 
 use chrono::prelude::*;
 pub use file::FileInfo;
@@ -35,6 +36,8 @@ use gufo::common::{cicp, physical_dimension};
 use crate::deps::*;
 use crate::util;
 use crate::util::gettext::*;
+
+static LIBGWEATHER_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Default, Debug)]
 pub struct Metadata {
@@ -495,17 +498,25 @@ impl Metadata {
             return None;
         }
 
-        if let Some(world) = libgweather::Location::world() {
-            let nearest_city = world.find_nearest_city(lat, lon);
-            let location_exact = libgweather::Location::new_detached("", None, lat, lon);
+        let city_country = {
+            let _guard = LIBGWEATHER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            libgweather::Location::world().and_then(|world| {
+                let nearest_city = world.find_nearest_city(lat, lon);
+                let location_exact = libgweather::Location::new_detached("", None, lat, lon);
 
-            // do not use city if more than 15 km away
-            if nearest_city.distance(&location_exact) < 15.
-                && let (Some(city), Some(country)) =
-                    (nearest_city.city_name(), nearest_city.country_name())
-            {
-                return Some(format!("{city}, {country}"));
-            }
+                // do not use city if more than 15 km away
+                if nearest_city.distance(&location_exact) < 15.
+                    && let (Some(city), Some(country)) =
+                        (nearest_city.city_name(), nearest_city.country_name())
+                {
+                    Some(format!("{city}, {country}"))
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some(place) = city_country {
+            return Some(place);
         }
 
         let location = gufo::common::geography::Location::new_from_coord(

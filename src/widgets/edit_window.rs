@@ -431,7 +431,7 @@ mod imp {
         #[template_child]
         draw_copy: TemplateChild<gtk::Button>,
         #[template_child]
-        draw_cut: TemplateChild<gtk::Button>,
+        pub(super) draw_cut: TemplateChild<gtk::Button>,
         #[template_child]
         draw_paste: TemplateChild<gtk::Button>,
         #[template_child]
@@ -448,6 +448,16 @@ mod imp {
         draw_clear: TemplateChild<gtk::Button>,
         #[template_child]
         draw_crop: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub(super) object_front_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub(super) object_raise_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub(super) object_lower_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub(super) object_back_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub(super) object_duplicate_btn: TemplateChild<gtk::Button>,
         #[template_child]
         draw_rotate_ccw: TemplateChild<gtk::Button>,
         #[template_child]
@@ -653,6 +663,7 @@ mod imp {
         quarter_turns: Cell<u8>,
         cached_icc_profile: RefCell<Option<Vec<u8>>>,
         icc_profile_probed: Cell<bool>,
+        pub(super) own_object_clipboard_provider: RefCell<Option<gdk::ContentProvider>>,
         pub(super) saved_file: RefCell<Option<gio::File>>,
         pub(super) save_cancellable: RefCell<Option<gio::Cancellable>>,
         load_cancellable: RefCell<Option<gio::Cancellable>>,
@@ -1064,6 +1075,19 @@ mod imp {
                 Box::new(move |window, _| {
                     window.imp().draw_canvas.clear_selection();
                     window.imp().update_draw_buttons();
+                    glib::Propagation::Stop
+                }),
+            );
+
+            bind(
+                gdk::Key::d,
+                gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK,
+                Box::new(move |window, _| {
+                    let imp = window.imp();
+                    if imp.draw_canvas.duplicate_active_object() {
+                        imp.update_draw_buttons();
+                        imp.update_save_state(false);
+                    }
                     glib::Propagation::Stop
                 }),
             );
@@ -2098,6 +2122,40 @@ mod imp {
                     }
                 }
             ));
+            for (btn, op) in [
+                (
+                    &self.object_front_btn,
+                    LpDrawCanvas::bring_active_object_to_front as fn(&LpDrawCanvas) -> bool,
+                ),
+                (
+                    &self.object_raise_btn,
+                    LpDrawCanvas::raise_active_object as fn(&LpDrawCanvas) -> bool,
+                ),
+                (
+                    &self.object_lower_btn,
+                    LpDrawCanvas::lower_active_object as fn(&LpDrawCanvas) -> bool,
+                ),
+                (
+                    &self.object_back_btn,
+                    LpDrawCanvas::send_active_object_to_back as fn(&LpDrawCanvas) -> bool,
+                ),
+                (
+                    &self.object_duplicate_btn,
+                    LpDrawCanvas::duplicate_active_object as fn(&LpDrawCanvas) -> bool,
+                ),
+            ] {
+                btn.connect_clicked(glib::clone!(
+                    #[weak(rename_to = obj)]
+                    self.obj(),
+                    move |_| {
+                        let imp = obj.imp();
+                        if op(&imp.draw_canvas) {
+                            imp.update_draw_buttons();
+                            imp.update_save_state(false);
+                        }
+                    }
+                ));
+            }
             self.draw_rotate_ccw.connect_clicked(glib::clone!(
                 #[weak(rename_to = obj)]
                 self.obj(),
@@ -2286,6 +2344,22 @@ mod imp {
                 None
             });
 
+            let weak_obj = self.obj().downgrade();
+            canvas.connect_local("objects-flattened", false, move |values| {
+                if let Some(obj) = weak_obj.upgrade()
+                    && let Some(count) = values.get(1).and_then(|v| v.get::<u32>().ok())
+                    && count > 0
+                {
+                    let msg = ngettext(
+                        "1 object baked into pixels",
+                        "{} objects baked into pixels",
+                        count,
+                    );
+                    obj.window_show_toast(&msg, adw::ToastPriority::Normal);
+                }
+                None
+            });
+
             self.update_draw_buttons();
         }
 
@@ -2299,9 +2373,30 @@ mod imp {
             }
         }
 
-        /// Put the current drawing (or the selection when one exists) on the
-        /// system clipboard as a `gdk::Texture` without eager PNG encoding.
+        /// Put the selected object (when no marquee is active), selection, or
+        /// whole image on the system clipboard.
         pub fn copy_to_clipboard(&self) {
+            if !self.draw_canvas.has_selection() && self.draw_canvas.has_active_object() {
+                let Some(texture) = self.draw_canvas.copy_active_object() else {
+                    return;
+                };
+                let provider = gdk::ContentProvider::for_value(&texture.to_value());
+                if let Err(err) = self.obj().clipboard().set_content(Some(&provider)) {
+                    tracing::error!("Failed to copy object to clipboard: {err}");
+                    *self.own_object_clipboard_provider.borrow_mut() = None;
+                    self.draw_canvas.clear_copied_object();
+                    return;
+                }
+                *self.own_object_clipboard_provider.borrow_mut() = Some(provider);
+                self.obj().window_show_toast(
+                    &gettext("Object copied to clipboard"),
+                    adw::ToastPriority::Normal,
+                );
+                return;
+            }
+
+            *self.own_object_clipboard_provider.borrow_mut() = None;
+            self.draw_canvas.clear_copied_object();
             let Some(texture) = self.draw_canvas.cropped_texture() else {
                 return;
             };
@@ -2314,29 +2409,84 @@ mod imp {
             }
         }
 
-        /// Cut the selection to the clipboard, clearing it from the canvas.
+        /// Cut the selection or selected object to the clipboard, clearing it from the canvas.
         fn cut_to_clipboard(&self) {
+            if !self.draw_canvas.has_selection() && self.draw_canvas.has_active_object() {
+                if self.draw_canvas.refuses_while_preview_armed() {
+                    return;
+                }
+                if !self.draw_canvas.is_active_layer_editable() {
+                    self.draw_canvas.emit_layer_locked_blocked();
+                    return;
+                }
+                let Some(texture) = self.draw_canvas.copy_active_object() else {
+                    return;
+                };
+                if !self.draw_canvas.delete_selected_object() {
+                    self.draw_canvas.clear_copied_object();
+                    return;
+                }
+                let provider = gdk::ContentProvider::for_value(&texture.to_value());
+                if let Err(err) = self.obj().clipboard().set_content(Some(&provider)) {
+                    tracing::error!("Failed to cut object to clipboard: {err}");
+                    *self.own_object_clipboard_provider.borrow_mut() = None;
+                    self.draw_canvas.clear_copied_object();
+                } else {
+                    *self.own_object_clipboard_provider.borrow_mut() = Some(provider);
+                    self.obj().window_show_toast(
+                        &gettext("Object cut to clipboard"),
+                        adw::ToastPriority::Normal,
+                    );
+                }
+                self.update_draw_buttons();
+                return;
+            }
+
+            *self.own_object_clipboard_provider.borrow_mut() = None;
+            self.draw_canvas.clear_copied_object();
             if !self.draw_canvas.has_selection() {
+                return;
+            }
+            if !self.draw_canvas.is_active_layer_editable() {
+                self.draw_canvas.emit_layer_locked_blocked();
                 return;
             }
             let Some(texture) = self.draw_canvas.cropped_texture() else {
                 return;
             };
 
-            if self.set_clipboard_texture(&texture) {
-                self.draw_canvas.delete_selection();
-                self.obj().window_show_toast(
-                    &gettext("Image cut to clipboard"),
-                    adw::ToastPriority::Normal,
-                );
+            if self.draw_canvas.delete_selection() {
+                if self.set_clipboard_texture(&texture) {
+                    self.obj().window_show_toast(
+                        &gettext("Image cut to clipboard"),
+                        adw::ToastPriority::Normal,
+                    );
+                }
                 self.update_draw_buttons();
             }
         }
 
-        /// Paste the clipboard texture into the canvas, scaled down to fit when
-        /// it is larger than the image.
-        fn paste_from_clipboard(&self) {
+        /// Paste the copied object (when our own provider still owns the clipboard) or
+        /// the clipboard texture into the canvas.
+        pub(super) fn paste_from_clipboard(&self) {
+            if self.filter_busy.get() || self.is_saving.get() {
+                return;
+            }
             let clipboard = self.obj().clipboard();
+            let same_object_provider = {
+                let own = self.own_object_clipboard_provider.borrow();
+                own.as_ref()
+                    .is_some_and(|p| clipboard.content().as_ref() == Some(p))
+            };
+            if same_object_provider {
+                if self.draw_canvas.paste_copied_object() {
+                    self.update_draw_buttons();
+                }
+                return;
+            }
+            *self.own_object_clipboard_provider.borrow_mut() = None;
+            self.draw_canvas.clear_copied_object();
+
             let weak_obj = self.obj().downgrade();
 
             glib::spawn_future_local(async move {
@@ -3014,9 +3164,11 @@ mod imp {
             if self.icc_profile_probed.get() {
                 return self.cached_icc_profile.borrow().clone();
             }
-            self.icc_profile_probed.set(true);
 
-            let orig_file = self.obj().original_image().file()?;
+            let Some(orig_file) = self.obj().original_image().file() else {
+                self.icc_profile_probed.set(true);
+                return None;
+            };
             let mut loader = glycin::Loader::new(orig_file);
             loader.accepted_memory_formats(glycin::MemoryFormatSelection::B8g8r8a8Premultiplied);
             loader.cancellable(cancellable.clone());
@@ -3028,6 +3180,7 @@ mod imp {
             };
             let bytes = frame.details().color_icc_profile().map(|b| b.to_vec());
             *self.cached_icc_profile.borrow_mut() = bytes.clone();
+            self.icc_profile_probed.set(true);
             bytes
         }
 
@@ -3097,6 +3250,7 @@ mod imp {
         pub(super) fn update_draw_buttons(&self) {
             let has_image = self.draw_canvas.has_image();
             let has_selection = self.draw_canvas.has_selection();
+            let has_active_object = self.draw_canvas.has_active_object();
             let busy = self.filter_busy.get() || self.is_saving.get();
             let tool = self.draw_canvas.tool();
 
@@ -3188,13 +3342,23 @@ mod imp {
             self.draw_redo.set_sensitive(!busy && self.draw_canvas.can_redo());
             self.draw_copy.set_sensitive(has_image && !busy);
             self.draw_cut
-                .set_sensitive(has_image && !busy && has_selection);
+                .set_sensitive(has_image && !busy && (has_selection || has_active_object));
             self.draw_paste.set_sensitive(has_image && !busy);
             self.draw_filters.set_sensitive(has_image && !busy);
             self.filter_grid.set_sensitive(has_image && !busy);
             self.draw_clear.set_sensitive(has_image && !busy);
             self.draw_crop
                 .set_sensitive(has_image && !busy && has_selection);
+            let can_act_on_object = has_image && !busy && has_active_object;
+            for btn in [
+                &self.object_front_btn,
+                &self.object_raise_btn,
+                &self.object_lower_btn,
+                &self.object_back_btn,
+                &self.object_duplicate_btn,
+            ] {
+                btn.set_sensitive(can_act_on_object);
+            }
             if has_selection {
                 self.draw_crop.add_css_class("suggested-action");
             } else {
@@ -3254,7 +3418,7 @@ mod imp {
             self.update_header_title();
         }
 
-        async fn save_draw(&self, new_file: &gio::File, cancellable: gio::Cancellable) -> bool {
+        pub(super) async fn save_draw(&self, new_file: &gio::File, cancellable: gio::Cancellable) -> bool {
             let obj = self.obj();
 
             // A slider preview that was never confirmed with "Apply" is still what
@@ -3265,20 +3429,46 @@ mod imp {
             // returns false) from "the active layer refused the edit". A rejected
             // commit keeps the preview armed, so the document stays marked as
             // modified and the panel keeps showing the values on screen.
+            let refuse_save = |detail: String| -> bool {
+                obj.window_show_error(&gettext("Failed to save image."), &detail, ErrorType::General);
+                self.set_saving_status(None);
+                false
+            };
+
             let had_preview = self.draw_canvas.has_pending_live_adjustments();
             if had_preview && !self.draw_canvas.commit_pending_live_adjustments() {
                 // The preview could not be baked in because the active layer is
                 // locked. Writing the file anyway would silently persist pixels
                 // that differ from what is on screen, so stop and say why.
-                obj.window_show_error(
-                    &gettext("Failed to save image."),
-                    &gettext(
-                        "The selected layer is locked, so the color adjustments on screen could not be applied. Unlock the layer or press Reset, then save again.",
-                    ),
-                    ErrorType::General,
-                );
-                self.set_saving_status(None);
-                return false;
+                return refuse_save(gettext(
+                    "The selected layer is locked, so the color adjustments on screen could not be applied. Unlock the layer or press Reset, then save again.",
+                ));
+            }
+            if self.draw_canvas.is_text_editing()
+                && !self.draw_canvas.commit_active_text()
+                && self.draw_canvas.is_text_editing()
+            {
+                return refuse_save(gettext(
+                    "The selected layer is locked, so the pending text box could not be applied. Unlock the layer or cancel the text edit, then save again.",
+                ));
+            }
+            if self.draw_canvas.has_active_callout() {
+                if !self.draw_canvas.commit_active_callout()
+                    && self.draw_canvas.has_active_callout()
+                {
+                    return refuse_save(gettext(
+                        "The selected layer is locked, so the pending callout could not be applied. Unlock the layer or cancel the callout, then save again.",
+                    ));
+                }
+                self.callout_caption_entry.set_text("");
+            }
+            if self.draw_canvas.has_floating_selection()
+                && !self.draw_canvas.commit_floating_selection()
+                && self.draw_canvas.has_floating_selection()
+            {
+                return refuse_save(gettext(
+                    "The selected layer is locked, so the floating selection could not be applied. Unlock the layer before saving.",
+                ));
             }
 
             let Some((data, width, height, stride)) = self.draw_canvas.surface_snapshot() else {
@@ -3965,6 +4155,7 @@ impl LpEditWindow {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::widgets::draw::CalloutState;
 
     #[test]
     fn convert_bgra_inplace_and_lut_exactness() {
@@ -4662,6 +4853,177 @@ pub(crate) mod tests {
         assert!(imp.is_canvas_rotated_90_270(60, 90));
         imp.record_quarter_turn(true);
         assert!(!imp.is_canvas_rotated_90_270(90, 60));
+
+        // ---------------------------------------------------------------------
+        // 5. Wave 1B: Shortcuts XML, Z-order/Duplicate UI, Object UX, Save guard
+        // ---------------------------------------------------------------------
+        let shortcuts_builder = gtk::Builder::from_string(include_str!(
+            "../../data/resources/shortcuts-dialog.ui"
+        ));
+        assert!(
+            shortcuts_builder
+                .object::<adw::ShortcutsDialog>("shortcuts_dialog")
+                .is_some(),
+            "shortcuts-dialog.ui must instantiate AdwShortcutsDialog without warnings"
+        );
+
+        imp.tool_select.set_active(true);
+        pump();
+        assert!(!imp.draw_canvas.has_active_object());
+        for btn in [
+            &*imp.object_front_btn,
+            &*imp.object_raise_btn,
+            &*imp.object_lower_btn,
+            &*imp.object_back_btn,
+            &*imp.object_duplicate_btn,
+            &*imp.draw_cut,
+        ] {
+            assert!(!btn.is_sensitive());
+        }
+
+        // Add a Brush stroke and a Callout object, then verify Select UI + Duplicate + Z-order.
+        imp.tool_brush.set_active(true);
+        pump();
+        imp.draw_canvas.set_color(gdk::RGBA::new(0.2, 0.7, 0.3, 0.8));
+        imp.draw_canvas.test_drag_image(8.0, 8.0, 26.0, 22.0);
+        pump();
+
+        let callout = CalloutState::new(
+            (30.0, 12.0, 76.0, 44.0),
+            (40.0, 54.0),
+            gdk::RGBA::new(1.0, 1.0, 0.9, 1.0),
+            gdk::RGBA::new(0.1, 0.1, 0.1, 1.0),
+            2.0,
+        );
+        imp.draw_canvas.set_active_callout(Some(callout));
+        assert!(imp.draw_canvas.commit_active_callout());
+        pump();
+        assert_eq!(imp.draw_canvas.test_active_layer_object_count(), 2);
+
+        // Select Brush stroke and live-restyle it.
+        imp.tool_select.set_active(true);
+        pump();
+        assert!(imp.draw_canvas.test_select_object_at(16.0, 14.0));
+        pump();
+        assert_eq!(imp.draw_canvas.test_active_object_index(), Some(0));
+        for btn in [
+            &*imp.object_front_btn,
+            &*imp.object_raise_btn,
+            &*imp.object_lower_btn,
+            &*imp.object_back_btn,
+            &*imp.object_duplicate_btn,
+            &*imp.draw_cut,
+        ] {
+            assert!(
+                btn.is_sensitive(),
+                "selection-changed must enable Select object toolbar controls"
+            );
+        }
+        imp.draw_canvas
+            .set_color(gdk::RGBA::new(0.9, 0.2, 0.1, 0.6));
+        imp.draw_canvas.set_line_width(6.0);
+        imp.draw_canvas.set_brush_softness(0.25);
+        pump();
+
+        // Duplicate + Z-order buttons + Nudge.
+        imp.object_duplicate_btn.emit_clicked();
+        pump();
+        assert_eq!(imp.draw_canvas.test_active_layer_object_count(), 3);
+        assert_eq!(imp.draw_canvas.test_active_object_index(), Some(1));
+        imp.object_front_btn.emit_clicked();
+        pump();
+        assert_eq!(imp.draw_canvas.test_active_object_index(), Some(2));
+        imp.object_lower_btn.emit_clicked();
+        pump();
+        assert_eq!(imp.draw_canvas.test_active_object_index(), Some(1));
+        imp.object_raise_btn.emit_clicked();
+        pump();
+        assert_eq!(imp.draw_canvas.test_active_object_index(), Some(2));
+        imp.object_back_btn.emit_clicked();
+        pump();
+        assert_eq!(imp.draw_canvas.test_active_object_index(), Some(0));
+
+        let pre_nudge = imp.draw_canvas.test_active_object_bounds().unwrap();
+        assert!(imp.draw_canvas.nudge_active_object(4.0, -2.0));
+        let post_nudge = imp.draw_canvas.test_active_object_bounds().unwrap();
+        assert!((post_nudge.0 - (pre_nudge.0 + 4.0)).abs() < 0.01);
+        assert!((post_nudge.1 - (pre_nudge.1 - 2.0)).abs() < 0.01);
+
+        // Callout double-click re-edit: cancel restores hidden_object, commit replaces slot.
+        let count_before_reedit = imp.draw_canvas.test_active_layer_object_count();
+        assert!(imp.draw_canvas.test_double_click_at(50.0, 26.0));
+        assert!(imp.draw_canvas.has_active_callout());
+        assert!(imp.draw_canvas.test_hidden_object_index().is_some());
+        imp.draw_canvas.cancel_active_callout();
+        assert!(!imp.draw_canvas.has_active_callout());
+        assert_eq!(imp.draw_canvas.test_hidden_object_index(), None);
+
+        assert!(imp.draw_canvas.test_double_click_at(50.0, 26.0));
+        imp.draw_canvas.set_active_callout_caption("Edited");
+        assert!(imp.draw_canvas.commit_active_callout());
+        assert_eq!(
+            imp.draw_canvas.test_active_layer_object_count(),
+            count_before_reedit,
+            "callout re-edit commit must replace in place"
+        );
+        // Live restyle the Callout too.
+        imp.draw_canvas.set_color(gdk::RGBA::new(0.1, 0.3, 0.8, 1.0));
+        imp.draw_canvas.set_fill_color(gdk::RGBA::new(0.95, 0.9, 0.7, 1.0));
+        imp.draw_canvas.set_line_width(4.0);
+
+        // Object Copy -> Paste keeps objects re-editable (plus clipboard provider check).
+        assert!(imp.draw_canvas.has_active_object());
+        imp.copy_to_clipboard();
+        pump();
+        let before_paste_objs = imp.draw_canvas.test_active_layer_object_count();
+        if imp.own_object_clipboard_provider.borrow().as_ref()
+            == edit_win.clipboard().content().as_ref()
+        {
+            imp.paste_from_clipboard();
+            pump();
+            assert_eq!(
+                imp.draw_canvas.test_active_layer_object_count(),
+                before_paste_objs + 1
+            );
+        } else {
+            assert!(imp.draw_canvas.paste_copied_object());
+            assert_eq!(
+                imp.draw_canvas.test_active_layer_object_count(),
+                before_paste_objs + 1
+            );
+        }
+
+        // Save guard: pending callout on a locked layer must refuse save and keep draft intact.
+        let lock_idx = imp.draw_canvas.active_layer_index().unwrap();
+        let draft = CalloutState::default();
+        imp.draw_canvas.set_active_callout(Some(draft));
+        assert!(imp.draw_canvas.set_layer_locked(lock_idx, true));
+        assert!(imp.draw_canvas.has_active_callout());
+        let save_res: std::rc::Rc<std::cell::Cell<Option<bool>>> =
+            std::rc::Rc::new(std::cell::Cell::new(None));
+        let save_res_c = save_res.clone();
+        glib::spawn_future_local(glib::clone!(
+            #[weak]
+            edit_win,
+            async move {
+                let f = gio::File::for_path("/nonexistent-dir/should-not-write.png");
+                let ok = edit_win
+                    .imp()
+                    .save_draw(&f, gio::Cancellable::new())
+                    .await;
+                save_res_c.set(Some(ok));
+            }
+        ));
+        while save_res.get().is_none() {
+            pump();
+        }
+        assert_eq!(save_res.get(), Some(false));
+        assert!(
+            imp.draw_canvas.has_active_callout(),
+            "refused save must keep pending callout intact"
+        );
+        imp.draw_canvas.cancel_active_callout();
+        assert!(imp.draw_canvas.set_layer_locked(lock_idx, false));
 
         gtk_win.close();
         gtk_win.destroy();

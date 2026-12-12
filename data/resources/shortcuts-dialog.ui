@@ -432,6 +432,59 @@
     </child>
     <child>
       <object class="AdwShortcutsSection">
+        <property name="title" translatable="yes" context="shortcut window">Selection &amp; Objects</property>
+        <child>
+          <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">Delete Selection or Object</property>
+            <property name="accelerator">Delete BackSpace</property>
+          </object>
+        </child>
+        <child>
+          <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">Nudge Active Object or Layer (1 px / 10 px)</property>
+            <property name="accelerator">Up Down Left Right &lt;Shift&gt;Up</property>
+          </object>
+        </child>
+        <child>
+          <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">Duplicate Object</property>
+            <property name="accelerator">&lt;Ctrl&gt;&lt;Shift&gt;d</property>
+          </object>
+        </child>
+        <child>
+          <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">Raise Object</property>
+            <property name="accelerator">&lt;Ctrl&gt;bracketright</property>
+          </object>
+        </child>
+        <child>
+          <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">Lower Object</property>
+            <property name="accelerator">&lt;Ctrl&gt;bracketleft</property>
+          </object>
+        </child>
+        <child>
+          <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">Bring Object to Front</property>
+            <property name="accelerator">&lt;Ctrl&gt;&lt;Shift&gt;bracketright</property>
+          </object>
+        </child>
+        <child>
+          <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">Send Object to Back</property>
+            <property name="accelerator">&lt;Ctrl&gt;&lt;Shift&gt;bracketleft</property>
+          </object>
+        </child>
+        <child>
+          <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">Deselect</property>
+            <property name="accelerator">&lt;Ctrl&gt;d</property>
+          </object>
+        </child>
+      </object>
+    </child>
+    <child>
+      <object class="AdwShortcutsSection">
         <property name="title" translatable="yes" context="shortcut window">Drawing Tools</property>
         <child>
           <object class="AdwShortcutsItem">

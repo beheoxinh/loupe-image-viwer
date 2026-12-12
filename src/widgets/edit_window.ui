@@ -797,6 +797,49 @@
                                     <property name="tooltip-text" translatable="yes">Crop to Selection (Ctrl+Return)</property>
                                   </object>
                                 </child>
+                                <child>
+                                  <object class="GtkSeparator">
+                                    <property name="orientation">vertical</property>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="GtkBox">
+                                    <property name="orientation">horizontal</property>
+                                    <style>
+                                      <class name="linked" />
+                                    </style>
+                                    <child>
+                                      <object class="GtkButton" id="object_front_btn">
+                                        <property name="icon-name">go-top-symbolic</property>
+                                        <property name="tooltip-text" translatable="yes">Bring to Front (Ctrl+Shift+])</property>
+                                      </object>
+                                    </child>
+                                    <child>
+                                      <object class="GtkButton" id="object_raise_btn">
+                                        <property name="icon-name">go-up-symbolic</property>
+                                        <property name="tooltip-text" translatable="yes">Raise Object (Ctrl+])</property>
+                                      </object>
+                                    </child>
+                                    <child>
+                                      <object class="GtkButton" id="object_lower_btn">
+                                        <property name="icon-name">go-down-symbolic</property>
+                                        <property name="tooltip-text" translatable="yes">Lower Object (Ctrl+[)</property>
+                                      </object>
+                                    </child>
+                                    <child>
+                                      <object class="GtkButton" id="object_back_btn">
+                                        <property name="icon-name">go-bottom-symbolic</property>
+                                        <property name="tooltip-text" translatable="yes">Send to Back (Ctrl+Shift+[)</property>
+                                      </object>
+                                    </child>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="GtkButton" id="object_duplicate_btn">
+                                    <property name="icon-name">edit-copy-symbolic</property>
+                                    <property name="tooltip-text" translatable="yes">Duplicate Object (Ctrl+Shift+D)</property>
+                                  </object>
+                                </child>
                               </object>
                             </property>
                           </object>

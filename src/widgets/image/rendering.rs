@@ -62,8 +62,8 @@ impl WidgetImpl for imp::LpImage {
 
         // Avoid updates for first size_allocate with zoom not set yet
         if obj.is_loaded() {
+            let _ = self.apply_pending_return_view();
             // Get potentially missing tiles for enlarged viewing area
-
             self.request_tiles();
         }
     }

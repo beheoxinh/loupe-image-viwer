@@ -274,6 +274,7 @@ mod imp {
         pub(super) scaling: Cell<f64>,
         pub(super) surface_signals: OnceCell<SignalGroup>,
         pub(super) dark_notify_handler: RefCell<Option<glib::SignalHandlerId>>,
+        pub(super) pending_return_view: RefCell<Option<super::PendingReturnView>>,
 
         /// Number of snapshots created, debug only
         pub(super) nth_snapshot: Cell<u8>,
@@ -335,6 +336,7 @@ mod imp {
                 scaling: Cell::new(1.0),
                 surface_signals: Default::default(),
                 dark_notify_handler: Default::default(),
+                pending_return_view: Default::default(),
                 nth_snapshot: Default::default(),
                 editing_queue: Default::default(),
             }
@@ -505,6 +507,11 @@ mod imp {
                 }
             ));
             self.dark_notify_handler.replace(Some(dark_handler));
+            obj.connect_is_loaded_notify(|obj| {
+                if obj.is_loaded() {
+                    obj.imp().apply_pending_return_view();
+                }
+            });
         }
 
         fn dispose(&self) {
@@ -554,6 +561,13 @@ glib::wrapper! {
         @implements gtk::Scrollable, gtk::Buildable, gtk::Accessible, gtk::ConstraintTarget;
 }
 
+#[derive(Clone, Debug)]
+struct PendingReturnView {
+    target_file: Option<gio::File>,
+    snapshot: ViewTransformSnapshot,
+    expected_dims: Option<(i32, i32)>,
+}
+
 /// Snapshot of View-mode rendered scale and viewport center for Edit-mode handoff.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ViewTransformSnapshot {
@@ -562,6 +576,21 @@ pub struct ViewTransformSnapshot {
     /// Image-space coordinate currently centered in the View viewport, if View is scrolled/zoomed
     /// and unrotated/unmirrored; `None` keeps the image centered in Edit.
     pub center_img: Option<(f64, f64)>,
+}
+
+/// Full handoff snapshot captured from View mode when opening Edit mode.
+#[derive(Clone, Debug)]
+pub struct EditHandoff {
+    pub view: ViewTransformSnapshot,
+    /// Root GtkWindow coordinates where the anchor point (`center_img` if `Some`,
+    /// else the image's own center) currently appears in View mode.
+    pub anchor_in_window: Option<(f64, f64)>,
+    /// Lossless 90-degree CW rotation quadrants (0..=3) from View mode.
+    pub rotation_quadrants: u8,
+    /// Horizontal mirror state from View mode.
+    pub mirrored: bool,
+    /// Instant preview texture from View's frame buffer with untransformed `(w, h)`.
+    pub preview_texture: Option<(gdk::Texture, i32, i32)>,
 }
 
 impl LpImage {
@@ -620,5 +649,161 @@ impl LpImage {
             logical_scale,
             center_img,
         })
+    }
+
+    /// Capture scale, viewport center, window anchor, orientation, and an instant
+    /// preview texture for zero-jump, zero-flash handoff into Edit mode.
+    ///
+    /// Returns `None` for non-90-degree interactive rotations so callers fall back
+    /// cleanly to [`Self::view_transform_snapshot`].
+    pub fn edit_handoff(&self) -> Option<EditHandoff> {
+        self.edit_handoff_with_preview_orientation()
+            .map(|(handoff, _)| handoff)
+    }
+
+    /// Same as [`Self::edit_handoff`], also returning the total View orientation
+    /// `(view_cw_q, view_mirrored)` for rendering the raw `preview_texture` while
+    /// `handoff.rotation_quadrants`/`handoff.mirrored` hold the EXIF-relative delta
+    /// `T_view ∘ T_exif⁻¹` for `glycin`'s EXIF-oriented Edit surface.
+    pub fn edit_handoff_with_preview_orientation(&self) -> Option<(EditHandoff, (u8, bool))> {
+        let imp = self.imp();
+        let vw = imp.widget_width();
+        let vh = imp.widget_height();
+        if !self.is_loaded() || vw < 1.0 || vh < 1.0 {
+            return None;
+        }
+        let zoom_anim_playing = imp
+            .zoom_animation
+            .get()
+            .is_some_and(|a| a.state() == adw::AnimationState::Playing);
+        let active_zoom = if zoom_anim_playing {
+            self.zoom_target()
+        } else {
+            self.zoom()
+        };
+        let logical_scale = imp.applicable_zoom_for(active_zoom);
+        if !logical_scale.is_finite() || logical_scale <= 0.0 {
+            return None;
+        }
+
+        // In `LpImage`, positive `rotation` rotates CCW (`rendering.rs:279,338`),
+        // so reject arbitrary non-quadrant angles and convert to CW quadrants.
+        let norm_ccw = self.rotation().rem_euclid(360.0);
+        let snapped_ccw = (norm_ccw / 90.0).round() * 90.0;
+        let rot_diff = (norm_ccw - snapped_ccw).abs();
+        if rot_diff >= 1e-3 && (rot_diff - 360.0).abs() >= 1e-3 {
+            return None;
+        }
+        let view_ccw_q = ((snapped_ccw.round() as i32).rem_euclid(360) / 90) as u8;
+        let view_cw_q = (4 - view_ccw_q) % 4;
+        let view_m = self.mirrored();
+
+        // Compute `T_delta = T_view ∘ T_exif⁻¹` in dihedral group D4 (`R_cw(q) ∘ M(m)`),
+        // because `glycin` already applies EXIF orientation when loading into Edit.
+        let exif = self.metadata().orientation();
+        let exif_ccw_q = ((exif.rotate().degrees() as i32).rem_euclid(360) / 90) as u8;
+        let exif_cw_q = (4 - exif_ccw_q) % 4;
+        let exif_m = exif.mirror();
+        let delta_m = view_m ^ exif_m;
+        let delta_cw_q = if delta_m {
+            (view_cw_q + exif_cw_q) % 4
+        } else {
+            (4 + view_cw_q - exif_cw_q) % 4
+        };
+
+        // `frame_buffer` and `widget_to_img_coord` use RAW (pre-EXIF) coordinates.
+        let (rw, rh) = imp.untransformed_dimensions();
+
+        let center_img = if !zoom_anim_playing
+            && (self.is_hscrollable() || self.is_vscrollable())
+            && rw > 0
+            && rh > 0
+        {
+            let (ux, uy) = self.widget_to_img_coord((vw * 0.5, vh * 0.5));
+            let rwf = rw as f64;
+            let rhf = rh as f64;
+            // Match `LpImage`'s transform order: mirror horizontally first, then rotate CW.
+            let (mx, my) = if view_m { (rwf - ux, uy) } else { (ux, uy) };
+            let (ox, oy) = match view_cw_q {
+                1 => (rhf - my, mx),
+                2 => (rwf - mx, rhf - my),
+                3 => (my, rwf - mx),
+                _ => (mx, my),
+            };
+            if ox.is_finite() && oy.is_finite() {
+                Some((ox, oy))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let (anchor_wx, anchor_wy) = if center_img.is_some() {
+            (vw * 0.5, vh * 0.5)
+        } else {
+            (
+                self.image_rendering_x() + self.image_rendering_width() * 0.5,
+                self.image_rendering_y() + self.image_rendering_height() * 0.5,
+            )
+        };
+        let anchor_in_window = self
+            .root()
+            .and_then(|r| r.downcast::<gtk::Window>().ok())
+            .and_then(|root_widget| {
+                self.compute_point(
+                    &root_widget,
+                    &graphene::Point::new(anchor_wx as f32, anchor_wy as f32),
+                )
+                .map(|pt| (pt.x() as f64, pt.y() as f64))
+            });
+
+        let preview_texture = if rw > 0 && rh > 0 {
+            imp.frame_buffer
+                .load()
+                .preview_texture()
+                .map(|tex| (tex, rw, rh))
+        } else {
+            None
+        };
+
+        Some((
+            EditHandoff {
+                view: ViewTransformSnapshot {
+                    logical_scale,
+                    center_img,
+                },
+                anchor_in_window,
+                rotation_quadrants: delta_cw_q,
+                mirrored: delta_m,
+                preview_texture,
+            },
+            (view_cw_q, view_m),
+        ))
+    }
+
+    /// Restore Edit mode's rendered scale and center back onto this View image.
+    pub fn apply_edit_view_transform(&self, snapshot: ViewTransformSnapshot) {
+        self.apply_edit_view_transform_with_dims(snapshot, None);
+    }
+
+    /// Same as [`Self::apply_edit_view_transform`], but only applies if the loaded
+    /// image matches this file and dimensions match `expected_dims` (so cropped/resized
+    /// saves reset to Fit and stale return views never apply to a different photo).
+    pub fn apply_edit_view_transform_with_dims(
+        &self,
+        snapshot: ViewTransformSnapshot,
+        expected_dims: Option<(i32, i32)>,
+    ) {
+        if !snapshot.logical_scale.is_finite() || snapshot.logical_scale <= 0.0 {
+            return;
+        }
+        let imp = self.imp();
+        imp.pending_return_view.replace(Some(PendingReturnView {
+            target_file: self.file(),
+            snapshot,
+            expected_dims,
+        }));
+        let _ = imp.apply_pending_return_view();
     }
 }

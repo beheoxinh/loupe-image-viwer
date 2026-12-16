@@ -3272,19 +3272,25 @@ mod imp {
                         .draw_canvas
                         .load_with_cancellable(file, Some(&cancellable))
                         .await
-                        && !err.is_cancelled()
-                        && !cancellable.is_cancelled()
                     {
-                        tracing::warn!("Failed to load image for drawing: {err}");
-                        obj.window_show_error(
-                            &gettext("Failed to open the image for drawing."),
-                            &format!("Failed to load the image for drawing:\n\n{err}"),
-                            ErrorType::Loader,
-                        );
+                        if imp.load_cancellable.borrow().as_ref() == Some(&cancellable) {
+                            imp.draw_canvas.clear_preview_handoff();
+                        }
+                        if !err.is_cancelled() && !cancellable.is_cancelled() {
+                            tracing::warn!("Failed to load image for drawing: {err}");
+                            obj.window_show_error(
+                                &gettext("Failed to open the image for drawing."),
+                                &format!("Failed to load the image for drawing:\n\n{err}"),
+                                ErrorType::Loader,
+                            );
+                        }
                     }
                     if imp.load_cancellable.borrow().as_ref() == Some(&cancellable) {
                         let _ = imp.load_cancellable.take();
                         imp.draw_loading.set(false);
+                        if !imp.draw_canvas.has_image() {
+                            imp.draw_canvas.clear_preview_handoff();
+                        }
                         imp.loaded_dimensions.set(imp.draw_canvas.canvas_dimensions());
                         imp.quarter_turns.set(0);
                         if let Some(panels) = imp.studio_panels.borrow().as_ref() {
@@ -3802,9 +3808,22 @@ mod imp {
                 imp.cancel_in_flight.set(false);
                 if res == glib::Propagation::Proceed {
                     if let Some(saved_file) = imp.saved_file.take() {
-                        obj.window_inspect(|w| w.show_specific_image(saved_file));
+                        let return_view = imp.draw_canvas.export_view_transform();
+                        let canvas_dims = imp.draw_canvas.canvas_dimensions();
+                        obj.window_inspect(|w| {
+                            w.show_specific_image_with_view(saved_file, return_view, canvas_dims)
+                        });
                     } else {
-                        obj.window_inspect(|w| w.show_image());
+                        let return_view = imp.draw_canvas.export_view_transform();
+                        let canvas_dims = imp.draw_canvas.canvas_dimensions();
+                        obj.window_inspect(|w| {
+                            w.show_image();
+                            if let Some(view) = return_view
+                                && let Some(image) = w.image_view().current_image()
+                            {
+                                image.apply_edit_view_transform_with_dims(view, canvas_dims);
+                            }
+                        });
                     }
                 }
             });
@@ -3948,7 +3967,15 @@ mod imp {
                         self.has_unsaved_changes.replace(false);
                         self.set_saving_status(None);
                         if navigate_on_success {
-                            obj.window_inspect(|w| w.show_specific_image(new_file.clone()));
+                            let return_view = self.draw_canvas.export_view_transform();
+                            let canvas_dims = self.draw_canvas.canvas_dimensions();
+                            obj.window_inspect(|w| {
+                                w.show_specific_image_with_view(
+                                    new_file.clone(),
+                                    return_view,
+                                    canvas_dims,
+                                )
+                            });
                         }
                         Some(new_file)
                     } else {
@@ -4076,7 +4103,15 @@ mod imp {
             self.has_unsaved_changes.replace(false);
             self.set_saving_status(None);
             if navigate_on_success {
-                obj.window_inspect(|w| w.show_specific_image(original_file.clone()));
+                let return_view = self.draw_canvas.export_view_transform();
+                let canvas_dims = self.draw_canvas.canvas_dimensions();
+                obj.window_inspect(|w| {
+                    w.show_specific_image_with_view(
+                        original_file.clone(),
+                        return_view,
+                        canvas_dims,
+                    )
+                });
             }
 
             Ok(original_file)
@@ -4150,11 +4185,21 @@ glib::wrapper! {
 
 impl LpEditWindow {
     pub fn new(image: LpImage) -> Self {
-        let view_snap = image.view_transform_snapshot();
+        let handoff_with_preview = image.edit_handoff_with_preview_orientation();
+        let view_snap = if handoff_with_preview.is_none() {
+            image.view_transform_snapshot()
+        } else {
+            None
+        };
         let edit_window: Self = glib::Object::builder()
             .property("original_image", image)
             .build();
-        if let Some(view_snap) = view_snap {
+        if let Some((handoff, preview_orientation)) = handoff_with_preview {
+            edit_window
+                .imp()
+                .draw_canvas
+                .set_edit_handoff_with_preview_orientation(handoff, preview_orientation);
+        } else if let Some(view_snap) = view_snap {
             edit_window
                 .imp()
                 .draw_canvas

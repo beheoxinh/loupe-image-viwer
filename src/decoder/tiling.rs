@@ -239,6 +239,21 @@ impl FrameBuffer {
             .front()
             .is_none_or(|x| x.tile_layers.is_empty())
     }
+
+    /// Return the highest-resolution single-tile texture covering the full current
+    /// frame, for an instant Edit-mode preview during async decoding.
+    pub fn preview_texture(&self) -> Option<gdk::Texture> {
+        let front = self.images.front()?;
+        for layer in front.tile_layers.values().rev() {
+            if layer.tiles.len() == 1
+                && matches!(layer.covering, Covering::Simple)
+                && let Some(tile) = layer.tiles.values().next()
+            {
+                return Some(tile.texture.clone());
+            }
+        }
+        None
+    }
 }
 
 #[derive(Clone, Debug, Default)]

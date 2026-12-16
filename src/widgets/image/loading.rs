@@ -478,6 +478,19 @@ impl LpImage {
         imp.bg_guess_id.set(imp.bg_guess_id.get().wrapping_add(1));
 
         imp.set_loaded(false);
+        let clear_return = imp
+            .pending_return_view
+            .borrow()
+            .as_ref()
+            .is_some_and(|pending| {
+                pending
+                    .target_file
+                    .as_ref()
+                    .is_none_or(|expected| !expected.equal(file))
+            });
+        if clear_return {
+            imp.pending_return_view.take();
+        }
         self.set_specific_error(None);
         if imp.editable.replace(false) {
             self.notify_editable();

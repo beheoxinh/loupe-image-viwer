@@ -204,6 +204,8 @@ mod imp {
         /// self-clearing: the very next user resize changes the current size, the
         /// comparison stops matching, and the real preference is saved again.
         pub(super) applied_default_size: Cell<Option<(i32, i32)>>,
+        /// One-shot `current-page` listener waiting for Save navigation to apply Edit's view.
+        pub(super) pending_return_page_handler: RefCell<Option<glib::SignalHandlerId>>,
     }
 
     impl LpWindow {
@@ -362,6 +364,7 @@ mod imp {
         }
 
         fn dispose(&self) {
+            self.obj().clear_pending_return_watcher();
             if let Some(source) = self.show_window_timeout.take() {
                 source.remove();
             }
@@ -599,7 +602,14 @@ impl LpWindow {
         about.present(Some(self));
     }
 
+    fn clear_pending_return_watcher(&self) {
+        if let Some(handler_id) = self.imp().pending_return_page_handler.take() {
+            self.image_view().disconnect(handler_id);
+        }
+    }
+
     pub fn show_image(&self) {
+        self.clear_pending_return_watcher();
         self.imp()
             .stack
             .set_visible_child(&*self.imp().image_window);
@@ -607,9 +617,43 @@ impl LpWindow {
     }
 
     pub fn show_specific_image(&self, file: gio::File) {
+        self.show_specific_image_with_view(file, None, None);
+    }
+
+    pub fn show_specific_image_with_view(
+        &self,
+        file: gio::File,
+        return_view: Option<crate::widgets::image::ViewTransformSnapshot>,
+        expected_dims: Option<(i32, i32)>,
+    ) {
         tracing::debug!("Showing specific image: {}", file.uri());
-        self.image_view().set_images_from_files(vec![file]);
+        self.image_view().set_images_from_files(vec![file.clone()]);
         self.show_image();
+        let Some(view) = return_view else {
+            return;
+        };
+        let image_view = self.image_view();
+        if let Some(image) = image_view.current_image()
+            && image.file().is_some_and(|f| f.equal(&file))
+        {
+            image.apply_edit_view_transform_with_dims(view, expected_dims);
+            return;
+        }
+        let window_weak = self.downgrade();
+        let target_file = file;
+        let handler_id = image_view.connect_current_page_notify(move |iv| {
+            if let Some(image) = iv.current_image()
+                && image.file().is_some_and(|f| f.equal(&target_file))
+            {
+                image.apply_edit_view_transform_with_dims(view, expected_dims);
+                if let Some(win) = window_weak.upgrade() {
+                    win.clear_pending_return_watcher();
+                }
+            }
+        });
+        self.imp()
+            .pending_return_page_handler
+            .replace(Some(handler_id));
     }
 
     pub fn show_edit(&self) {

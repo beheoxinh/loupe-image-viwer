@@ -770,6 +770,7 @@ fn live_draw_canvas_text_apply_and_all_tools_no_crash() {
     run_arrow_object_select_move_regression_tests();
     run_arrow_object_edit_window_tests();
     run_view_to_edit_zoom_preserve_regression_tests();
+    run_wave1_view_edit_continuity_and_perf_tests();
 }
 
 #[test]
@@ -9274,5 +9275,461 @@ fn run_view_to_edit_zoom_preserve_regression_tests() {
     flush_gtk_events();
     if let Some(ref display) = registered_display {
         gtk::style_context_remove_provider_for_display(display, &provider);
+    }
+}
+
+/// **Wave 1 regression suite: View<->Edit anchor, orientation, instant preview,
+/// bidirectional `export_view_transform()`, `ScalingFilter`, and overlay bounds.**
+fn run_wave1_view_edit_continuity_and_perf_tests() {
+    use crate::widgets::image::{EditHandoff, ViewTransformSnapshot};
+
+    // 1. Screen-space anchor (`EditHandoff.anchor_in_window`) inside an inset container.
+    {
+        let win = gtk::Window::new();
+        win.set_default_size(1000, 700);
+        let container = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let canvas = glib::Object::new::<LpDrawCanvas>();
+        canvas.set_margin_start(48);
+        canvas.set_margin_top(46);
+        canvas.set_hexpand(true);
+        canvas.set_vexpand(true);
+        container.append(&canvas);
+        win.set_child(Some(&container));
+        win.present();
+        flush_gtk_events();
+
+        let win_w = win.width() as f64;
+        let win_h = win.height() as f64;
+        let inset = canvas
+            .compute_point(&win, &graphene::Point::new(0.0, 0.0))
+            .expect("canvas origin must map into host window");
+        assert!(
+            inset.x() >= 47.0 && inset.y() >= 45.0,
+            "canvas must be inset in window, got inset=({}, {})",
+            inset.x(),
+            inset.y()
+        );
+
+        let anchor = (win_w * 0.5, win_h * 0.5);
+        canvas.set_edit_handoff(EditHandoff {
+            view: ViewTransformSnapshot {
+                logical_scale: 2.0,
+                center_img: Some((500.0, 400.0)),
+            },
+            anchor_in_window: Some(anchor),
+            rotation_quadrants: 0,
+            mirrored: false,
+            preview_texture: None,
+        });
+        assert!(canvas.load_surface(make_surface(1000, 800, |_, _| [100, 120, 140, 255])));
+        flush_gtk_events();
+
+        let pan = canvas.imp().pan.get();
+        assert!(
+            pan.0.abs() > 1.0 && pan.1.abs() > 1.0,
+            "anchor_in_window with inset canvas must shift pan to keep screen alignment, got {pan:?}"
+        );
+        let (scale, ox, oy) = canvas.imp().fit().expect("canvas must be fitted");
+        let mapped_in_win = canvas
+            .compute_point(
+                &win,
+                &graphene::Point::new((ox + 500.0 * scale) as f32, (oy + 400.0 * scale) as f32),
+            )
+            .expect("image anchor must map into host window");
+        assert!(
+            (mapped_in_win.x() as f64 - anchor.0).abs() < 1.0
+                && (mapped_in_win.y() as f64 - anchor.1).abs() < 1.0,
+            "anchor must stay aligned to window center {anchor:?}, got ({}, {})",
+            mapped_in_win.x(),
+            mapped_in_win.y()
+        );
+
+        win.close();
+        win.destroy();
+        flush_gtk_events();
+
+        // Snug-fit clamping: image fitting inside canvas must stay within [0, vw] x [0, vh].
+        for anchor_opt in [Some(anchor), Some((0.0, 0.0))] {
+            let win = gtk::Window::new();
+            win.set_default_size(1000, 700);
+            let container = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            let canvas = glib::Object::new::<LpDrawCanvas>();
+            canvas.set_margin_start(48);
+            canvas.set_margin_top(46);
+            canvas.set_hexpand(true);
+            canvas.set_vexpand(true);
+            container.append(&canvas);
+            win.set_child(Some(&container));
+            win.present();
+            flush_gtk_events();
+
+            canvas.set_edit_handoff(EditHandoff {
+                view: ViewTransformSnapshot {
+                    logical_scale: 0.5,
+                    center_img: None,
+                },
+                anchor_in_window: anchor_opt,
+                rotation_quadrants: 0,
+                mirrored: false,
+                preview_texture: None,
+            });
+            assert!(canvas.load_surface(make_surface(300, 200, |_, _| [100, 120, 140, 255])));
+            flush_gtk_events();
+
+            let (scale, ox, oy) = canvas.imp().fit().expect("canvas must be fitted");
+            let disp_w = 300.0 * scale;
+            let disp_h = 200.0 * scale;
+            let vw = canvas.width() as f64;
+            let vh = canvas.height() as f64;
+            assert!(
+                ox >= -1e-6 && ox + disp_w <= vw + 1e-6,
+                "snug image must stay horizontally inside canvas for anchor {anchor_opt:?}: ox={ox}, disp_w={disp_w}, vw={vw}"
+            );
+            assert!(
+                oy >= -1e-6 && oy + disp_h <= vh + 1e-6,
+                "snug image must stay vertically inside canvas for anchor {anchor_opt:?}: oy={oy}, disp_h={disp_h}, vh={vh}"
+            );
+
+            win.close();
+            win.destroy();
+            flush_gtk_events();
+        }
+    }
+
+    // 2. Orientation handoff (`rotation_quadrants` 0..=3 x `mirrored` false/true).
+    // Cairo ARgb32 LE bytes are `[B, G, R, A]`.
+    let red = [0u8, 0, 255, 255];
+    let green = [0u8, 255, 0, 255];
+    let blue = [255u8, 0, 0, 255];
+    let yellow = [0u8, 255, 255, 255];
+    let make_quadrant_surface = || {
+        make_surface(40, 20, |x, y| match (x < 20, y < 10) {
+            (true, true) => red,
+            (false, true) => green,
+            (true, false) => blue,
+            (false, false) => yellow,
+        })
+    };
+
+    for (rot_q, mirrored, (exp_w, exp_h), (exp_tl, exp_tr, exp_bl, exp_br)) in [
+        (0u8, false, (40, 20), (red, green, blue, yellow)),
+        (1, false, (20, 40), (blue, red, yellow, green)),
+        (2, false, (40, 20), (yellow, blue, green, red)),
+        (3, false, (20, 40), (green, yellow, red, blue)),
+        (0, true, (40, 20), (green, red, yellow, blue)),
+        (1, true, (20, 40), (yellow, green, blue, red)),
+    ] {
+        let win = gtk::Window::new();
+        win.set_default_size(400, 300);
+        let canvas = glib::Object::new::<LpDrawCanvas>();
+        win.set_child(Some(&canvas));
+        win.present();
+        flush_gtk_events();
+
+        canvas.set_edit_handoff(EditHandoff {
+            view: ViewTransformSnapshot {
+                logical_scale: 1.0,
+                center_img: None,
+            },
+            anchor_in_window: None,
+            rotation_quadrants: rot_q,
+            mirrored,
+            preview_texture: None,
+        });
+        assert!(canvas.load_surface(make_quadrant_surface()));
+        flush_gtk_events();
+
+        assert_eq!(
+            canvas.canvas_dimensions(),
+            Some((exp_w, exp_h)),
+            "rot_q={rot_q}, mirrored={mirrored}: unexpected output dimensions"
+        );
+        assert_eq!(
+            read_layer_px(&canvas, 0, 0),
+            exp_tl,
+            "rot_q={rot_q}, mirrored={mirrored}: TL mismatch"
+        );
+        assert_eq!(
+            read_layer_px(&canvas, exp_w - 1, 0),
+            exp_tr,
+            "rot_q={rot_q}, mirrored={mirrored}: TR mismatch"
+        );
+        assert_eq!(
+            read_layer_px(&canvas, 0, exp_h - 1),
+            exp_bl,
+            "rot_q={rot_q}, mirrored={mirrored}: BL mismatch"
+        );
+        assert_eq!(
+            read_layer_px(&canvas, exp_w - 1, exp_h - 1),
+            exp_br,
+            "rot_q={rot_q}, mirrored={mirrored}: BR mismatch"
+        );
+        assert!(
+            !canvas.has_changes(),
+            "rot_q={rot_q}, mirrored={mirrored}: handoff orientation must not mark canvas changed"
+        );
+        assert!(
+            !canvas.can_undo(),
+            "rot_q={rot_q}, mirrored={mirrored}: handoff orientation must not push undo"
+        );
+
+        win.close();
+        win.destroy();
+        flush_gtk_events();
+    }
+
+    // 3. Instant preview handoff (`preview_texture`) before `load_surface`.
+    {
+        let win = gtk::Window::new();
+        win.set_default_size(400, 300);
+        let canvas = glib::Object::new::<LpDrawCanvas>();
+        win.set_child(Some(&canvas));
+        win.present();
+        flush_gtk_events();
+
+        let (pw, ph) = (32i32, 24i32);
+        let mut bytes = vec![0u8; (pw * ph * 4) as usize];
+        for px in bytes.as_chunks_mut::<4>().0 {
+            *px = [80, 140, 220, 255];
+        }
+        let tex: gdk::Texture = gdk::MemoryTexture::new(
+            pw,
+            ph,
+            gdk::MemoryFormat::B8g8r8a8Premultiplied,
+            &glib::Bytes::from(&bytes),
+            (pw * 4) as usize,
+        )
+        .upcast();
+
+        canvas.set_edit_handoff(EditHandoff {
+            view: ViewTransformSnapshot {
+                logical_scale: 2.0,
+                center_img: None,
+            },
+            anchor_in_window: None,
+            rotation_quadrants: 1,
+            mirrored: true,
+            preview_texture: Some((tex, pw, ph)),
+        });
+        assert!(!canvas.has_image());
+        assert!(canvas.imp().preview_handoff.borrow().is_some());
+
+        // Tool drags while previewing must be safely ignored.
+        canvas.set_tool(DrawTool::Brush);
+        canvas.imp().handle_drag_begin(100.0, 100.0);
+        canvas.imp().handle_drag_update(50.0, 40.0, false);
+        canvas.imp().handle_drag_end(50.0, 40.0, false);
+        release_gesture(&canvas);
+        canvas.set_tool(DrawTool::Rectangle);
+        canvas.imp().handle_drag_begin(120.0, 120.0);
+        canvas.imp().handle_drag_update(60.0, 50.0, false);
+        canvas.imp().handle_drag_end(60.0, 50.0, false);
+        release_gesture(&canvas);
+        assert!(!canvas.has_changes());
+        assert!(!canvas.can_undo());
+        assert_eq!(layer_object_count(&canvas), 0);
+
+        // Live widget snapshot must render preview handoff with zero GTK warnings.
+        let snap = gtk::Snapshot::new();
+        canvas.imp().snapshot(&snap);
+        let _ = snap.to_node();
+        flush_gtk_events();
+
+        // After load_surface completes, has_image is true and preview_handoff is cleared.
+        assert!(canvas.load_surface(make_surface(pw, ph, |_, _| [80, 140, 220, 255])));
+        flush_gtk_events();
+        assert!(canvas.has_image());
+        assert!(canvas.imp().preview_handoff.borrow().is_none());
+        assert_eq!(canvas.canvas_dimensions(), Some((ph, pw)));
+
+        win.close();
+        win.destroy();
+        flush_gtk_events();
+    }
+
+    // 4. Bidirectional `export_view_transform()` round-trip into a fresh canvas.
+    {
+        let w1 = gtk::Window::new();
+        w1.set_default_size(1200, 800);
+        let c1 = glib::Object::new::<LpDrawCanvas>();
+        w1.set_child(Some(&c1));
+        w1.present();
+        flush_gtk_events();
+        c1.allocate(1200, 800, -1, None);
+        assert!(c1.load_surface(make_surface(1000, 800, |_, _| [120, 140, 160, 255])));
+        c1.allocate(1200, 800, -1, None);
+
+        c1.set_zoom(2.5);
+        c1.set_tool(DrawTool::Hand);
+        c1.imp().handle_drag_begin(400.0, 300.0);
+        c1.imp().handle_drag_update(180.0, -120.0, false);
+        c1.imp().handle_drag_end(180.0, -120.0, false);
+        release_gesture(&c1);
+
+        let (scale, ox, oy) = c1.imp().fit().expect("canvas must be fitted");
+        let vw = c1.width() as f64;
+        let vh = c1.height() as f64;
+        let exported = c1
+            .export_view_transform()
+            .expect("fitted canvas must export view transform");
+        assert!((exported.logical_scale - scale).abs() < 1e-9);
+        let (ecx, ecy) = exported
+            .center_img
+            .expect("exported view transform must include center_img");
+        assert!((ecx - (vw * 0.5 - ox) / scale).abs() < 1e-6);
+        assert!((ecy - (vh * 0.5 - oy) / scale).abs() < 1e-6);
+
+        let w2 = gtk::Window::new();
+        w2.set_default_size(1200, 800);
+        let c2 = glib::Object::new::<LpDrawCanvas>();
+        w2.set_child(Some(&c2));
+        w2.present();
+        flush_gtk_events();
+        c2.allocate(1200, 800, -1, None);
+        c2.set_initial_view_transform(exported);
+        assert!(c2.load_surface(make_surface(1000, 800, |_, _| [120, 140, 160, 255])));
+
+        let (rt_scale, rt_ox, rt_oy) = c2.imp().fit().expect("round-trip canvas must be fitted");
+        assert!(
+            (rt_scale - exported.logical_scale).abs() < 1e-6,
+            "round-trip scale mismatch: expected {}, got {rt_scale}",
+            exported.logical_scale
+        );
+        assert!(
+            ((rt_ox + ecx * rt_scale) - vw * 0.5).abs() < 0.5,
+            "round-trip center X mismatch: got {}, expected {}",
+            rt_ox + ecx * rt_scale,
+            vw * 0.5
+        );
+        assert!(
+            ((rt_oy + ecy * rt_scale) - vh * 0.5).abs() < 0.5,
+            "round-trip center Y mismatch: got {}, expected {}",
+            rt_oy + ecy * rt_scale,
+            vh * 0.5
+        );
+
+        w1.close();
+        w1.destroy();
+        w2.close();
+        w2.destroy();
+        flush_gtk_events();
+    }
+
+    // 5. Render perf invariants: `scaling_filter_for_physical_scale` & `compute_overlay_widget_bounds`.
+    assert_eq!(
+        super::scaling_filter_for_physical_scale(0.5),
+        gsk::ScalingFilter::Trilinear
+    );
+    assert_eq!(
+        super::scaling_filter_for_physical_scale(1.0),
+        gsk::ScalingFilter::Linear
+    );
+    assert_eq!(
+        super::scaling_filter_for_physical_scale(2.5),
+        gsk::ScalingFilter::Linear
+    );
+    assert_eq!(
+        super::scaling_filter_for_physical_scale(3.0),
+        gsk::ScalingFilter::Nearest
+    );
+    assert_eq!(
+        super::scaling_filter_for_physical_scale(6.0),
+        gsk::ScalingFilter::Nearest
+    );
+
+    {
+        let win = gtk::Window::new();
+        win.set_default_size(600, 400);
+        let canvas = glib::Object::new::<LpDrawCanvas>();
+        win.set_child(Some(&canvas));
+        win.present();
+        flush_gtk_events();
+        canvas.allocate(600, 400, -1, None);
+        assert!(canvas.load_surface(make_surface(1000, 800, |_, _| [255, 255, 255, 255])));
+        canvas.allocate(600, 400, -1, None);
+
+        let vw = 600.0_f64;
+        let vh = 400.0_f64;
+        let bounds = graphene::Rect::new(0.0, 0.0, vw as f32, vh as f32);
+
+        // Smart guides bounds stay tight around the guide instead of spanning full image.
+        canvas.clear_active_object();
+        canvas.set_tool(DrawTool::Move);
+        canvas.imp().smart_guides.set((Some(500.0), None));
+        let (s, ox, oy) = canvas.imp().fit().unwrap();
+        let gx_bounds = canvas
+            .imp()
+            .compute_overlay_widget_bounds(&bounds, s, ox, oy, 1000.0, 800.0)
+            .expect("vertical smart guide must yield tight overlay bounds");
+        assert!(
+            gx_bounds.width() <= 16.0,
+            "vertical smart guide overlay width must stay tight, got {}",
+            gx_bounds.width()
+        );
+
+        canvas.imp().smart_guides.set((None, Some(400.0)));
+        let gy_bounds = canvas
+            .imp()
+            .compute_overlay_widget_bounds(&bounds, s, ox, oy, 1000.0, 800.0)
+            .expect("horizontal smart guide must yield tight overlay bounds");
+        assert!(
+            gy_bounds.height() <= 16.0,
+            "horizontal smart guide overlay height must stay tight, got {}",
+            gy_bounds.height()
+        );
+        canvas.imp().smart_guides.set((None, None));
+
+        // Selection extending past the right/bottom edge must clamp inside (0, 0, vw, vh),
+        // and off-screen selection must return None.
+        canvas.set_zoom(2.0);
+        *canvas.imp().selection.borrow_mut() = Some((400.0, 300.0, 1200.0, 900.0));
+        let (scale, ox, oy) = canvas.imp().fit().unwrap();
+        let sel_clipped = canvas
+            .imp()
+            .compute_overlay_widget_bounds(&bounds, scale, ox, oy, 1000.0, 800.0)
+            .expect("partially visible selection must yield overlay bounds");
+        assert!(sel_clipped.x() >= 0.0 && sel_clipped.y() >= 0.0);
+        assert!(
+            sel_clipped.x() + sel_clipped.width() <= vw as f32 + 1e-4
+                && sel_clipped.y() + sel_clipped.height() <= vh as f32 + 1e-4,
+            "selection overlay bounds must clamp to viewport (0,0,{vw},{vh}), got {sel_clipped:?}"
+        );
+        let sel_off_screen = canvas
+            .imp()
+            .compute_overlay_widget_bounds(&bounds, scale, ox - 5000.0, oy - 5000.0, 1000.0, 800.0);
+        assert!(
+            sel_off_screen.is_none(),
+            "off-screen selection must return None overlay bounds, got {sel_off_screen:?}"
+        );
+        *canvas.imp().selection.borrow_mut() = None;
+
+        // Selected object extending past the right/bottom edge must clamp inside (0, 0, vw, vh).
+        canvas.set_tool(DrawTool::Rectangle);
+        drag_canvas_img(&canvas, (200.0, 200.0), (500.0, 400.0), false);
+        assert!(canvas.has_active_object());
+        let (scale, ox, oy) = canvas.imp().fit().unwrap();
+        let rect_clipped = canvas
+            .imp()
+            .compute_overlay_widget_bounds(&bounds, scale, ox, oy, 1000.0, 800.0)
+            .expect("partially visible selected object must yield overlay bounds");
+        assert!(rect_clipped.x() >= 0.0 && rect_clipped.y() >= 0.0);
+        assert!(
+            rect_clipped.x() + rect_clipped.width() <= vw as f32 + 1e-4
+                && rect_clipped.y() + rect_clipped.height() <= vh as f32 + 1e-4,
+            "overlay bounds must clamp to viewport (0,0,{vw},{vh}), got {rect_clipped:?}"
+        );
+
+        // Panned completely off-screen must return None.
+        let off_screen = canvas
+            .imp()
+            .compute_overlay_widget_bounds(&bounds, scale, ox - 5000.0, oy - 5000.0, 1000.0, 800.0);
+        assert!(
+            off_screen.is_none(),
+            "off-screen selected object must return None overlay bounds, got {off_screen:?}"
+        );
+
+        win.close();
+        win.destroy();
+        flush_gtk_events();
     }
 }

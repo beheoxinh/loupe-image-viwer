@@ -27,6 +27,16 @@ mod render;
 mod text;
 mod tools;
 
+fn scaling_filter_for_physical_scale(physical_scale: f64) -> gsk::ScalingFilter {
+    if physical_scale >= 3.0 {
+        gsk::ScalingFilter::Nearest
+    } else if physical_scale < 1.0 {
+        gsk::ScalingFilter::Trilinear
+    } else {
+        gsk::ScalingFilter::Linear
+    }
+}
+
 fn tool_supports_object_overlay(tool: DrawTool) -> bool {
     matches!(
         tool,
@@ -336,6 +346,13 @@ mod imp {
         /// Pending View-mode transform snapshot awaiting image load and allocation.
         pub(super) pending_initial_view:
             Cell<Option<crate::widgets::image::ViewTransformSnapshot>>,
+        /// Root GtkWindow coordinates of View's anchor point during Edit handoff.
+        pub(super) pending_anchor_in_window: Cell<Option<(f64, f64)>>,
+        /// Lossless `(rotation_quadrants_cw, mirrored)` from View awaiting `install_loaded_surface`.
+        pub(super) pending_initial_orientation: Cell<(u8, bool)>,
+        /// Instant preview texture shown while the full-res Edit surface decodes asynchronously.
+        #[allow(clippy::type_complexity)]
+        pub(super) preview_handoff: RefCell<Option<(gdk::Texture, i32, i32, u8, bool)>>,
         /// Target logical scale preserved across layout resizes until user/geometry resets zoom.
         pub(super) preserve_scale_until_user_zoom: Cell<Option<f64>>,
         /// Pan drag initial offset for `Move` tool pan.
@@ -468,6 +485,9 @@ mod imp {
                 zoom: Cell::new(1.0),
                 pan: Cell::new((0.0, 0.0)),
                 pending_initial_view: Cell::new(None),
+                pending_anchor_in_window: Cell::new(None),
+                pending_initial_orientation: Cell::new((0, false)),
+                preview_handoff: RefCell::new(None),
                 preserve_scale_until_user_zoom: Cell::new(None),
                 pan_drag_start: Cell::new((0.0, 0.0)),
                 is_panning: Cell::new(false),
@@ -821,6 +841,7 @@ mod imp {
             *self.adjustment_proxy_active_scratch.borrow_mut() = None;
             *self.adjustment_proxy_dst.borrow_mut() = None;
             *self.adjustment_proxy_texture.borrow_mut() = None;
+            *self.preview_handoff.borrow_mut() = None;
         }
 
         fn signals() -> &'static [glib::subclass::Signal] {
@@ -883,14 +904,20 @@ mod imp {
                 let base_scale = (vw / iw).min(vh / ih);
                 if base_scale.is_finite() && base_scale > 0.0 {
                     let prev_zoom = self.zoom.get();
+                    let prev_pan = self.pan.get();
                     let new_zoom = (target_scale / base_scale).clamp(MIN_ZOOM, MAX_ZOOM);
                     self.zoom.set(new_zoom);
-                    let clamped = self.clamp_pan_for_size(self.pan.get(), new_zoom, vw, vh);
+                    let clamped = self.clamp_pan_for_size(prev_pan, new_zoom, vw, vh);
                     self.pan.set(clamped);
-                    if (new_zoom - prev_zoom).abs() > 1e-9 {
+                    let zoom_changed = (new_zoom - prev_zoom).abs() > 1e-9;
+                    let pan_changed = (clamped.0 - prev_pan.0).abs() > 1e-9
+                        || (clamped.1 - prev_pan.1).abs() > 1e-9;
+                    if zoom_changed {
                         self.obj().emit_by_name::<()>("zoom-changed", &[&new_zoom]);
                     }
-                    self.obj().queue_draw();
+                    if zoom_changed || pan_changed {
+                        self.obj().queue_draw();
+                    }
                     return;
                 }
             }
@@ -916,6 +943,7 @@ mod imp {
             snapshot.append_color(&backdrop, &bounds);
 
             let Some((scale, offset_x, offset_y)) = self.fit() else {
+                self.snapshot_preview_handoff(snapshot, widget_width, widget_height, &bounds, is_dark);
                 return;
             };
 
@@ -974,11 +1002,8 @@ mod imp {
                     ((visible_widget.x() + visible_widget.width()) as f64 - offset_x) / scale,
                     ((visible_widget.y() + visible_widget.height()) as f64 - offset_y) / scale,
                 );
-                let filter = if scale >= 2.0 {
-                    gsk::ScalingFilter::Nearest
-                } else {
-                    gsk::ScalingFilter::Linear
-                };
+                let display_scale = self.display_scale_factor();
+                let filter = scaling_filter_for_physical_scale(scale * display_scale);
 
                 let mode = self.compare_mode.get();
                 let split = self.compare_split.get().clamp(0.0, 1.0);
@@ -1000,6 +1025,7 @@ mod imp {
                                 &image_rect,
                                 &visible_widget,
                                 filter,
+                                display_scale,
                             );
                         }
                     }
@@ -1026,6 +1052,7 @@ mod imp {
                                     &image_rect,
                                     &clip,
                                     filter,
+                                    display_scale,
                                 );
                             }
                             snapshot.pop();
@@ -1085,6 +1112,7 @@ mod imp {
                                     &image_rect,
                                     &clip,
                                     filter,
+                                    display_scale,
                                 );
                             }
                             snapshot.pop();
@@ -1198,6 +1226,7 @@ mod imp {
         image_rect: &graphene::Rect,
         clip_widget: &graphene::Rect,
         filter: gsk::ScalingFilter,
+        display_scale: f64,
     ) {
         let orig_w = orig.width();
         let orig_h = orig.height();
@@ -1239,11 +1268,7 @@ mod imp {
             (((clip_widget.y() + clip_widget.height()) as f64 - orig_oy) / orig_scale)
                 .clamp(0.0, orig_hf),
         );
-        let orig_filter = if orig_scale >= 2.0 {
-            gsk::ScalingFilter::Nearest
-        } else {
-            gsk::ScalingFilter::Linear
-        };
+        let orig_filter = scaling_filter_for_physical_scale(orig_scale * display_scale);
         snapshot.push_clip(image_rect);
         render_tiled_surface(
             snapshot,
@@ -1381,15 +1406,27 @@ impl LpDrawCanvas {
         true
     }
 
-    fn install_loaded_surface(&self, mut surface: cairo::ImageSurface) {
+    fn install_loaded_surface(&self, surface: cairo::ImageSurface) {
         self.cancel_active_text();
         self.cancel_active_callout();
         self.cancel_interactive_crop();
         let imp = self.imp();
-        let original = clone_surface(&mut surface);
-        let w = surface.width();
-        let h = surface.height();
-        let stack = LayerStack::from_surface(surface, gettext("Background"));
+        *imp.preview_handoff.borrow_mut() = None;
+        let (rot_q, mirrored) = imp.pending_initial_orientation.replace((0, false));
+        let mut stack = LayerStack::from_surface(surface, gettext("Background"));
+        // Match `LpImage` transform order: mirror horizontally first, then rotate CW.
+        if mirrored {
+            let _ = flip_layer_stack_horizontal(&mut stack);
+        }
+        for _ in 0..(rot_q % 4) {
+            let _ = rotate_layer_stack_90(&mut stack, true);
+        }
+        let original = stack
+            .layers
+            .first_mut()
+            .and_then(|l| clone_surface(&mut l.surface));
+        let w = stack.width;
+        let h = stack.height;
 
         *imp.layers.borrow_mut() = Some(stack);
         *imp.original_surface.borrow_mut() = original;
@@ -3948,8 +3985,71 @@ impl LpDrawCanvas {
             return;
         }
         let imp = self.imp();
+        imp.pending_anchor_in_window.set(None);
+        imp.pending_initial_orientation.set((0, false));
         imp.pending_initial_view.set(Some(snapshot));
         let _ = imp.apply_pending_initial_view_for_size(self.width() as f64, self.height() as f64);
+    }
+
+    /// Hand off scale, anchor, orientation, and an instant preview texture from View mode.
+    ///
+    /// Uses `handoff.rotation_quadrants`/`handoff.mirrored` as the preview orientation too.
+    pub fn set_edit_handoff(&self, handoff: crate::widgets::image::EditHandoff) {
+        let preview_orientation = (handoff.rotation_quadrants % 4, handoff.mirrored);
+        self.set_edit_handoff_with_preview_orientation(handoff, preview_orientation);
+    }
+
+    /// Hand off View mode state where `handoff` carries the EXIF-relative delta orientation
+    /// for `install_loaded_surface()` and `preview_orientation` carries the total View
+    /// `(rotation_quadrants_cw, mirrored)` for rendering the raw `preview_texture`.
+    pub fn set_edit_handoff_with_preview_orientation(
+        &self,
+        handoff: crate::widgets::image::EditHandoff,
+        preview_orientation: (u8, bool),
+    ) {
+        if !handoff.view.logical_scale.is_finite() || handoff.view.logical_scale <= 0.0 {
+            return;
+        }
+        let imp = self.imp();
+        let rot_q = handoff.rotation_quadrants % 4;
+        let prev_q = preview_orientation.0 % 4;
+        imp.pending_initial_view.set(Some(handoff.view));
+        imp.pending_anchor_in_window.set(handoff.anchor_in_window);
+        imp.pending_initial_orientation
+            .set((rot_q, handoff.mirrored));
+        *imp.preview_handoff.borrow_mut() = handoff
+            .preview_texture
+            .map(|(tex, uw, uh)| (tex, uw, uh, prev_q, preview_orientation.1));
+        let _ = imp.apply_pending_initial_view_for_size(self.width() as f64, self.height() as f64);
+        self.queue_draw();
+    }
+
+    /// Clear any pending instant preview handoff texture and redraw if one was shown.
+    pub fn clear_preview_handoff(&self) {
+        if self.imp().preview_handoff.borrow_mut().take().is_some() {
+            self.queue_draw();
+        }
+    }
+
+    /// Export the current rendered logical scale and viewport center back to View mode.
+    pub fn export_view_transform(&self) -> Option<crate::widgets::image::ViewTransformSnapshot> {
+        let (scale, ox, oy) = self.imp().fit()?;
+        let vw = self.width() as f64;
+        let vh = self.height() as f64;
+        if !scale.is_finite() || scale <= 0.0 || vw < 1.0 || vh < 1.0 {
+            return None;
+        }
+        let cx = (vw * 0.5 - ox) / scale;
+        let cy = (vh * 0.5 - oy) / scale;
+        let center_img = if cx.is_finite() && cy.is_finite() {
+            Some((cx, cy))
+        } else {
+            None
+        };
+        Some(crate::widgets::image::ViewTransformSnapshot {
+            logical_scale: scale,
+            center_img,
+        })
     }
 
     pub fn set_zoom(&self, zoom: f64) {
@@ -6827,9 +6927,35 @@ impl imp::LpDrawCanvas {
                 rect.3 + handle_pad,
             ));
         }
+        if tool_supports_object_overlay(self.tool.get()) {
+            if let Some(((x0, y0), (x1, y1))) = self.active_object_endpoints() {
+                let pad = 12.0 / scale.max(1e-3);
+                union_rect((
+                    x0.min(x1) - pad,
+                    y0.min(y1) - pad,
+                    x0.max(x1) + pad,
+                    y0.max(y1) + pad,
+                ));
+            } else if let Some((x0, y0, x1, y1)) = self.active_object_bounds() {
+                let obj_pad = 10.0 / scale.max(1e-3);
+                union_rect((x0 - obj_pad, y0 - obj_pad, x1 + obj_pad, y1 + obj_pad));
+            }
+        }
+        let vis_x0 = ((bounds.x() as f64 - offset_x) / scale).max(0.0);
+        let vis_y0 = ((bounds.y() as f64 - offset_y) / scale).max(0.0);
+        let vis_x1 = (((bounds.x() + bounds.width()) as f64 - offset_x) / scale).min(image_width);
+        let vis_y1 = (((bounds.y() + bounds.height()) as f64 - offset_y) / scale).min(image_height);
+        let guide_pad = 2.0 / scale.max(1e-3);
         let (gx, gy) = self.smart_guides.get();
-        if gx.is_some() || gy.is_some() {
-            union_rect((0.0, 0.0, image_width, image_height));
+        if let Some(x) = gx
+            && vis_y1 >= vis_y0
+        {
+            union_rect((x - guide_pad, vis_y0, x + guide_pad, vis_y1));
+        }
+        if let Some(y) = gy
+            && vis_x1 >= vis_x0
+        {
+            union_rect((vis_x0, y - guide_pad, vis_x1, y + guide_pad));
         }
 
         let (ix0, iy0, ix1, iy1) = overlay_img_rect?;
@@ -6838,7 +6964,11 @@ impl imp::LpDrawCanvas {
         let wx1 = (ix1 * scale + offset_x).ceil() as f32;
         let wy1 = (iy1 * scale + offset_y).ceil() as f32;
         let raw_overlay = graphene::Rect::new(wx0, wy0, (wx1 - wx0).max(0.), (wy1 - wy0).max(0.));
-        raw_overlay.intersection(bounds)
+        let clipped = raw_overlay.intersection(bounds)?;
+        if clipped.width() <= 0.0 || clipped.height() <= 0.0 {
+            return None;
+        }
+        Some(clipped)
     }
 
     fn lift_selection_rect(&self, sel: (f64, f64, f64, f64)) -> bool {
@@ -7616,8 +7746,158 @@ impl imp::LpDrawCanvas {
         Some((scale, offset_x, offset_y))
     }
 
+    pub(super) fn display_scale_factor(&self) -> f64 {
+        self.obj()
+            .native()
+            .and_then(|n| n.surface())
+            .map(|s| s.scale())
+            .unwrap_or_else(|| self.obj().scale_factor().max(1) as f64)
+            .max(1.0)
+    }
+
+    fn compute_anchored_pan(
+        &self,
+        view: crate::widgets::image::ViewTransformSnapshot,
+        anchor_win: Option<(f64, f64)>,
+        (iw, ih): (f64, f64),
+        (vw, vh): (f64, f64),
+        actual_scale: f64,
+    ) -> (f64, f64) {
+        let anchor_img = view.center_img.unwrap_or((iw * 0.5, ih * 0.5));
+        let mut raw_pan = if let Some((win_x, win_y)) = anchor_win
+            && let Some(root) = self.obj().root().and_then(|r| r.downcast::<gtk::Window>().ok())
+            && let Some(local) = root.compute_point(
+                &*self.obj(),
+                &graphene::Point::new(win_x as f32, win_y as f32),
+            )
+        {
+            (
+                (local.x() as f64 - vw * 0.5) + (iw * 0.5 - anchor_img.0) * actual_scale,
+                (local.y() as f64 - vh * 0.5) + (ih * 0.5 - anchor_img.1) * actual_scale,
+            )
+        } else {
+            match view.center_img {
+                Some((cx, cy)) => ((iw * 0.5 - cx) * actual_scale, (ih * 0.5 - cy) * actual_scale),
+                None => (0.0, 0.0),
+            }
+        };
+        let disp_w = iw * actual_scale;
+        let disp_h = ih * actual_scale;
+        if disp_w <= vw {
+            let limit_x = (vw - disp_w) * 0.5;
+            raw_pan.0 = raw_pan.0.clamp(-limit_x, limit_x);
+        }
+        if disp_h <= vh {
+            let limit_y = (vh - disp_h) * 0.5;
+            raw_pan.1 = raw_pan.1.clamp(-limit_y, limit_y);
+        }
+        raw_pan
+    }
+
+    fn snapshot_preview_handoff(
+        &self,
+        snapshot: &gtk::Snapshot,
+        vw: f64,
+        vh: f64,
+        bounds: &graphene::Rect,
+        is_dark: bool,
+    ) {
+        let preview_slot = self.preview_handoff.borrow();
+        let Some((tex, uw, uh, rot_q, mirrored)) = preview_slot.as_ref() else {
+            return;
+        };
+        if *uw < 1 || *uh < 1 {
+            return;
+        }
+        let (ow, oh) = if rot_q % 2 == 1 {
+            (*uh as f64, *uw as f64)
+        } else {
+            (*uw as f64, *uh as f64)
+        };
+        let base_scale = (vw / ow).min(vh / oh);
+        if !base_scale.is_finite() || base_scale <= 0.0 {
+            return;
+        }
+        let (actual_scale, pan) = if let Some(view) = self.pending_initial_view.get() {
+            let zoom = (view.logical_scale / base_scale).clamp(MIN_ZOOM, MAX_ZOOM);
+            let scale = base_scale * zoom;
+            let raw_pan = self.compute_anchored_pan(
+                view,
+                self.pending_anchor_in_window.get(),
+                (ow, oh),
+                (vw, vh),
+                scale,
+            );
+            let keep_x = (ow * scale * 0.25).clamp(1.0, 96.0).min(vw * 0.25);
+            let keep_y = (oh * scale * 0.25).clamp(1.0, 96.0).min(vh * 0.25);
+            let max_pan_x = ((vw + ow * scale) * 0.5 - keep_x).max(0.0);
+            let max_pan_y = ((vh + oh * scale) * 0.5 - keep_y).max(0.0);
+            (
+                scale,
+                (
+                    raw_pan.0.clamp(-max_pan_x, max_pan_x),
+                    raw_pan.1.clamp(-max_pan_y, max_pan_y),
+                ),
+            )
+        } else {
+            (base_scale, (0.0, 0.0))
+        };
+
+        let disp_w = ow * actual_scale;
+        let disp_h = oh * actual_scale;
+        let offset_x = (vw - disp_w) * 0.5 + pan.0;
+        let offset_y = (vh - disp_h) * 0.5 + pan.1;
+        let image_rect = graphene::Rect::new(
+            offset_x as f32,
+            offset_y as f32,
+            disp_w as f32,
+            disp_h as f32,
+        );
+        let filter = scaling_filter_for_physical_scale(actual_scale * self.display_scale_factor());
+
+        snapshot.push_clip(bounds);
+        let rounded = gsk::RoundedRect::from_rect(image_rect, 0.);
+        snapshot.append_outset_shadow(
+            &rounded,
+            &gdk::RGBA::new(0., 0., 0., if is_dark { 0.45 } else { 0.22 }),
+            0.,
+            4.,
+            0.,
+            16.,
+        );
+        snapshot.append_border(
+            &rounded,
+            &[1.0; 4],
+            &[gdk::RGBA::new(0.5, 0.5, 0.55, 0.28); 4],
+        );
+
+        let tex_w = *uw as f64 * actual_scale;
+        let tex_h = *uh as f64 * actual_scale;
+        snapshot.save();
+        snapshot.translate(&graphene::Point::new(
+            (offset_x + disp_w * 0.5) as f32,
+            (offset_y + disp_h * 0.5) as f32,
+        ));
+        if *rot_q != 0 {
+            snapshot.rotate(*rot_q as f32 * 90.0);
+        }
+        if *mirrored {
+            snapshot.scale(-1.0, 1.0);
+        }
+        snapshot.translate(&graphene::Point::new(-(tex_w * 0.5) as f32, -(tex_h * 0.5) as f32));
+        snapshot.append_scaled_texture(
+            tex,
+            filter,
+            &graphene::Rect::new(0.0, 0.0, tex_w as f32, tex_h as f32),
+        );
+        snapshot.restore();
+        snapshot.pop();
+    }
+
     fn clear_preserved_view(&self) {
         self.pending_initial_view.set(None);
+        self.pending_anchor_in_window.set(None);
+        self.pending_initial_orientation.set((0, false));
         self.preserve_scale_until_user_zoom.set(None);
     }
 
@@ -7638,12 +7918,11 @@ impl imp::LpDrawCanvas {
         let Some(view) = self.pending_initial_view.take() else {
             return false;
         };
+        let anchor_win = self.pending_anchor_in_window.take();
         let target_zoom = (view.logical_scale / base_scale).clamp(MIN_ZOOM, MAX_ZOOM);
         let actual_scale = base_scale * target_zoom;
-        let raw_pan = match view.center_img {
-            Some((cx, cy)) => ((iw * 0.5 - cx) * actual_scale, (ih * 0.5 - cy) * actual_scale),
-            None => (0.0, 0.0),
-        };
+        let raw_pan =
+            self.compute_anchored_pan(view, anchor_win, (iw, ih), (vw, vh), actual_scale);
         let clamped_pan = self.clamp_pan_for_size(raw_pan, target_zoom, vw, vh);
         self.zoom.set(target_zoom);
         self.pan.set(clamped_pan);

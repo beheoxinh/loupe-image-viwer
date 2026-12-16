@@ -432,6 +432,81 @@ impl imp::LpImage {
             self.request_tiles();
         }
     }
+
+    pub(super) fn apply_pending_return_view(&self) -> bool {
+        let obj = self.obj();
+        if !obj.is_loaded() || self.widget_width() < 1.0 || self.widget_height() < 1.0 {
+            return false;
+        }
+        let Some(pending) = self.pending_return_view.borrow().clone() else {
+            return false;
+        };
+        let file_matches = match (&pending.target_file, obj.file()) {
+            (Some(expected), Some(actual)) => expected.equal(&actual),
+            (None, None) => true,
+            _ => false,
+        };
+        if !file_matches {
+            self.pending_return_view.take();
+            return false;
+        }
+        let (iw, ih) = obj.image_size();
+        if iw <= 0 || ih <= 0 {
+            // Keep `pending_return_view` so we retry once dimensions arrive.
+            return false;
+        }
+        if let Some(exp) = pending.expected_dims
+            && exp != (iw, ih)
+        {
+            self.pending_return_view.take();
+            return false;
+        }
+        // All guards passed; consume before mutating zoom/adjustments.
+        let Some(pending) = self.pending_return_view.take() else {
+            return false;
+        };
+        let snapshot = pending.snapshot;
+        let scaling = self.scaling();
+        let target_phys = (snapshot.logical_scale * scaling).clamp(self.min_zoom(), self.max_zoom());
+        if !target_phys.is_finite() || target_phys <= 0.0 {
+            return false;
+        }
+        let best_fit = self.zoom_level_best_fit();
+        let near_fit = (target_phys - best_fit).abs() <= best_fit * 0.015;
+        let near_center = snapshot.center_img.is_none_or(|(cx, cy)| {
+            (cx - iw as f64 * 0.5).abs() <= 2.0 && (cy - ih as f64 * 0.5).abs() <= 2.0
+        });
+        if near_fit && near_center {
+            obj.set_best_fit(true);
+            return true;
+        }
+
+        if let Some(animation) = self.zoom_animation.get() {
+            animation.pause();
+        }
+        self.zoom_cursor_target.set(None);
+        obj.set_best_fit(false);
+        {
+            let _guard = self.internal_adj_update_guard();
+            self.zoom.set(target_phys);
+            self.zoom_target.set(target_phys);
+            self.configure_adjustments();
+            if let Some((cx, cy)) = snapshot.center_img
+                && obj.rotation().abs() < 1e-3
+                && !obj.mirrored()
+            {
+                let center = (self.widget_width() * 0.5, self.widget_height() * 0.5);
+                let (h_adj, v_adj) = self.adj_for_position(center, (cx, cy), target_phys);
+                self.set_hadj_value(h_adj);
+                self.set_vadj_value(v_adj);
+            }
+        }
+        obj.notify_zoom();
+        obj.notify_zoom_target();
+        self.request_tiles();
+        obj.queue_draw();
+        true
+    }
 }
 
 impl LpImage {

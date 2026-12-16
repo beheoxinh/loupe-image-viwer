@@ -771,6 +771,7 @@ fn live_draw_canvas_text_apply_and_all_tools_no_crash() {
     run_arrow_object_edit_window_tests();
     run_view_to_edit_zoom_preserve_regression_tests();
     run_wave1_view_edit_continuity_and_perf_tests();
+    run_wave2_zoom_nav_and_minimap_regression_tests();
 }
 
 #[test]
@@ -9218,16 +9219,16 @@ fn run_view_to_edit_zoom_preserve_regression_tests() {
     fn find_zoom_controls(
         root: &gtk::Widget,
         canvas: &mut Option<LpDrawCanvas>,
-        zoom_fit_btn: &mut Option<gtk::Button>,
+        zoom_fit_btn: &mut Option<gtk::MenuButton>,
     ) {
         if let Some(c) = root.downcast_ref::<LpDrawCanvas>() {
             *canvas = Some(c.clone());
         }
-        if let Some(btn) = root.downcast_ref::<gtk::Button>()
+        if let Some(btn) = root.downcast_ref::<gtk::MenuButton>()
             && btn
                 .tooltip_text()
                 .as_deref()
-                .is_some_and(|t| t.contains("Reset Zoom"))
+                .is_some_and(|t| t.contains("Zoom Level & Presets"))
         {
             *zoom_fit_btn = Some(btn.clone());
         }
@@ -9247,7 +9248,7 @@ fn run_view_to_edit_zoom_preserve_regression_tests() {
         &mut zoom_fit_btn,
     );
     let live_canvas = live_canvas.expect("LpEditWindow must contain LpDrawCanvas");
-    let zoom_fit_btn = zoom_fit_btn.expect("LpEditWindow must contain zoom_fit_btn");
+    let zoom_fit_btn = zoom_fit_btn.expect("LpEditWindow must contain zoom_fit_btn MenuButton");
 
     live_canvas.set_initial_view_transform(ViewTransformSnapshot {
         logical_scale: 0.5,
@@ -9256,18 +9257,31 @@ fn run_view_to_edit_zoom_preserve_regression_tests() {
     live_canvas.allocate(1200, 800, -1, None);
     assert!(live_canvas.load_surface(make_surface(32, 32, |_, _| [180, 90, 60, 255])));
     assert!((live_canvas.zoom_level() - 0.02).abs() < 1e-6);
+    let pct_initial = live_canvas
+        .display_zoom_percent()
+        .expect("display_zoom_percent must be present")
+        .round()
+        .max(1.0) as i32;
     assert_eq!(
         zoom_fit_btn.label().as_deref(),
-        Some("2%"),
-        "zoom_fit_btn must display \"2%\" (never \"0%\") for 0.02 zoom"
+        Some(format!("{pct_initial}%").as_str()),
+        "zoom_fit_btn MenuButton must display actual-pixel-% (e.g. \"50%\" on 1x Xvfb)"
     );
+    if (live_canvas.imp().display_scale_factor() - 1.0).abs() < 1e-6 {
+        assert_eq!(zoom_fit_btn.label().as_deref(), Some("50%"));
+    }
 
     live_canvas.zoom_reset();
     assert!((live_canvas.zoom_level() - 1.0).abs() < 1e-9);
+    let pct_reset = live_canvas
+        .display_zoom_percent()
+        .expect("display_zoom_percent must be present after zoom_reset")
+        .round()
+        .max(1.0) as i32;
     assert_eq!(
         zoom_fit_btn.label().as_deref(),
-        Some("100%"),
-        "zoom_fit_btn must display \"100%\" after zoom_reset()"
+        Some(format!("{pct_reset}%").as_str()),
+        "zoom_fit_btn MenuButton must display actual-pixel-% after zoom_reset()"
     );
 
     gtk_win.close();
@@ -9731,5 +9745,486 @@ fn run_wave1_view_edit_continuity_and_perf_tests() {
         win.close();
         win.destroy();
         flush_gtk_events();
+    }
+}
+
+/// **Wave 2 regression suite: Scroll/Wheel vs Touchpad, Pinch-to-Zoom, Hand double-click,
+/// `zoom_to_selection_or_object`, pixel grid snapshot, interactive mini-map navigator, and
+/// live `LpEditWindow` zoom menu popover + shortcuts dialog.**
+fn run_wave2_zoom_nav_and_minimap_regression_tests() {
+    struct AnimGuard(Option<(gtk::Settings, bool)>);
+    impl Drop for AnimGuard {
+        fn drop(&mut self) {
+            if let Some((settings, prev)) = self.0.take() {
+                settings.set_gtk_enable_animations(prev);
+            }
+        }
+    }
+    // Disable animations temporarily so `animate_zoom_to` snaps deterministically on Xvfb.
+    let _anim_guard = AnimGuard(gtk::Settings::default().map(|s| {
+        let prev = s.is_gtk_enable_animations();
+        s.set_gtk_enable_animations(false);
+        (s, prev)
+    }));
+
+    // (a) Touchpad (`Surface`) vs Mouse Wheel (`Wheel`) scroll zoom & pan.
+    {
+        let win = gtk::Window::new();
+        win.set_default_size(640, 480);
+        let canvas = glib::Object::new::<LpDrawCanvas>();
+        win.set_child(Some(&canvas));
+        win.present();
+        flush_gtk_events();
+        canvas.allocate(640, 480, -1, None);
+        assert!(canvas.load_surface(make_surface(1000, 800, |_, _| [100, 120, 140, 255])));
+        canvas.allocate(640, 480, -1, None);
+
+        let z0 = canvas.zoom_level();
+        canvas.test_scroll_input(gdk::ScrollUnit::Surface, true, 0.0, -10.0);
+        let expected_surface_factor = 1.005_f64.powf(10.0);
+        assert!(
+            (canvas.zoom_level() / z0 - expected_surface_factor).abs() < 1e-6,
+            "touchpad Ctrl+scroll must zoom smoothly by 1.005^10 (~{expected_surface_factor}), got {}",
+            canvas.zoom_level() / z0
+        );
+
+        canvas.zoom_reset();
+        let z0 = canvas.zoom_level();
+        canvas.test_scroll_input(gdk::ScrollUnit::Wheel, true, 0.0, -1.0);
+        assert!(
+            (canvas.zoom_level() / z0 - 1.20).abs() < 1e-6,
+            "wheel Ctrl+scroll must zoom by 1.20x, got {}",
+            canvas.zoom_level() / z0
+        );
+
+        canvas.set_zoom(3.0);
+        assert_eq!(canvas.imp().pan.get(), (0.0, 0.0));
+        canvas.test_scroll_input(gdk::ScrollUnit::Surface, false, 12.0, 8.0);
+        assert_eq!(
+            canvas.imp().pan.get(),
+            (-12.0, -8.0),
+            "touchpad scroll must pan by (-dx, -dy)"
+        );
+        canvas.test_scroll_input(gdk::ScrollUnit::Wheel, false, 1.0, 1.0);
+        assert_eq!(
+            canvas.imp().pan.get(),
+            (-60.0, -56.0),
+            "wheel scroll must pan by (-48*dx, -48*dy)"
+        );
+
+        win.close();
+        win.destroy();
+        flush_gtk_events();
+    }
+
+    // (b) Pinch-to-Zoom doubles zoom and keeps anchored pixel under `live_widget`.
+    {
+        let win = gtk::Window::new();
+        win.set_default_size(640, 480);
+        let canvas = glib::Object::new::<LpDrawCanvas>();
+        win.set_child(Some(&canvas));
+        win.present();
+        flush_gtk_events();
+        canvas.allocate(640, 480, -1, None);
+        assert!(canvas.load_surface(make_surface(1000, 800, |_, _| [100, 120, 140, 255])));
+        canvas.allocate(640, 480, -1, None);
+        canvas.set_zoom(1.5);
+
+        let (s0, ox0, oy0) = canvas.imp().fit().expect("canvas must be fitted");
+        let z0 = canvas.zoom_level();
+        let start_widget = (220.0, 180.0);
+        let live_widget = (360.0, 270.0);
+        let anchor_img = ((start_widget.0 - ox0) / s0, (start_widget.1 - oy0) / s0);
+
+        canvas.test_apply_pinch(start_widget, live_widget, 2.0);
+        assert!(
+            (canvas.zoom_level() - z0 * 2.0).abs() < 1e-6,
+            "pinch scale_delta=2.0 must double zoom"
+        );
+        let (s1, ox1, oy1) = canvas.imp().fit().expect("canvas must remain fitted");
+        let mapped = (ox1 + anchor_img.0 * s1, oy1 + anchor_img.1 * s1);
+        assert!(
+            (mapped.0 - live_widget.0).abs() < 0.5 && (mapped.1 - live_widget.1).abs() < 0.5,
+            "pinch anchor must stay under live_widget {live_widget:?}, got {mapped:?}"
+        );
+
+        win.close();
+        win.destroy();
+        flush_gtk_events();
+    }
+
+    // (c) Hand Tool smart double-click: Fit -> 100% anchored -> Fit.
+    {
+        let win = gtk::Window::new();
+        win.set_default_size(640, 480);
+        let canvas = glib::Object::new::<LpDrawCanvas>();
+        win.set_child(Some(&canvas));
+        win.present();
+        flush_gtk_events();
+        canvas.allocate(640, 480, -1, None);
+        assert!(canvas.load_surface(make_surface(1920, 1280, |_, _| [100, 120, 140, 255])));
+        canvas.allocate(640, 480, -1, None);
+        canvas.set_tool(DrawTool::Hand);
+        canvas.zoom_reset();
+        assert!((canvas.zoom_level() - 1.0).abs() < 1e-6);
+
+        let img_pt = (500.0, 400.0);
+        let (s0, ox0, oy0) = canvas.imp().fit().expect("canvas must be fitted");
+        let click_w = (ox0 + img_pt.0 * s0, oy0 + img_pt.1 * s0);
+
+        assert!(canvas.test_double_click_at(img_pt.0, img_pt.1));
+        let expected_pct = 100.0 * canvas.imp().display_scale_factor();
+        let actual_pct = canvas
+            .display_zoom_percent()
+            .expect("display_zoom_percent must be present");
+        assert!(
+            (actual_pct - expected_pct).abs() < 0.5,
+            "Hand double-click at Fit must zoom to 100% actual pixels ({expected_pct}%), got {actual_pct}%"
+        );
+        let (s1, ox1, oy1) = canvas.imp().fit().expect("canvas must be fitted");
+        let mapped = (ox1 + img_pt.0 * s1, oy1 + img_pt.1 * s1);
+        assert!(
+            (mapped.0 - click_w.0).abs() < 0.5 && (mapped.1 - click_w.1).abs() < 0.5,
+            "Hand double-click must keep clicked pixel anchored at {click_w:?}, got {mapped:?}"
+        );
+
+        assert!(canvas.test_double_click_at(img_pt.0, img_pt.1));
+        assert!(
+            (canvas.zoom_level() - 1.0).abs() < 1e-6,
+            "second Hand double-click must return to Fit zoom 1.0, got {}",
+            canvas.zoom_level()
+        );
+        assert_eq!(canvas.imp().pan.get(), (0.0, 0.0));
+
+        win.close();
+        win.destroy();
+        flush_gtk_events();
+    }
+
+    // (d) `zoom_to_selection_or_object()` for none, selected Arrow, and marquee selection.
+    {
+        let win = gtk::Window::new();
+        win.set_default_size(640, 480);
+        let canvas = glib::Object::new::<LpDrawCanvas>();
+        win.set_child(Some(&canvas));
+        win.present();
+        flush_gtk_events();
+        canvas.allocate(640, 480, -1, None);
+        assert!(canvas.load_surface(make_surface(1000, 800, |_, _| [255, 255, 255, 255])));
+        canvas.allocate(640, 480, -1, None);
+
+        assert!(
+            !canvas.zoom_to_selection_or_object(),
+            "zoom_to_selection_or_object must return false with no object or selection"
+        );
+
+        canvas.set_tool(DrawTool::Arrow);
+        drag_canvas_img(&canvas, (200.0, 150.0), (400.0, 300.0), false);
+        assert!(canvas.has_active_object());
+        let (bx0, by0, bx1, by1) = canvas.test_active_object_bounds().unwrap();
+        assert!(canvas.zoom_to_selection_or_object());
+        let (s, ox, oy) = canvas.imp().fit().expect("canvas must be fitted");
+        let fill = ((bx1 - bx0) * s / 640.0).max((by1 - by0) * s / 480.0);
+        assert!(
+            (fill - 0.82).abs() < 0.03,
+            "zoom_to_selection_or_object must fit Arrow bounds to ~82% viewport, got {fill}"
+        );
+        let mid_w = (ox + (bx0 + bx1) * 0.5 * s, oy + (by0 + by1) * 0.5 * s);
+        assert!(
+            (mid_w.0 - 320.0).abs() < 1.0 && (mid_w.1 - 240.0).abs() < 1.0,
+            "Arrow midpoint must center at (320, 240), got {mid_w:?}"
+        );
+
+        canvas.clear_active_object();
+        *canvas.imp().selection.borrow_mut() = Some((600.0, 400.0, 800.0, 560.0));
+        assert!(canvas.zoom_to_selection_or_object());
+        let (s, ox, oy) = canvas.imp().fit().expect("canvas must be fitted");
+        let fill = (200.0 * s / 640.0).max(160.0 * s / 480.0);
+        assert!(
+            (fill - 0.82).abs() < 0.03,
+            "zoom_to_selection_or_object must fit marquee to ~82% viewport, got {fill}"
+        );
+        let mid_w = (ox + 700.0 * s, oy + 480.0 * s);
+        assert!(
+            (mid_w.0 - 320.0).abs() < 1.0 && (mid_w.1 - 240.0).abs() < 1.0,
+            "marquee midpoint must center at (320, 240), got {mid_w:?}"
+        );
+
+        win.close();
+        win.destroy();
+        flush_gtk_events();
+    }
+
+    // (e) Pixel Grid (`physical_scale >= 8.0`) live snapshot runs cleanly with zero warnings.
+    // (f) Interactive Mini-Map Navigator (`test_minimap_rect` + drag interception + cache reuse).
+    {
+        let win = gtk::Window::new();
+        win.set_default_size(640, 480);
+        let canvas = glib::Object::new::<LpDrawCanvas>();
+        win.set_child(Some(&canvas));
+        win.present();
+        flush_gtk_events();
+        canvas.allocate(640, 480, -1, None);
+        assert!(canvas.load_surface(make_surface(1000, 800, |_, _| [100, 140, 180, 255])));
+        canvas.allocate(640, 480, -1, None);
+
+        // Pixel grid snapshot at scale >= 10.0.
+        canvas.set_zoom(20.0);
+        assert!(canvas.imp().fit().unwrap().0 >= 10.0);
+        let snap = gtk::Snapshot::new();
+        canvas.imp().snapshot(&snap);
+        let _ = snap.to_node();
+        flush_gtk_events();
+
+        // Mini-map hidden at Fit (1.0), visible in bottom-right at 3.0x.
+        canvas.zoom_reset();
+        assert!(
+            canvas.test_minimap_rect().is_none(),
+            "mini-map must be hidden at Fit zoom"
+        );
+        canvas.set_zoom(3.0);
+        let (mx, my, mw, mh) = canvas
+            .test_minimap_rect()
+            .expect("mini-map must be visible at 3.0x zoom");
+        assert!(
+            mx > 320.0 && my > 240.0 && mx + mw <= 640.0 && my + mh <= 480.0,
+            "mini-map must sit in bottom-right quadrant of 640x480 canvas, got ({mx}, {my}, {mw}, {mh})"
+        );
+
+        let snap = gtk::Snapshot::new();
+        canvas.imp().snapshot(&snap);
+        let _ = snap.to_node();
+        flush_gtk_events();
+        let (rev_before, thumb_before) = canvas
+            .imp()
+            .minimap_thumb
+            .borrow()
+            .clone()
+            .expect("mini-map snapshot must cache thumbnail texture");
+
+        // Dragging inside mini-map with Arrow active pans toward top-left and commits NO object.
+        let obj_before = layer_object_count(&canvas);
+        let undo_before = undo_depth(&canvas);
+        canvas.set_tool(DrawTool::Arrow);
+        canvas.imp().handle_drag_begin(mx + 12.0, my + 12.0);
+        canvas.imp().handle_drag_update(2.0, 2.0, false);
+        canvas.imp().handle_drag_end(2.0, 2.0, false);
+        release_gesture(&canvas);
+        let pan_tl = canvas.imp().pan.get();
+        assert!(
+            pan_tl.0 > 0.0 && pan_tl.1 > 0.0,
+            "mini-map drag toward top-left must shift pan positive, got {pan_tl:?}"
+        );
+        assert_eq!(layer_object_count(&canvas), obj_before);
+        assert_eq!(undo_depth(&canvas), undo_before);
+
+        // Dragging inside mini-map with Brush active pans toward bottom-right and commits NO stroke.
+        canvas.set_tool(DrawTool::Brush);
+        canvas
+            .imp()
+            .handle_drag_begin(mx + mw - 12.0, my + mh - 12.0);
+        canvas.imp().handle_drag_update(-2.0, -2.0, false);
+        canvas.imp().handle_drag_end(-2.0, -2.0, false);
+        release_gesture(&canvas);
+        let pan_br = canvas.imp().pan.get();
+        assert!(
+            pan_br.0 < 0.0 && pan_br.1 < 0.0,
+            "mini-map drag toward bottom-right must shift pan negative, got {pan_br:?}"
+        );
+        assert_eq!(layer_object_count(&canvas), obj_before);
+        assert_eq!(undo_depth(&canvas), undo_before);
+
+        // Cached thumbnail survives pan frames without regeneration.
+        let snap = gtk::Snapshot::new();
+        canvas.imp().snapshot(&snap);
+        let _ = snap.to_node();
+        flush_gtk_events();
+        let (rev_after, thumb_after) = canvas
+            .imp()
+            .minimap_thumb
+            .borrow()
+            .clone()
+            .expect("cached mini-map thumbnail must survive pan snapshot");
+        assert_eq!(rev_after, rev_before);
+        assert_eq!(thumb_after, thumb_before);
+
+        win.close();
+        win.destroy();
+        flush_gtk_events();
+    }
+
+    // (g) Live `LpEditWindow` zoom menu popover presets + `shortcuts-dialog.ui` Ctrl+1/2/3.
+    {
+        let shortcuts_xml = include_str!("../../../data/resources/shortcuts-dialog.ui");
+        let shortcuts_builder = gtk::Builder::from_string(shortcuts_xml);
+        assert!(
+            shortcuts_builder
+                .object::<adw::ShortcutsDialog>("shortcuts_dialog")
+                .is_some(),
+            "shortcuts-dialog.ui must instantiate AdwShortcutsDialog cleanly"
+        );
+        for accel in ["&lt;Ctrl&gt;1", "&lt;Ctrl&gt;2", "&lt;Ctrl&gt;3"] {
+            assert!(
+                shortcuts_xml.contains(accel),
+                "shortcuts-dialog.ui must contain accelerator {accel}"
+            );
+        }
+
+        let css = include_str!("../../../data/resources/edit.css");
+        let provider = gtk::CssProvider::new();
+        provider.load_from_string(css);
+        let registered_display = gdk::Display::default();
+        if let Some(ref display) = registered_display {
+            gtk::style_context_add_provider_for_display(
+                display,
+                &provider,
+                gtk::STYLE_PROVIDER_PRIORITY_USER + 1,
+            );
+        }
+
+        crate::widgets::LpWindow::ensure_type();
+        let edit_win = crate::widgets::LpEditWindow::new(crate::widgets::LpImage::new_still());
+        let gtk_win = gtk::Window::new();
+        gtk_win.set_default_size(1280, 900);
+        gtk_win.set_child(Some(&edit_win));
+        gtk_win.present();
+        flush_gtk_events();
+
+        fn find_edit_zoom_widgets(
+            root: &gtk::Widget,
+            canvas: &mut Option<LpDrawCanvas>,
+            tool_arrow: &mut Option<gtk::ToggleButton>,
+            zoom_menu_btn: &mut Option<gtk::MenuButton>,
+        ) {
+            if let Some(c) = root.downcast_ref::<LpDrawCanvas>() {
+                *canvas = Some(c.clone());
+            }
+            if let Some(tb) = root.downcast_ref::<gtk::ToggleButton>()
+                && tb.icon_name().as_deref() == Some("loupe-tool-arrow-symbolic")
+            {
+                *tool_arrow = Some(tb.clone());
+            }
+            if let Some(mb) = root.downcast_ref::<gtk::MenuButton>()
+                && mb
+                    .tooltip_text()
+                    .as_deref()
+                    .is_some_and(|t| t.contains("Zoom Level & Presets"))
+            {
+                *zoom_menu_btn = Some(mb.clone());
+            }
+            let mut child = root.first_child();
+            while let Some(c) = child {
+                let next = c.next_sibling();
+                find_edit_zoom_widgets(&c, canvas, tool_arrow, zoom_menu_btn);
+                child = next;
+            }
+        }
+
+        fn collect_buttons(root: &gtk::Widget, out: &mut Vec<gtk::Button>) {
+            if let Some(btn) = root.downcast_ref::<gtk::Button>() {
+                out.push(btn.clone());
+            }
+            let mut child = root.first_child();
+            while let Some(c) = child {
+                let next = c.next_sibling();
+                collect_buttons(&c, out);
+                child = next;
+            }
+        }
+
+        let mut live_canvas = None;
+        let mut tool_arrow = None;
+        let mut zoom_menu_btn = None;
+        find_edit_zoom_widgets(
+            edit_win.upcast_ref::<gtk::Widget>(),
+            &mut live_canvas,
+            &mut tool_arrow,
+            &mut zoom_menu_btn,
+        );
+        let live_canvas = live_canvas.expect("LpEditWindow must contain LpDrawCanvas");
+        let tool_arrow = tool_arrow.expect("LpEditWindow must contain Arrow toggle");
+        let zoom_menu_btn = zoom_menu_btn.expect("LpEditWindow must contain zoom_fit_btn MenuButton");
+        let popover = zoom_menu_btn
+            .popover()
+            .and_downcast::<gtk::Popover>()
+            .expect("zoom_fit_btn must own a GtkPopover");
+
+        let mut popover_btns = Vec::new();
+        if let Some(child) = popover.child() {
+            collect_buttons(&child, &mut popover_btns);
+        }
+        let find_btn = |needle: &str| -> gtk::Button {
+            popover_btns
+                .iter()
+                .find(|b| b.label().as_deref().is_some_and(|l| l.contains(needle)))
+                .cloned()
+                .unwrap_or_else(|| panic!("zoom popover missing button containing {needle:?}"))
+        };
+
+        let _fit_btn = find_btn("Fit to Window");
+        let _p50_btn = find_btn("50%");
+        let p100_btn = find_btn("Actual Size (100%)");
+        let p200_btn = find_btn("200%");
+        let _p400_btn = find_btn("400%");
+        let _p800_btn = find_btn("800%");
+        let sel_btn = find_btn("Zoom to Selection / Object");
+
+        assert!(live_canvas.load_surface(make_surface(1920, 1280, |_, _| [140, 160, 180, 255])));
+        flush_gtk_events();
+        assert!(
+            !sel_btn.is_sensitive(),
+            "Zoom to Selection / Object must start insensitive"
+        );
+
+        p100_btn.emit_clicked();
+        flush_gtk_events();
+        assert!(
+            (live_canvas.display_zoom_percent().unwrap() - 100.0).abs() < 0.5,
+            "clicking Actual Size (100%) must set display_zoom_percent to ~100%"
+        );
+        assert_eq!(zoom_menu_btn.label().as_deref(), Some("100%"));
+
+        p200_btn.emit_clicked();
+        flush_gtk_events();
+        assert!(
+            (live_canvas.display_zoom_percent().unwrap() - 200.0).abs() < 0.5,
+            "clicking 200% must set display_zoom_percent to ~200%"
+        );
+        assert_eq!(zoom_menu_btn.label().as_deref(), Some("200%"));
+
+        tool_arrow.set_active(true);
+        flush_gtk_events();
+        drag_canvas_img(&live_canvas, (200.0, 200.0), (420.0, 340.0), false);
+        assert!(live_canvas.has_active_object());
+        assert!(
+            sel_btn.is_sensitive(),
+            "Zoom to Selection / Object must become sensitive when Arrow is selected"
+        );
+
+        let (bx0, by0, bx1, by1) = live_canvas.test_active_object_bounds().unwrap();
+        let vw = live_canvas.width() as f64;
+        let vh = live_canvas.height() as f64;
+        sel_btn.emit_clicked();
+        flush_gtk_events();
+        let (s, ox, oy) = live_canvas.imp().fit().unwrap();
+        let fill = ((bx1 - bx0) * s / vw).max((by1 - by0) * s / vh);
+        assert!(
+            (fill - 0.82).abs() < 0.03,
+            "clicking Zoom to Selection / Object must fit Arrow to ~82% viewport, got {fill}"
+        );
+        let mid_w = (ox + (bx0 + bx1) * 0.5 * s, oy + (by0 + by1) * 0.5 * s);
+        assert!(
+            (mid_w.0 - vw * 0.5).abs() < 1.0 && (mid_w.1 - vh * 0.5).abs() < 1.0,
+            "clicking Zoom to Selection / Object must center Arrow midpoint at ({}, {}), got {mid_w:?}",
+            vw * 0.5,
+            vh * 0.5
+        );
+
+        gtk_win.close();
+        gtk_win.destroy();
+        flush_gtk_events();
+        if let Some(ref display) = registered_display {
+            gtk::style_context_remove_provider_for_display(display, &provider);
+        }
     }
 }

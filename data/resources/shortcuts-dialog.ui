@@ -388,6 +388,24 @@
         </child>
         <child>
           <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">Actual Size (100%)</property>
+            <property name="accelerator">&lt;Ctrl&gt;1</property>
+          </object>
+        </child>
+        <child>
+          <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">200% Zoom</property>
+            <property name="accelerator">&lt;Ctrl&gt;2</property>
+          </object>
+        </child>
+        <child>
+          <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">Zoom to Selection / Object</property>
+            <property name="accelerator">&lt;Ctrl&gt;3</property>
+          </object>
+        </child>
+        <child>
+          <object class="AdwShortcutsItem">
             <property name="title" translatable="yes" context="shortcut window">Apply Text</property>
             <property name="accelerator">&lt;Ctrl&gt;Return</property>
           </object>

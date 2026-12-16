@@ -27,6 +27,27 @@ mod render;
 mod text;
 mod tools;
 
+#[derive(Clone, Copy, Debug)]
+struct ZoomAnimState {
+    start_zoom: f64,
+    target_zoom: f64,
+    start_pan: (f64, f64),
+    target_pan: (f64, f64),
+    start_us: Option<i64>,
+    duration_us: i64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MinimapLayout {
+    card: (f64, f64, f64, f64),
+    thumb: (f64, f64, f64, f64),
+    image_size: (f64, f64),
+}
+
+fn point_in_minimap_card((x, y): (f64, f64), (cx, cy, cw, ch): (f64, f64, f64, f64)) -> bool {
+    x >= cx && x <= cx + cw && y >= cy && y <= cy + ch
+}
+
 fn scaling_filter_for_physical_scale(physical_scale: f64) -> gsk::ScalingFilter {
     if physical_scale >= 3.0 {
         gsk::ScalingFilter::Nearest
@@ -355,6 +376,20 @@ mod imp {
         pub(super) preview_handoff: RefCell<Option<(gdk::Texture, i32, i32, u8, bool)>>,
         /// Target logical scale preserved across layout resizes until user/geometry resets zoom.
         pub(super) preserve_scale_until_user_zoom: Cell<Option<f64>>,
+        /// Active pinch-to-zoom `(start_zoom, anchor_img)` captured at gesture begin.
+        pub(super) pinch_orig: Cell<Option<(f64, (f64, f64))>>,
+        /// Active frame-clock zoom animation state.
+        pub(super) zoom_anim: Cell<Option<super::ZoomAnimState>>,
+        /// Active frame-clock tick callback ID for zoom animation.
+        pub(super) zoom_anim_tick: RefCell<Option<gtk::TickCallbackId>>,
+        /// Whether the user is currently dragging inside the corner mini-map navigator.
+        pub(super) minimap_dragging: Cell<bool>,
+        /// Widget-space press position when dragging inside the mini-map.
+        pub(super) minimap_drag_start: Cell<(f64, f64)>,
+        /// Monotonic revision bumped when canvas pixels/layers change (never on pan/zoom).
+        pub(super) minimap_revision: Cell<u64>,
+        /// Cached downscaled mini-map texture keyed by `minimap_revision`.
+        pub(super) minimap_thumb: RefCell<Option<(u64, gdk::Texture)>>,
         /// Pan drag initial offset for `Move` tool pan.
         pub(super) pan_drag_start: Cell<(f64, f64)>,
         pub(super) is_panning: Cell<bool>,
@@ -489,6 +524,13 @@ mod imp {
                 pending_initial_orientation: Cell::new((0, false)),
                 preview_handoff: RefCell::new(None),
                 preserve_scale_until_user_zoom: Cell::new(None),
+                pinch_orig: Cell::new(None),
+                zoom_anim: Cell::new(None),
+                zoom_anim_tick: RefCell::new(None),
+                minimap_dragging: Cell::new(false),
+                minimap_drag_start: Cell::new((0.0, 0.0)),
+                minimap_revision: Cell::new(0),
+                minimap_thumb: RefCell::new(None),
                 pan_drag_start: Cell::new((0.0, 0.0)),
                 is_panning: Cell::new(false),
                 middle_pan_drag_start: Cell::new((0.0, 0.0)),
@@ -538,12 +580,22 @@ mod imp {
                         .current_event_state()
                         .contains(gdk::ModifierType::ALT_MASK);
                     canvas.imp().click_alt_pressed.set(alt);
+                    if let Some(layout) = canvas
+                        .imp()
+                        .minimap_layout(canvas.width() as f64, canvas.height() as f64)
+                        && point_in_minimap_card((x, y), layout.card)
+                    {
+                        return;
+                    }
                     // A double-click on an existing Text object re-opens it for
                     // editing. Handled BEFORE `handle_click` so the second press does
                     // not first commit or re-pick something and lose the target.
                     //
                     // `n_press` is `i32` in gtk4-rs 0.11 (`GestureClick::connect_released`
                     // passes `i32`), so the comparison is against 2 directly.
+                    if n_press >= 2 && canvas.imp().handle_hand_double_click(x, y) {
+                        return;
+                    }
                     if n_press >= 2
                         && matches!(canvas.imp().tool.get(), DrawTool::Select | DrawTool::Move)
                         && canvas.imp().begin_text_object_edit(x, y)
@@ -566,7 +618,7 @@ mod imp {
                         .contains(gdk::ModifierType::ALT_MASK);
                     canvas.imp().drag_alt_pressed.set(alt);
                     canvas.imp().handle_drag_begin(x, y);
-                    if canvas.imp().is_panning.get() {
+                    if canvas.imp().is_panning.get() || canvas.imp().minimap_dragging.get() {
                         gesture.set_state(gtk::EventSequenceState::Claimed);
                     }
                 }
@@ -608,6 +660,7 @@ mod imp {
                     if imp.image_size().is_none() {
                         return;
                     }
+                    imp.cancel_zoom_animation();
                     imp.middle_pan_drag_start.set(imp.pan.get());
                     imp.is_middle_panning.set(true);
                     gesture.set_state(gtk::EventSequenceState::Claimed);
@@ -690,37 +743,55 @@ mod imp {
                 #[upgrade_or]
                 glib::Propagation::Proceed,
                 move |controller, dx, dy| {
-                    let modifiers = controller.current_event_state();
-                    if modifiers.contains(gdk::ModifierType::CONTROL_MASK) {
-                        if dy != 0.0 && dy.is_finite() {
-                            let (anchor_x, anchor_y) = canvas
-                                .imp()
-                                .pointer_pos
-                                .get()
-                                .unwrap_or((canvas.width() as f64 / 2., canvas.height() as f64 / 2.));
-                            let factor = 1.15_f64.powf(-dy.clamp(-20.0, 20.0));
-                            let current = canvas.imp().zoom.get();
-                            canvas.imp().set_zoom_at(current * factor, anchor_x, anchor_y);
-                        }
-                        glib::Propagation::Stop
-                    } else {
-                        if dx.is_finite() && dy.is_finite() {
-                            let imp = canvas.imp();
-                            let cur_pan = imp.pan.get();
-                            let new_pan = imp.clamp_pan(
-                                (cur_pan.0 - dx * 30., cur_pan.1 - dy * 30.),
-                                imp.zoom.get(),
-                            );
-                            if new_pan != cur_pan {
-                                imp.pan.set(new_pan);
-                                canvas.queue_draw();
-                            }
-                        }
-                        glib::Propagation::Stop
-                    }
+                    let ctrl = controller
+                        .current_event_state()
+                        .contains(gdk::ModifierType::CONTROL_MASK);
+                    canvas
+                        .imp()
+                        .handle_scroll_input(controller.unit(), ctrl, dx, dy)
                 }
             ));
             obj.add_controller(scroll);
+
+            let pinch = gtk::GestureZoom::new();
+            pinch.connect_begin(glib::clone!(
+                #[weak(rename_to = canvas)]
+                obj,
+                move |gesture, _| {
+                    let imp = canvas.imp();
+                    imp.cancel_zoom_animation();
+                    if let Some((scale, ox, oy)) = imp.fit()
+                        && let Some((cx, cy)) = gesture.bounding_box_center()
+                    {
+                        let anchor_img = ((cx - ox) / scale, (cy - oy) / scale);
+                        imp.pinch_orig.set(Some((imp.zoom.get(), anchor_img)));
+                        gesture.set_state(gtk::EventSequenceState::Claimed);
+                    }
+                }
+            ));
+            pinch.connect_scale_changed(glib::clone!(
+                #[weak(rename_to = canvas)]
+                obj,
+                move |gesture, scale_delta| {
+                    let imp = canvas.imp();
+                    if let Some((start_zoom, anchor_img)) = imp.pinch_orig.get()
+                        && let Some(center) = gesture.bounding_box_center()
+                    {
+                        imp.apply_pinch_scale(start_zoom, anchor_img, center, scale_delta);
+                    }
+                }
+            ));
+            pinch.connect_end(glib::clone!(
+                #[weak(rename_to = canvas)]
+                obj,
+                move |_, _| canvas.imp().pinch_orig.set(None)
+            ));
+            pinch.connect_cancel(glib::clone!(
+                #[weak(rename_to = canvas)]
+                obj,
+                move |_, _| canvas.imp().pinch_orig.set(None)
+            ));
+            obj.add_controller(pinch);
 
             let key = gtk::EventControllerKey::new();
             key.connect_key_pressed(glib::clone!(
@@ -842,6 +913,8 @@ mod imp {
             *self.adjustment_proxy_dst.borrow_mut() = None;
             *self.adjustment_proxy_texture.borrow_mut() = None;
             *self.preview_handoff.borrow_mut() = None;
+            self.cancel_zoom_animation();
+            *self.minimap_thumb.borrow_mut() = None;
         }
 
         fn signals() -> &'static [glib::subclass::Signal] {
@@ -1206,6 +1279,44 @@ mod imp {
                 let _ = cr.restore();
             }
 
+            let physical_scale = scale * self.display_scale_factor();
+            if physical_scale >= 8.0
+                && let Some(visible_widget) = image_rect.intersection(&bounds)
+            {
+                let grid_color = gdk::RGBA::new(0.5, 0.5, 0.5, 0.28);
+                let line_t = (1.0 / self.display_scale_factor()).max(0.5) as f32;
+                let ix0 = (((visible_widget.x() as f64 - offset_x) / scale).floor() as i32).max(1);
+                let ix1 = (((visible_widget.x() + visible_widget.width()) as f64 - offset_x)
+                    / scale)
+                    .ceil() as i32;
+                let iy0 = (((visible_widget.y() as f64 - offset_y) / scale).floor() as i32).max(1);
+                let iy1 = (((visible_widget.y() + visible_widget.height()) as f64 - offset_y)
+                    / scale)
+                    .ceil() as i32;
+                let max_x = (width - 1).min(ix1);
+                let max_y = (height - 1).min(iy1);
+                let vy0 = visible_widget.y();
+                let vh_vis = visible_widget.height();
+                let vx0 = visible_widget.x();
+                let vw_vis = visible_widget.width();
+                for ix in ix0..=max_x {
+                    let sx = (offset_x + ix as f64 * scale) as f32;
+                    snapshot.append_color(
+                        &grid_color,
+                        &graphene::Rect::new(sx, vy0, line_t, vh_vis),
+                    );
+                }
+                for iy in iy0..=max_y {
+                    let sy = (offset_y + iy as f64 * scale) as f32;
+                    snapshot.append_color(
+                        &grid_color,
+                        &graphene::Rect::new(vx0, sy, vw_vis, line_t),
+                    );
+                }
+            }
+
+            self.snapshot_minimap(snapshot, widget_width, widget_height, (scale, offset_x, offset_y));
+
             snapshot.pop();
         }
 
@@ -1462,6 +1573,11 @@ impl LpDrawCanvas {
         imp.active_text_box_width.set(None);
         imp.text_box_drag_handle.set(None);
         imp.preserve_scale_until_user_zoom.set(None);
+        imp.cancel_zoom_animation();
+        imp.minimap_dragging.set(false);
+        imp.minimap_revision
+            .set(imp.minimap_revision.get().wrapping_add(1));
+        *imp.minimap_thumb.borrow_mut() = None;
         imp.zoom.set(1.0);
         imp.pan.set((0.0, 0.0));
         imp.is_panning.set(false);
@@ -3970,8 +4086,60 @@ impl LpDrawCanvas {
         self.imp().set_zoom_at(cur / 1.25, w, h);
     }
 
+    pub fn zoom_in_animated(&self) {
+        let imp = self.imp();
+        let target = imp.zoom_anim.get().map_or(imp.zoom.get(), |a| a.target_zoom) * 1.25;
+        let w = self.width() as f64 / 2.;
+        let h = self.height() as f64 / 2.;
+        if let Some((z, pan)) = imp.zoom_target_at(target, w, h) {
+            imp.animate_zoom_to(z, pan);
+        }
+    }
+
+    pub fn zoom_out_animated(&self) {
+        let imp = self.imp();
+        let target = imp.zoom_anim.get().map_or(imp.zoom.get(), |a| a.target_zoom) / 1.25;
+        let w = self.width() as f64 / 2.;
+        let h = self.height() as f64 / 2.;
+        if let Some((z, pan)) = imp.zoom_target_at(target, w, h) {
+            imp.animate_zoom_to(z, pan);
+        }
+    }
+
     pub fn zoom_reset(&self) {
         self.imp().zoom_reset();
+    }
+
+    pub fn zoom_reset_animated(&self) {
+        self.imp().animate_zoom_to(1.0, (0.0, 0.0));
+    }
+
+    pub fn display_zoom_percent(&self) -> Option<f64> {
+        self.imp()
+            .fit()
+            .map(|(scale, _, _)| scale * self.imp().display_scale_factor() * 100.0)
+    }
+
+    pub fn zoom_to_selection_or_object(&self) -> bool {
+        let imp = self.imp();
+        let Some((z, pan)) = imp.zoom_selection_or_object_target() else {
+            return false;
+        };
+        imp.clear_preserved_view();
+        imp.zoom.set(z);
+        imp.pan.set(pan);
+        self.queue_draw();
+        self.emit_by_name::<()>("zoom-changed", &[&z]);
+        true
+    }
+
+    pub fn zoom_to_selection_or_object_animated(&self) -> bool {
+        let imp = self.imp();
+        let Some((z, pan)) = imp.zoom_selection_or_object_target() else {
+            return false;
+        };
+        imp.animate_zoom_to(z, pan);
+        true
     }
 
     /// Hand off the View-mode rendered scale and center so Edit mode opens seamlessly.
@@ -4063,21 +4231,24 @@ impl LpDrawCanvas {
     }
 
     pub fn zoom_actual_pixels_factor(&self, factor: f64) {
-        if !factor.is_finite() || factor <= 0.0 {
-            return;
-        }
         let imp = self.imp();
-        let Some((image_width, image_height)) = imp.image_size() else {
+        let Some(target_zoom) = imp.actual_pixels_zoom_for_factor(factor) else {
             return;
         };
-        let widget_width = self.width() as f64;
-        let widget_height = self.height() as f64;
-        if image_width < 1. || image_height < 1. || widget_width < 1. || widget_height < 1. {
-            return;
-        }
-        let base_scale = (widget_width / image_width).min(widget_height / image_height);
         imp.clear_preserved_view();
-        self.set_zoom(factor / base_scale);
+        self.set_zoom(target_zoom);
+    }
+
+    pub fn zoom_actual_pixels_factor_animated(&self, factor: f64) {
+        let imp = self.imp();
+        let Some(target_zoom) = imp.actual_pixels_zoom_for_factor(factor) else {
+            return;
+        };
+        let w = self.width() as f64 / 2.;
+        let h = self.height() as f64 / 2.;
+        if let Some((z, pan)) = imp.zoom_target_at(target_zoom, w, h) {
+            imp.animate_zoom_to(z, pan);
+        }
     }
 
     pub fn undo(&self) {
@@ -5279,8 +5450,47 @@ impl LpDrawCanvas {
         let Some((scale, ox, oy)) = self.imp().fit() else {
             return false;
         };
+        let wx = ox + image_x * scale;
+        let wy = oy + image_y * scale;
+        if self.imp().handle_hand_double_click(wx, wy) {
+            return true;
+        }
+        self.imp().begin_text_object_edit(wx, wy)
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_scroll_input(
+        &self,
+        unit: gdk::ScrollUnit,
+        ctrl: bool,
+        dx: f64,
+        dy: f64,
+    ) {
+        let _ = self.imp().handle_scroll_input(unit, ctrl, dx, dy);
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_apply_pinch(
+        &self,
+        start_widget: (f64, f64),
+        live_widget: (f64, f64),
+        scale_delta: f64,
+    ) {
+        let imp = self.imp();
+        if let Some((scale, ox, oy)) = imp.fit() {
+            let anchor_img = ((start_widget.0 - ox) / scale, (start_widget.1 - oy) / scale);
+            imp.apply_pinch_scale(imp.zoom.get(), anchor_img, live_widget, scale_delta);
+        }
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_minimap_rect(&self) -> Option<(f64, f64, f64, f64)> {
         self.imp()
-            .begin_text_object_edit(ox + image_x * scale, oy + image_y * scale)
+            .minimap_layout(self.width() as f64, self.height() as f64)
+            .map(|l| l.card)
     }
 
     #[cfg(test)]
@@ -5357,10 +5567,14 @@ fn with_export_surface<R>(
 impl imp::LpDrawCanvas {
     pub(super) fn invalidate_display_all(&self) {
         self.display_cache.borrow_mut().invalidate_all();
+        self.minimap_revision
+            .set(self.minimap_revision.get().wrapping_add(1));
     }
 
     pub(super) fn invalidate_display_rect(&self, x: i32, y: i32, w: i32, h: i32) {
         self.display_cache.borrow_mut().invalidate_rect(x, y, w, h);
+        self.minimap_revision
+            .set(self.minimap_revision.get().wrapping_add(1));
     }
 
     pub(in crate::widgets::draw) fn invalidate_display_dirty(&self, dirty: Dirty) {
@@ -5391,6 +5605,24 @@ impl imp::LpDrawCanvas {
             self.last_pointer_img.set(img_coords);
             self.obj()
                 .emit_by_name::<()>("pointer-moved", &[&img_coords.0, &img_coords.1]);
+        }
+
+        let is_mid_drag = self.layer_move_orig.get().is_some()
+            || self.layer_resize_orig.borrow().is_some()
+            || self.floating_resize_orig.borrow().is_some()
+            || self.object_drag_orig.get().is_some()
+            || self.object_resize_orig.borrow().is_some()
+            || self.object_endpoint_orig.borrow().is_some()
+            || self.minimap_dragging.get()
+            || self.is_panning.get()
+            || self.is_middle_panning.get();
+        if !is_mid_drag
+            && let Some(layout) =
+                self.minimap_layout(self.obj().width() as f64, self.obj().height() as f64)
+            && point_in_minimap_card((x, y), layout.card)
+        {
+            self.obj().set_cursor_from_name(Some("pointer"));
+            return;
         }
 
         let tool = self.tool.get();
@@ -7346,6 +7578,7 @@ impl imp::LpDrawCanvas {
         *self.object_endpoint_orig.borrow_mut() = None;
         self.smart_guides.set((None, None));
         self.is_panning.set(false);
+        self.minimap_dragging.set(false);
         self.compare_dragging.set(false);
         self.selection_resize_orig.set(None);
         *self.floating_resize_orig.borrow_mut() = None;
@@ -7389,6 +7622,11 @@ impl imp::LpDrawCanvas {
 
     pub(super) fn cancel_primary_drag(&self) {
         if self.compare_dragging.take() {
+            self.suppress_click.set(false);
+            return;
+        }
+        if self.minimap_dragging.take() {
+            self.restore_cursor();
             self.suppress_click.set(false);
             return;
         }
@@ -7895,10 +8133,403 @@ impl imp::LpDrawCanvas {
     }
 
     fn clear_preserved_view(&self) {
+        self.cancel_zoom_animation();
         self.pending_initial_view.set(None);
         self.pending_anchor_in_window.set(None);
         self.pending_initial_orientation.set((0, false));
         self.preserve_scale_until_user_zoom.set(None);
+    }
+
+    pub(super) fn cancel_zoom_animation(&self) {
+        self.zoom_anim.set(None);
+        if let Some(id) = self.zoom_anim_tick.borrow_mut().take() {
+            id.remove();
+        }
+    }
+
+    fn actual_pixels_zoom_for_factor(&self, factor: f64) -> Option<f64> {
+        if !factor.is_finite() || factor <= 0.0 {
+            return None;
+        }
+        let (image_width, image_height) = self.image_size()?;
+        let widget_width = self.obj().width() as f64;
+        let widget_height = self.obj().height() as f64;
+        if image_width < 1. || image_height < 1. || widget_width < 1. || widget_height < 1. {
+            return None;
+        }
+        let base_scale = (widget_width / image_width).min(widget_height / image_height);
+        if !base_scale.is_finite() || base_scale <= 0.0 {
+            return None;
+        }
+        let logical_scale = factor / self.display_scale_factor();
+        Some((logical_scale / base_scale).clamp(MIN_ZOOM, MAX_ZOOM))
+    }
+
+    fn zoom_target_at(
+        &self,
+        new_zoom: f64,
+        anchor_x: f64,
+        anchor_y: f64,
+    ) -> Option<(f64, (f64, f64))> {
+        if !new_zoom.is_finite() {
+            return None;
+        }
+        let (image_width, image_height) = self.image_size()?;
+        let widget_width = self.obj().width() as f64;
+        let widget_height = self.obj().height() as f64;
+        if image_width < 1. || image_height < 1. || widget_width < 1. || widget_height < 1. {
+            return None;
+        }
+        let old_zoom = self.zoom.get();
+        let clamped = new_zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+        let base_scale = (widget_width / image_width).min(widget_height / image_height);
+        let old_scale = base_scale * old_zoom;
+        let old_pan = self.pan.get();
+        let old_ox = (widget_width - image_width * old_scale) / 2. + old_pan.0;
+        let old_oy = (widget_height - image_height * old_scale) / 2. + old_pan.1;
+        let ix = (anchor_x - old_ox) / old_scale;
+        let iy = (anchor_y - old_oy) / old_scale;
+        let new_scale = base_scale * clamped;
+        let new_pan_x = anchor_x - (widget_width - image_width * new_scale) / 2. - ix * new_scale;
+        let new_pan_y = anchor_y - (widget_height - image_height * new_scale) / 2. - iy * new_scale;
+        let clamped_pan = self.clamp_pan_for_size((new_pan_x, new_pan_y), clamped, widget_width, widget_height);
+        Some((clamped, clamped_pan))
+    }
+
+    fn zoom_selection_or_object_target(&self) -> Option<(f64, (f64, f64))> {
+        let (iw, ih) = self.image_size()?;
+        let vw = self.obj().width() as f64;
+        let vh = self.obj().height() as f64;
+        if iw < 1.0 || ih < 1.0 || vw < 1.0 || vh < 1.0 {
+            return None;
+        }
+        let (x0, y0, x1, y1) = self
+            .active_object_bounds()
+            .or_else(|| self.selection.borrow().map(normalized_selection))?;
+        let rw = (x1 - x0).max(1.0);
+        let rh = (y1 - y0).max(1.0);
+        let base_scale = (vw / iw).min(vh / ih);
+        if !base_scale.is_finite() || base_scale <= 0.0 {
+            return None;
+        }
+        let desired_scale = (vw * 0.82 / rw).min(vh * 0.82 / rh);
+        let target_zoom = (desired_scale / base_scale).clamp(MIN_ZOOM, MAX_ZOOM);
+        let actual_scale = base_scale * target_zoom;
+        let mid = ((x0 + x1) * 0.5, (y0 + y1) * 0.5);
+        let raw_pan = ((iw * 0.5 - mid.0) * actual_scale, (ih * 0.5 - mid.1) * actual_scale);
+        let clamped_pan = self.clamp_pan_for_size(raw_pan, target_zoom, vw, vh);
+        Some((target_zoom, clamped_pan))
+    }
+
+    fn animate_zoom_to(&self, target_zoom: f64, target_pan: (f64, f64)) {
+        if !target_zoom.is_finite() {
+            return;
+        }
+        self.clear_preserved_view();
+        let target_zoom = target_zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+        let target_pan = self.clamp_pan(target_pan, target_zoom);
+        let start_zoom = self.zoom.get();
+        let start_pan = self.pan.get();
+        let animations_disabled = gtk::Settings::default().is_some_and(|s| !s.is_gtk_enable_animations());
+        let tiny_delta = (target_zoom - start_zoom).abs() < 1e-4
+            && (target_pan.0 - start_pan.0).abs() < 0.25
+            && (target_pan.1 - start_pan.1).abs() < 0.25;
+        if !self.obj().is_mapped()
+            || self.obj().frame_clock().is_none()
+            || animations_disabled
+            || tiny_delta
+        {
+            self.zoom.set(target_zoom);
+            self.pan.set(target_pan);
+            self.obj().queue_draw();
+            self.obj()
+                .emit_by_name::<()>("zoom-changed", &[&target_zoom]);
+            return;
+        }
+        self.zoom_anim.set(Some(ZoomAnimState {
+            start_zoom,
+            target_zoom,
+            start_pan,
+            target_pan,
+            start_us: None,
+            duration_us: 150_000,
+        }));
+        let id = self.obj().add_tick_callback(|widget, clock| {
+            let Some(canvas) = widget.downcast_ref::<LpDrawCanvas>() else {
+                return glib::ControlFlow::Break;
+            };
+            let imp = canvas.imp();
+            let Some(mut state) = imp.zoom_anim.get() else {
+                let _ = imp.zoom_anim_tick.borrow_mut().take();
+                return glib::ControlFlow::Break;
+            };
+            let now = clock.frame_time();
+            let start_us = *state.start_us.get_or_insert(now);
+            let t = ((now - start_us).max(0) as f64 / state.duration_us as f64).clamp(0.0, 1.0);
+            if t >= 1.0 {
+                imp.zoom_anim.set(None);
+                let _ = imp.zoom_anim_tick.borrow_mut().take();
+                imp.zoom.set(state.target_zoom);
+                imp.pan.set(state.target_pan);
+                canvas.queue_draw();
+                canvas.emit_by_name::<()>("zoom-changed", &[&state.target_zoom]);
+                return glib::ControlFlow::Break;
+            }
+            let eased = 1.0 - (1.0 - t).powi(3);
+            let z = (state.start_zoom * (state.target_zoom / state.start_zoom).powf(eased))
+                .clamp(MIN_ZOOM, MAX_ZOOM);
+            let raw_pan = (
+                state.start_pan.0 + (state.target_pan.0 - state.start_pan.0) * eased,
+                state.start_pan.1 + (state.target_pan.1 - state.start_pan.1) * eased,
+            );
+            let p = imp.clamp_pan(raw_pan, z);
+            imp.zoom_anim.set(Some(state));
+            imp.zoom.set(z);
+            imp.pan.set(p);
+            canvas.queue_draw();
+            canvas.emit_by_name::<()>("zoom-changed", &[&z]);
+            glib::ControlFlow::Continue
+        });
+        self.zoom_anim_tick.replace(Some(id));
+    }
+
+    pub(super) fn handle_scroll_input(
+        &self,
+        unit: gdk::ScrollUnit,
+        ctrl: bool,
+        dx: f64,
+        dy: f64,
+    ) -> glib::Propagation {
+        self.cancel_zoom_animation();
+        if ctrl {
+            if dy != 0.0 && dy.is_finite() {
+                let (anchor_x, anchor_y) = self
+                    .pointer_pos
+                    .get()
+                    .unwrap_or((self.obj().width() as f64 / 2., self.obj().height() as f64 / 2.));
+                let factor = match unit {
+                    gdk::ScrollUnit::Surface => 1.005_f64.powf(-dy.clamp(-200.0, 200.0)),
+                    _ => 1.20_f64.powf(-dy.clamp(-10.0, 10.0)),
+                };
+                let current = self.zoom.get();
+                self.set_zoom_at(current * factor, anchor_x, anchor_y);
+            }
+        } else if dx.is_finite() && dy.is_finite() {
+            let (step_x, step_y) = match unit {
+                gdk::ScrollUnit::Surface => (-dx, -dy),
+                _ => (-dx * 48.0, -dy * 48.0),
+            };
+            let cur_pan = self.pan.get();
+            let new_pan =
+                self.clamp_pan((cur_pan.0 + step_x, cur_pan.1 + step_y), self.zoom.get());
+            if new_pan != cur_pan {
+                self.pan.set(new_pan);
+                self.obj().queue_draw();
+            }
+        }
+        glib::Propagation::Stop
+    }
+
+    fn apply_pinch_scale(
+        &self,
+        start_zoom: f64,
+        anchor_img: (f64, f64),
+        live_center_widget: (f64, f64),
+        scale_delta: f64,
+    ) {
+        if !scale_delta.is_finite() || scale_delta <= 0.0 || !start_zoom.is_finite() {
+            return;
+        }
+        let Some((iw, ih)) = self.image_size() else {
+            return;
+        };
+        let vw = self.obj().width() as f64;
+        let vh = self.obj().height() as f64;
+        if iw < 1.0 || ih < 1.0 || vw < 1.0 || vh < 1.0 {
+            return;
+        }
+        self.cancel_zoom_animation();
+        self.clear_preserved_view();
+        let base_scale = (vw / iw).min(vh / ih);
+        let new_zoom = (start_zoom * scale_delta).clamp(MIN_ZOOM, MAX_ZOOM);
+        let new_scale = base_scale * new_zoom;
+        let raw_pan = (
+            live_center_widget.0 - (vw - iw * new_scale) * 0.5 - anchor_img.0 * new_scale,
+            live_center_widget.1 - (vh - ih * new_scale) * 0.5 - anchor_img.1 * new_scale,
+        );
+        let clamped_pan = self.clamp_pan_for_size(raw_pan, new_zoom, vw, vh);
+        self.zoom.set(new_zoom);
+        self.pan.set(clamped_pan);
+        self.obj().queue_draw();
+        self.obj().emit_by_name::<()>("zoom-changed", &[&new_zoom]);
+    }
+
+    pub(super) fn handle_hand_double_click(&self, x: f64, y: f64) -> bool {
+        if self.tool.get() != DrawTool::Hand || self.image_size().is_none() {
+            return false;
+        }
+        if (self.zoom.get() - 1.0).abs() < 0.05
+            && let Some(target_zoom) = self.actual_pixels_zoom_for_factor(1.0)
+            && let Some((z, pan)) = self.zoom_target_at(target_zoom, x, y)
+        {
+            self.animate_zoom_to(z, pan);
+            return true;
+        }
+        self.obj().zoom_reset_animated();
+        true
+    }
+
+    fn minimap_layout(&self, vw: f64, vh: f64) -> Option<MinimapLayout> {
+        if vw < 320.0 || vh < 240.0 || self.crop_state.borrow().is_some() {
+            return None;
+        }
+        if !self.minimap_dragging.get()
+            && (self.stroke.borrow().is_some() || self.preview.borrow().is_some())
+        {
+            return None;
+        }
+        let (scale, _, _) = self.fit()?;
+        let (iw, ih) = self.image_size()?;
+        if iw < 1.0 || ih < 1.0 {
+            return None;
+        }
+        if iw * scale <= vw + 2.0 && ih * scale <= vh + 2.0 {
+            return None;
+        }
+        let s = (136.0 / iw).min(96.0 / ih);
+        let tw = (iw * s).clamp(28.0, 136.0).round();
+        let th = (ih * s).clamp(28.0, 96.0).round();
+        let pad = 6.0;
+        let margin = 12.0;
+        let cw = tw + pad * 2.0;
+        let ch = th + pad * 2.0;
+        let cx = vw - margin - cw;
+        let cy = vh - margin - ch;
+        Some(MinimapLayout {
+            card: (cx, cy, cw, ch),
+            thumb: (cx + pad, cy + pad, tw, th),
+            image_size: (iw, ih),
+        })
+    }
+
+    fn ensure_minimap_thumb(&self) -> Option<gdk::Texture> {
+        let rev = self.minimap_revision.get();
+        let defer_rebuild = self.object_drag_orig.get().is_some()
+            || self.object_resize_orig.borrow().is_some()
+            || self.object_endpoint_orig.borrow().is_some()
+            || self.layer_move_orig.get().is_some()
+            || self.layer_resize_orig.borrow().is_some()
+            || self.floating_resize_orig.borrow().is_some();
+        if let Some((cached_rev, ref tex)) = *self.minimap_thumb.borrow()
+            && (cached_rev == rev || defer_rebuild)
+        {
+            return Some(tex.clone());
+        }
+        let full = self.layers.borrow_mut().as_mut()?.composite_full()?;
+        full.flush();
+        let fw = full.width();
+        let fh = full.height();
+        if fw < 1 || fh < 1 {
+            return None;
+        }
+        let s = (272.0 / fw as f64).min(192.0 / fh as f64).min(1.0);
+        let tw = ((fw as f64 * s).round() as i32).max(1);
+        let th = ((fh as f64 * s).round() as i32).max(1);
+        let mut dst = cairo::ImageSurface::create(cairo::Format::ARgb32, tw, th).ok()?;
+        {
+            let cr = cairo::Context::new(&dst).ok()?;
+            cr.scale(tw as f64 / fw as f64, th as f64 / fh as f64);
+            cr.set_source_surface(&full, 0.0, 0.0).ok()?;
+            cr.source().set_filter(cairo::Filter::Bilinear);
+            let _ = cr.paint();
+        }
+        dst.flush();
+        let tex: gdk::Texture = build_memory_texture_from_surface(&mut dst)?.upcast();
+        *self.minimap_thumb.borrow_mut() = Some((rev, tex.clone()));
+        Some(tex)
+    }
+
+    fn snapshot_minimap(
+        &self,
+        snapshot: &gtk::Snapshot,
+        vw: f64,
+        vh: f64,
+        (scale, ox, oy): (f64, f64, f64),
+    ) {
+        let Some(layout) = self.minimap_layout(vw, vh) else {
+            return;
+        };
+        let Some(tex) = self.ensure_minimap_thumb() else {
+            return;
+        };
+        let card_rect = graphene::Rect::new(
+            layout.card.0 as f32,
+            layout.card.1 as f32,
+            layout.card.2 as f32,
+            layout.card.3 as f32,
+        );
+        let card_rounded = gsk::RoundedRect::from_rect(card_rect, 8.0);
+        snapshot.append_outset_shadow(
+            &card_rounded,
+            &gdk::RGBA::new(0.0, 0.0, 0.0, 0.35),
+            0.0,
+            2.0,
+            0.0,
+            8.0,
+        );
+        snapshot.push_rounded_clip(&card_rounded);
+        snapshot.append_color(&gdk::RGBA::new(0.078, 0.078, 0.094, 0.78), &card_rect);
+        let thumb_rect = graphene::Rect::new(
+            layout.thumb.0 as f32,
+            layout.thumb.1 as f32,
+            layout.thumb.2 as f32,
+            layout.thumb.3 as f32,
+        );
+        snapshot.append_scaled_texture(&tex, gsk::ScalingFilter::Linear, &thumb_rect);
+        let (iw, ih) = layout.image_size;
+        let vx0 = ((-ox) / scale).clamp(0.0, iw);
+        let vy0 = ((-oy) / scale).clamp(0.0, ih);
+        let vx1 = ((vw - ox) / scale).clamp(0.0, iw);
+        let vy1 = ((vh - oy) / scale).clamp(0.0, ih);
+        if vx1 > vx0 && vy1 > vy0 {
+            let sx = layout.thumb.2 / iw;
+            let sy = layout.thumb.3 / ih;
+            let ind_rect = graphene::Rect::new(
+                (layout.thumb.0 + vx0 * sx) as f32,
+                (layout.thumb.1 + vy0 * sy) as f32,
+                ((vx1 - vx0) * sx).max(2.0) as f32,
+                ((vy1 - vy0) * sy).max(2.0) as f32,
+            );
+            snapshot.append_color(&gdk::RGBA::new(0.208, 0.518, 0.894, 0.20), &ind_rect);
+            snapshot.append_border(
+                &gsk::RoundedRect::from_rect(ind_rect, 0.0),
+                &[1.5; 4],
+                &[gdk::RGBA::new(0.208, 0.518, 0.894, 0.95); 4],
+            );
+        }
+        snapshot.pop();
+        snapshot.append_border(
+            &card_rounded,
+            &[1.0; 4],
+            &[gdk::RGBA::new(1.0, 1.0, 1.0, 0.22); 4],
+        );
+    }
+
+    fn pan_to_minimap_point(&self, wx: f64, wy: f64, layout: MinimapLayout) {
+        let tx = ((wx - layout.thumb.0) / layout.thumb.2).clamp(0.0, 1.0);
+        let ty = ((wy - layout.thumb.1) / layout.thumb.3).clamp(0.0, 1.0);
+        let img_x = tx * layout.image_size.0;
+        let img_y = ty * layout.image_size.1;
+        let Some((scale, _, _)) = self.fit() else {
+            return;
+        };
+        let raw_pan = (
+            (layout.image_size.0 * 0.5 - img_x) * scale,
+            (layout.image_size.1 * 0.5 - img_y) * scale,
+        );
+        let new_pan = self.clamp_pan(raw_pan, self.zoom.get());
+        self.pan.set(new_pan);
+        self.obj().queue_draw();
     }
 
     fn apply_pending_initial_view_for_size(&self, vw: f64, vh: f64) -> bool {
@@ -8129,6 +8760,12 @@ impl imp::LpDrawCanvas {
         if self.space_pan_active.get() {
             return;
         }
+        if let Some(layout) =
+            self.minimap_layout(self.obj().width() as f64, self.obj().height() as f64)
+            && point_in_minimap_card((x, y), layout.card)
+        {
+            return;
+        }
 
         let tool = self.tool.get();
         let Some((image_x, image_y)) = self.widget_to_image(x, y) else {
@@ -8322,14 +8959,27 @@ impl imp::LpDrawCanvas {
         if self.active_text.borrow().is_none() {
             self.obj().grab_focus();
         }
+        if let Some(layout) =
+            self.minimap_layout(self.obj().width() as f64, self.obj().height() as f64)
+            && point_in_minimap_card((x, y), layout.card)
+        {
+            self.cancel_zoom_animation();
+            self.minimap_dragging.set(true);
+            self.minimap_drag_start.set((x, y));
+            self.pan_to_minimap_point(x, y, layout);
+            self.obj().set_cursor_from_name(Some("grabbing"));
+            return;
+        }
         if self.space_pan_active.get() || self.tool.get() == DrawTool::Hand {
             if self.image_size().is_some() {
+                self.cancel_zoom_animation();
                 self.pan_drag_start.set(self.pan.get());
                 self.is_panning.set(true);
                 self.obj().set_cursor_from_name(Some("grabbing"));
             }
             return;
         }
+
         let tool = self.tool.get();
         let active_text = self.active_text.borrow().clone();
         if let Some(at) = active_text
@@ -8864,6 +9514,15 @@ impl imp::LpDrawCanvas {
             self.obj().queue_draw();
             return;
         }
+        if self.minimap_dragging.get() {
+            if let Some(layout) =
+                self.minimap_layout(self.obj().width() as f64, self.obj().height() as f64)
+            {
+                let start = self.minimap_drag_start.get();
+                self.pan_to_minimap_point(start.0 + offset_x, start.1 + offset_y, layout);
+            }
+            return;
+        }
         if let Some((idx, original, which, start_img)) =
             self.object_endpoint_orig.borrow().clone()
         {
@@ -9256,6 +9915,11 @@ impl imp::LpDrawCanvas {
             return;
         }
         if self.is_panning.take() {
+            self.restore_cursor();
+            self.suppress_click.set(true);
+            return;
+        }
+        if self.minimap_dragging.take() {
             self.restore_cursor();
             self.suppress_click.set(true);
             return;

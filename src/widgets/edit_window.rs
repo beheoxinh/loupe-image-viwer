@@ -479,7 +479,23 @@ mod imp {
         #[template_child]
         zoom_out_btn: TemplateChild<gtk::Button>,
         #[template_child]
-        zoom_fit_btn: TemplateChild<gtk::Button>,
+        zoom_fit_btn: TemplateChild<gtk::MenuButton>,
+        #[template_child]
+        zoom_menu_popover: TemplateChild<gtk::Popover>,
+        #[template_child]
+        zoom_preset_fit_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        zoom_preset_50_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        zoom_preset_100_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        zoom_preset_200_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        zoom_preset_400_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        zoom_preset_800_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        zoom_preset_selection_btn: TemplateChild<gtk::Button>,
         #[template_child]
         zoom_in_btn: TemplateChild<gtk::Button>,
         #[template_child]
@@ -766,6 +782,7 @@ mod imp {
             self.palette_menu_btn.popdown();
             self.compare_menu_btn.popdown();
             self.guides_menu_btn.popdown();
+            self.zoom_menu_popover.popdown();
             let panels = self.studio_panels.borrow_mut().take();
             drop(panels);
             if let Some(cancellable) = self.load_cancellable.take() {
@@ -1354,7 +1371,7 @@ mod imp {
                         #[upgrade_or]
                         glib::Propagation::Proceed,
                         move |_, _| {
-                            canvas.zoom_in();
+                            canvas.zoom_in_animated();
                             glib::Propagation::Stop
                         }
                     )),
@@ -1371,7 +1388,7 @@ mod imp {
                         #[upgrade_or]
                         glib::Propagation::Proceed,
                         move |_, _| {
-                            canvas.zoom_out();
+                            canvas.zoom_out_animated();
                             glib::Propagation::Stop
                         }
                     )),
@@ -1388,7 +1405,58 @@ mod imp {
                         #[upgrade_or]
                         glib::Propagation::Proceed,
                         move |_, _| {
-                            canvas.zoom_reset();
+                            canvas.zoom_reset_animated();
+                            glib::Propagation::Stop
+                        }
+                    )),
+                );
+            }
+
+            for key in [gdk::Key::_1, gdk::Key::KP_1] {
+                bind(
+                    key,
+                    gdk::ModifierType::CONTROL_MASK,
+                    Box::new(glib::clone!(
+                        #[weak]
+                        canvas,
+                        #[upgrade_or]
+                        glib::Propagation::Proceed,
+                        move |_, _| {
+                            canvas.zoom_actual_pixels_factor_animated(1.0);
+                            glib::Propagation::Stop
+                        }
+                    )),
+                );
+            }
+
+            for key in [gdk::Key::_2, gdk::Key::KP_2] {
+                bind(
+                    key,
+                    gdk::ModifierType::CONTROL_MASK,
+                    Box::new(glib::clone!(
+                        #[weak]
+                        canvas,
+                        #[upgrade_or]
+                        glib::Propagation::Proceed,
+                        move |_, _| {
+                            canvas.zoom_actual_pixels_factor_animated(2.0);
+                            glib::Propagation::Stop
+                        }
+                    )),
+                );
+            }
+
+            for key in [gdk::Key::_3, gdk::Key::KP_3] {
+                bind(
+                    key,
+                    gdk::ModifierType::CONTROL_MASK,
+                    Box::new(glib::clone!(
+                        #[weak]
+                        canvas,
+                        #[upgrade_or]
+                        glib::Propagation::Proceed,
+                        move |_, _| {
+                            let _ = canvas.zoom_to_selection_or_object_animated();
                             glib::Propagation::Stop
                         }
                     )),
@@ -2237,17 +2305,47 @@ mod imp {
             self.zoom_out_btn.connect_clicked(glib::clone!(
                 #[weak(rename_to = obj)]
                 self.obj(),
-                move |_| obj.imp().draw_canvas.zoom_out()
-            ));
-            self.zoom_fit_btn.connect_clicked(glib::clone!(
-                #[weak(rename_to = obj)]
-                self.obj(),
-                move |_| obj.imp().draw_canvas.zoom_reset()
+                move |_| obj.imp().draw_canvas.zoom_out_animated()
             ));
             self.zoom_in_btn.connect_clicked(glib::clone!(
                 #[weak(rename_to = obj)]
                 self.obj(),
-                move |_| obj.imp().draw_canvas.zoom_in()
+                move |_| obj.imp().draw_canvas.zoom_in_animated()
+            ));
+            self.zoom_preset_fit_btn.connect_clicked(glib::clone!(
+                #[weak(rename_to = obj)]
+                self.obj(),
+                move |_| {
+                    let imp = obj.imp();
+                    imp.draw_canvas.zoom_reset_animated();
+                    imp.zoom_menu_popover.popdown();
+                }
+            ));
+            for (btn, factor) in [
+                (&self.zoom_preset_50_btn, 0.5),
+                (&self.zoom_preset_100_btn, 1.0),
+                (&self.zoom_preset_200_btn, 2.0),
+                (&self.zoom_preset_400_btn, 4.0),
+                (&self.zoom_preset_800_btn, 8.0),
+            ] {
+                btn.connect_clicked(glib::clone!(
+                    #[weak(rename_to = obj)]
+                    self.obj(),
+                    move |_| {
+                        let imp = obj.imp();
+                        imp.draw_canvas.zoom_actual_pixels_factor_animated(factor);
+                        imp.zoom_menu_popover.popdown();
+                    }
+                ));
+            }
+            self.zoom_preset_selection_btn.connect_clicked(glib::clone!(
+                #[weak(rename_to = obj)]
+                self.obj(),
+                move |_| {
+                    let imp = obj.imp();
+                    let _ = imp.draw_canvas.zoom_to_selection_or_object_animated();
+                    imp.zoom_menu_popover.popdown();
+                }
             ));
 
             let weak_obj = self.obj().downgrade();
@@ -2255,8 +2353,7 @@ mod imp {
                 if let Some(obj) = weak_obj.upgrade()
                     && let Some(level) = values.get(1).and_then(|v| v.get::<f64>().ok())
                 {
-                    let pct = (level * 100.0).round().max(1.0) as i32;
-                    obj.imp().zoom_fit_btn.set_label(&format!("{pct}%"));
+                    obj.imp().update_zoom_label(level);
                 }
                 None
             });
@@ -2694,17 +2791,17 @@ mod imp {
             self.hand_fit_btn.connect_clicked(glib::clone!(
                 #[weak(rename_to = obj)]
                 self.obj(),
-                move |_| obj.imp().draw_canvas.zoom_reset()
+                move |_| obj.imp().draw_canvas.zoom_reset_animated()
             ));
             self.hand_100_btn.connect_clicked(glib::clone!(
                 #[weak(rename_to = obj)]
                 self.obj(),
-                move |_| obj.imp().draw_canvas.zoom_actual_pixels()
+                move |_| obj.imp().draw_canvas.zoom_actual_pixels_factor_animated(1.0)
             ));
             self.hand_200_btn.connect_clicked(glib::clone!(
                 #[weak(rename_to = obj)]
                 self.obj(),
-                move |_| obj.imp().draw_canvas.zoom_actual_pixels_factor(2.0)
+                move |_| obj.imp().draw_canvas.zoom_actual_pixels_factor_animated(2.0)
             ));
 
             // Select options
@@ -3309,6 +3406,16 @@ mod imp {
             ));
         }
 
+        fn update_zoom_label(&self, fallback_level: f64) {
+            let pct = self
+                .draw_canvas
+                .display_zoom_percent()
+                .unwrap_or(fallback_level * 100.0)
+                .round()
+                .max(1.0) as i32;
+            self.zoom_fit_btn.set_label(&format!("{pct}%"));
+        }
+
         pub(super) fn update_draw_buttons(&self) {
             let has_image = self.draw_canvas.has_image();
             let has_selection = self.draw_canvas.has_selection();
@@ -3459,6 +3566,11 @@ mod imp {
             self.zoom_out_btn.set_sensitive(has_image && !busy);
             self.zoom_fit_btn.set_sensitive(has_image && !busy);
             self.zoom_in_btn.set_sensitive(has_image && !busy);
+            self.zoom_preset_selection_btn
+                .set_sensitive(has_image && !busy && (has_selection || has_active_object));
+            if has_image {
+                self.update_zoom_label(self.draw_canvas.zoom_level());
+            }
             self.draw_canvas.set_sensitive(!busy);
 
             let canvas_info = if let Some((sw, sh)) = self.draw_canvas.selection_dimensions() {
@@ -3777,6 +3889,7 @@ mod imp {
             self.palette_menu_btn.popdown();
             self.compare_menu_btn.popdown();
             self.guides_menu_btn.popdown();
+            self.zoom_menu_popover.popdown();
 
             if let Some(cancellable) = self.save_cancellable.replace(None) {
                 cancellable.cancel();

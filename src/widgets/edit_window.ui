@@ -656,7 +656,7 @@
                                   <object class="GtkToggleButton" id="move_auto_select_btn">
                                     <property name="label" translatable="yes">Auto-Select</property>
                                     <property name="active">false</property>
-                                    <property name="tooltip-text" translatable="yes">Click canvas pixel to select top non-transparent layer</property>
+                                    <property name="tooltip-text" translatable="yes">Click canvas to auto-select top object or layer</property>
                                   </object>
                                 </child>
                                 <child>
@@ -795,49 +795,6 @@
                                     <property name="icon-name">crop-symbolic</property>
                                     <property name="label" translatable="yes">Crop Selection</property>
                                     <property name="tooltip-text" translatable="yes">Crop to Selection (Ctrl+Return)</property>
-                                  </object>
-                                </child>
-                                <child>
-                                  <object class="GtkSeparator">
-                                    <property name="orientation">vertical</property>
-                                  </object>
-                                </child>
-                                <child>
-                                  <object class="GtkBox">
-                                    <property name="orientation">horizontal</property>
-                                    <style>
-                                      <class name="linked" />
-                                    </style>
-                                    <child>
-                                      <object class="GtkButton" id="object_front_btn">
-                                        <property name="icon-name">go-top-symbolic</property>
-                                        <property name="tooltip-text" translatable="yes">Bring to Front (Ctrl+Shift+])</property>
-                                      </object>
-                                    </child>
-                                    <child>
-                                      <object class="GtkButton" id="object_raise_btn">
-                                        <property name="icon-name">go-up-symbolic</property>
-                                        <property name="tooltip-text" translatable="yes">Raise Object (Ctrl+])</property>
-                                      </object>
-                                    </child>
-                                    <child>
-                                      <object class="GtkButton" id="object_lower_btn">
-                                        <property name="icon-name">go-down-symbolic</property>
-                                        <property name="tooltip-text" translatable="yes">Lower Object (Ctrl+[)</property>
-                                      </object>
-                                    </child>
-                                    <child>
-                                      <object class="GtkButton" id="object_back_btn">
-                                        <property name="icon-name">go-bottom-symbolic</property>
-                                        <property name="tooltip-text" translatable="yes">Send to Back (Ctrl+Shift+[)</property>
-                                      </object>
-                                    </child>
-                                  </object>
-                                </child>
-                                <child>
-                                  <object class="GtkButton" id="object_duplicate_btn">
-                                    <property name="icon-name">edit-copy-symbolic</property>
-                                    <property name="tooltip-text" translatable="yes">Duplicate Object (Ctrl+Shift+D)</property>
                                   </object>
                                 </child>
                               </object>
@@ -1259,6 +1216,63 @@
                       </object>
                     </child>
                     <child>
+                      <object class="GtkBox" id="object_actions_box">
+                        <property name="orientation">horizontal</property>
+                        <property name="spacing">6</property>
+                        <property name="valign">center</property>
+                        <property name="visible">false</property>
+                        <child>
+                          <object class="GtkSeparator">
+                            <property name="orientation">vertical</property>
+                          </object>
+                        </child>
+                        <child>
+                          <object class="GtkBox">
+                            <property name="orientation">horizontal</property>
+                            <style>
+                              <class name="linked" />
+                            </style>
+                            <child>
+                              <object class="GtkButton" id="object_front_btn">
+                                <property name="icon-name">go-top-symbolic</property>
+                                <property name="tooltip-text" translatable="yes">Bring to Front (Ctrl+Shift+])</property>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="GtkButton" id="object_raise_btn">
+                                <property name="icon-name">go-up-symbolic</property>
+                                <property name="tooltip-text" translatable="yes">Raise Object (Ctrl+])</property>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="GtkButton" id="object_lower_btn">
+                                <property name="icon-name">go-down-symbolic</property>
+                                <property name="tooltip-text" translatable="yes">Lower Object (Ctrl+[)</property>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="GtkButton" id="object_back_btn">
+                                <property name="icon-name">go-bottom-symbolic</property>
+                                <property name="tooltip-text" translatable="yes">Send to Back (Ctrl+Shift+[)</property>
+                              </object>
+                            </child>
+                          </object>
+                        </child>
+                        <child>
+                          <object class="GtkButton" id="object_duplicate_btn">
+                            <property name="icon-name">edit-copy-symbolic</property>
+                            <property name="tooltip-text" translatable="yes">Duplicate Object (Ctrl+Shift+D)</property>
+                          </object>
+                        </child>
+                        <child>
+                          <object class="GtkButton" id="object_delete_btn">
+                            <property name="icon-name">user-trash-symbolic</property>
+                            <property name="tooltip-text" translatable="yes">Delete Object (Delete)</property>
+                          </object>
+                        </child>
+                      </object>
+                    </child>
+                    <child>
                       <object class="GtkBox">
                         <property name="hexpand">true</property>
                       </object>
@@ -1341,7 +1355,7 @@
                               <object class="GtkToggleButton" id="tool_move">
                                 <property name="active">true</property>
                                 <property name="icon-name">loupe-tool-move-symbolic</property>
-                                <property name="tooltip-text" translatable="yes">Move Layer / Selection (V)</property>
+                                <property name="tooltip-text" translatable="yes">Move / Select Object &amp; Layer (V)</property>
                                 <style>
                                   <class name="flat" />
                                 </style>
@@ -1350,7 +1364,7 @@
                             <child>
                               <object class="GtkToggleButton" id="tool_select">
                                 <property name="icon-name">edit-select-all-symbolic</property>
-                                <property name="tooltip-text" translatable="yes">Marquee Select (M / S)</property>
+                                <property name="tooltip-text" translatable="yes">Select Object / Marquee (M / S)</property>
                                 <style>
                                   <class name="flat" />
                                 </style>

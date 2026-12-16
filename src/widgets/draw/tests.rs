@@ -767,6 +767,8 @@ fn live_draw_canvas_text_apply_and_all_tools_no_crash() {
     run_callout_reedit_and_stroke_callout_restyle_check();
     run_object_duplicate_nudge_clipboard_and_edit_window_controls_check();
     run_hand_pan_regression_tests();
+    run_arrow_object_select_move_regression_tests();
+    run_arrow_object_edit_window_tests();
 }
 
 #[test]
@@ -7517,7 +7519,11 @@ fn run_transforms_merge_flatten_undo_hygiene_and_delete_layer_check() {
         let st = slot.as_mut().expect("Crop tool must initialize crop_state");
         st.rect = (10.0, 10.0, 120.0, 90.0);
     }
-    assert_eq!(canvas.test_active_object_index(), Some(0));
+    assert_eq!(
+        canvas.test_active_object_index(),
+        None,
+        "switching to Crop tool must clear active_object"
+    );
     flattened.borrow_mut().clear();
     assert!(canvas.apply_interactive_crop().is_ok());
     assert_eq!(flattened.borrow().as_slice(), &[1]);
@@ -8231,4 +8237,688 @@ fn run_hand_pan_regression_tests() {
     window.close();
     window.destroy();
     flush_gtk_events();
+}
+
+/// Helper: drag between canvas image coordinates, finish gesture, and clear `suppress_click`.
+fn drag_canvas_img(
+    canvas: &LpDrawCanvas,
+    from: (f64, f64),
+    to: (f64, f64),
+    shift: bool,
+) {
+    let (scale, ox, oy) = canvas.imp().fit().expect("canvas must be fitted");
+    let (sx, sy) = (ox + from.0 * scale, oy + from.1 * scale);
+    let (ex, ey) = (ox + to.0 * scale, oy + to.1 * scale);
+    canvas.imp().handle_drag_begin(sx, sy);
+    canvas.imp().handle_drag_update(ex - sx, ey - sy, shift);
+    canvas.imp().handle_drag_end(ex - sx, ey - sy, shift);
+    release_gesture(canvas);
+    flush_gtk_events();
+}
+
+/// Helper: single click (`< 2px` drag) at a canvas image coordinate.
+fn click_canvas_img(canvas: &LpDrawCanvas, pt: (f64, f64)) {
+    drag_canvas_img(canvas, pt, pt, false);
+}
+
+fn assert_pt_near(actual: (f64, f64), expected: (f64, f64), tol: f64, label: &str) {
+    assert!(
+        (actual.0 - expected.0).abs() <= tol && (actual.1 - expected.1).abs() <= tol,
+        "{label}: expected {expected:?} (±{tol}), got {actual:?}"
+    );
+}
+
+fn emit_canvas_key_press(
+    canvas: &LpDrawCanvas,
+    key: gdk::Key,
+    state: gdk::ModifierType,
+) -> bool {
+    use gtk::glib::translate::IntoGlib;
+    let controllers = canvas.observe_controllers();
+    for i in 0..controllers.n_items() {
+        if let Some(key_ctrl) = controllers
+            .item(i)
+            .and_downcast::<gtk::EventControllerKey>()
+        {
+            return key_ctrl.emit_by_name::<bool>(
+                "key-pressed",
+                &[&key.into_glib(), &0u32, &state],
+            );
+        }
+    }
+    panic!("LpDrawCanvas must have a gtk::EventControllerKey");
+}
+
+fn emit_canvas_double_click_img(canvas: &LpDrawCanvas, pt: (f64, f64)) {
+    let (scale, ox, oy) = canvas.imp().fit().expect("canvas must be fitted");
+    let (wx, wy) = (ox + pt.0 * scale, oy + pt.1 * scale);
+    let controllers = canvas.observe_controllers();
+    for i in 0..controllers.n_items() {
+        if let Some(click) = controllers.item(i).and_downcast::<gtk::GestureClick>() {
+            click.emit_by_name::<()>("released", &[&2i32, &wx, &wy]);
+            flush_gtk_events();
+            return;
+        }
+    }
+    panic!("LpDrawCanvas must have a gtk::GestureClick");
+}
+
+/// **Comprehensive Arrow & Object select/move regression suite (cases a–h, j).**
+fn run_arrow_object_select_move_regression_tests() {
+    use crate::widgets::draw::text::CalloutState;
+
+    let window = gtk::Window::new();
+    window.set_default_size(520, 400);
+    let canvas = glib::Object::new::<LpDrawCanvas>();
+    window.set_child(Some(&canvas));
+    window.present();
+    flush_gtk_events();
+
+    let reset_canvas = |canvas: &LpDrawCanvas, w: i32, h: i32| {
+        assert!(canvas.load_surface(make_surface(w, h, |_, _| [255, 255, 255, 255])));
+        flush_gtk_events();
+        canvas.allocate(520, 400, -1, None);
+        flush_gtk_events();
+        canvas.set_auto_select_layer(false);
+        canvas.set_show_transform_controls(false);
+        canvas.zoom_reset();
+    };
+
+    // (a) Draw Arrow -> auto-selected -> immediately drag body without switching tools -> undo/redo.
+    reset_canvas(&canvas, 260, 200);
+    canvas.set_tool(DrawTool::Arrow);
+    canvas.set_line_width(4.0);
+    drag_canvas_img(&canvas, (30.0, 40.0), (150.0, 100.0), false);
+    assert!(canvas.has_active_object());
+    assert_eq!(canvas.test_active_object_index(), Some(0));
+    let (s0, e0) = canvas
+        .imp()
+        .active_object_endpoints()
+        .expect("drawn arrow must expose endpoints");
+    assert_pt_near(s0, (30.0, 40.0), 0.5, "arrow initial start");
+    assert_pt_near(e0, (150.0, 100.0), 0.5, "arrow initial end");
+
+    drag_canvas_img(&canvas, (90.0, 70.0), (115.0, 85.0), false);
+    assert_eq!(canvas.active_layer_bounds(), Some((0, 0, 260, 200)));
+    let (s1, e1) = canvas.imp().active_object_endpoints().unwrap();
+    assert_pt_near(s1, (55.0, 55.0), 0.5, "arrow moved start");
+    assert_pt_near(e1, (175.0, 115.0), 0.5, "arrow moved end");
+
+    canvas.undo();
+    flush_gtk_events();
+    assert_eq!(layer_object_count(&canvas), 1);
+    let (su, eu) = match last_object(&canvas) {
+        crate::widgets::draw::objects::DrawObject::Shape { start, end, .. } => (start, end),
+        other => panic!("expected Arrow shape after undo, got {other:?}"),
+    };
+    assert_pt_near(su, (30.0, 40.0), 0.5, "arrow undo start");
+    assert_pt_near(eu, (150.0, 100.0), 0.5, "arrow undo end");
+
+    canvas.redo();
+    flush_gtk_events();
+    let (sr, er) = match last_object(&canvas) {
+        crate::widgets::draw::objects::DrawObject::Shape { start, end, .. } => (start, end),
+        other => panic!("expected Arrow shape after redo, got {other:?}"),
+    };
+    assert_pt_near(sr, (55.0, 55.0), 0.5, "arrow redo start");
+    assert_pt_near(er, (175.0, 115.0), 0.5, "arrow redo end");
+
+    // (b) Drag Arrow Tip (End) past Tail (Start) (inverting direction) + undo/redo,
+    //     Shift 15-degree angle snap on Start handle, and cancel_primary_drag rollback.
+    assert!(canvas.test_select_object_at(115.0, 85.0));
+    drag_canvas_img(&canvas, (175.0, 115.0), (15.0, 35.0), false);
+    let (si, ei) = canvas.imp().active_object_endpoints().unwrap();
+    assert_pt_near(si, (55.0, 55.0), 0.5, "inverted arrow start stays pinned");
+    assert_pt_near(ei, (15.0, 35.0), 0.5, "inverted arrow end");
+    assert!(ei.0 < si.0 && ei.1 < si.1, "arrow direction must invert past start");
+
+    canvas.undo();
+    flush_gtk_events();
+    assert!(canvas.test_select_object_at(115.0, 85.0));
+    let (su2, eu2) = canvas.imp().active_object_endpoints().unwrap();
+    assert_pt_near(su2, (55.0, 55.0), 0.5, "endpoint undo start");
+    assert_pt_near(eu2, (175.0, 115.0), 0.5, "endpoint undo end");
+
+    canvas.redo();
+    flush_gtk_events();
+    assert!(canvas.test_select_object_at(35.0, 45.0));
+    let (sr2, er2) = canvas.imp().active_object_endpoints().unwrap();
+    assert_pt_near(sr2, (55.0, 55.0), 0.5, "endpoint redo start");
+    assert_pt_near(er2, (15.0, 35.0), 0.5, "endpoint redo end");
+
+    // Shift 15-degree angle snap when dragging Start handle relative to End=(15, 35).
+    let anchor = (15.0, 35.0);
+    let snap_len = 100.0;
+    let raw_deg = 42.0_f64;
+    let target = (
+        anchor.0 + snap_len * raw_deg.to_radians().cos(),
+        anchor.1 + snap_len * raw_deg.to_radians().sin(),
+    );
+    drag_canvas_img(&canvas, sr2, target, true);
+    let (ss, es) = canvas.imp().active_object_endpoints().unwrap();
+    assert_pt_near(es, anchor, 0.5, "shift-snap anchor end stays pinned");
+    let snapped_angle = (ss.1 - es.1).atan2(ss.0 - es.0).to_degrees();
+    let snapped_len = (ss.0 - es.0).hypot(ss.1 - es.1);
+    assert!(
+        (snapped_angle - 45.0).abs() < 1e-2,
+        "Shift endpoint drag must snap 42° to 45°, got {snapped_angle}"
+    );
+    assert!(
+        (snapped_len - snap_len).abs() < 0.5,
+        "Shift endpoint drag must preserve length {snap_len}, got {snapped_len}"
+    );
+
+    // cancel_primary_drag rollback leaves endpoints intact with zero phantom undo.
+    let undo_before_cancel = undo_depth(&canvas);
+    let redo_before_cancel = canvas.can_redo();
+    let (scale, ox, oy) = canvas.imp().fit().unwrap();
+    let (ex_w, ey_w) = (ox + es.0 * scale, oy + es.1 * scale);
+    canvas.imp().handle_drag_begin(ex_w, ey_w);
+    canvas.imp().handle_drag_update(50.0 * scale, 25.0 * scale, false);
+    assert_ne!(canvas.imp().active_object_endpoints().unwrap().1, es);
+    canvas.imp().cancel_primary_drag();
+    flush_gtk_events();
+    let (sc, ec) = canvas.imp().active_object_endpoints().unwrap();
+    assert_pt_near(sc, ss, 0.5, "cancel endpoint rollback start");
+    assert_pt_near(ec, es, 0.5, "cancel endpoint rollback end");
+    assert_eq!(undo_depth(&canvas), undo_before_cancel);
+    assert_eq!(canvas.can_redo(), redo_before_cancel);
+
+    // (c) On Arrow tool: click empty deselects, drag empty draws Arrow 2 (auto-selected),
+    //     single-click (<2px) on Arrow 1 selects Arrow 1.
+    reset_canvas(&canvas, 260, 200);
+    canvas.set_tool(DrawTool::Arrow);
+    drag_canvas_img(&canvas, (20.0, 30.0), (120.0, 30.0), false);
+    assert_eq!(canvas.test_active_object_index(), Some(0));
+
+    click_canvas_img(&canvas, (220.0, 170.0));
+    assert!(!canvas.has_active_object(), "clicking empty canvas on Arrow tool must deselect");
+
+    drag_canvas_img(&canvas, (20.0, 140.0), (120.0, 140.0), false);
+    assert_eq!(layer_object_count(&canvas), 2);
+    assert_eq!(canvas.test_active_object_index(), Some(1));
+
+    // Tiny <2px widget drag on Arrow 1 while still on Arrow tool selects Arrow 1.
+    let (scale, ox, oy) = canvas.imp().fit().unwrap();
+    canvas.imp().handle_drag_begin(ox + 70.0 * scale, oy + 30.0 * scale);
+    canvas.imp().handle_drag_update(0.5, 0.5, false);
+    canvas.imp().handle_drag_end(0.5, 0.5, false);
+    release_gesture(&canvas);
+    flush_gtk_events();
+    assert_eq!(
+        canvas.test_active_object_index(),
+        Some(0),
+        "single-click (<2px drag) on Arrow 1 while on Arrow tool must select Arrow 1"
+    );
+
+    // (d) Move (V) preserves selection from Arrow; dragging unselected Arrow/Line/Ellipse/Brush
+    //     moves ONLY that object (not background layer); empty click deselects & floating layer
+    //     still moves; auto_select_layer picks & moves object on another layer.
+    canvas.set_tool(DrawTool::Move);
+    assert_eq!(
+        canvas.test_active_object_index(),
+        Some(0),
+        "switching from Arrow to Move must preserve selection"
+    );
+
+    reset_canvas(&canvas, 260, 200);
+    canvas.set_line_width(4.0);
+    // Commit Arrow (0), Line (1), Ellipse (2), and Brush stroke (3).
+    canvas.set_tool(DrawTool::Arrow);
+    drag_canvas_img(&canvas, (20.0, 25.0), (100.0, 25.0), false);
+    canvas.set_tool(DrawTool::Line);
+    drag_canvas_img(&canvas, (20.0, 75.0), (100.0, 75.0), false);
+    canvas.set_tool(DrawTool::Ellipse);
+    drag_canvas_img(&canvas, (140.0, 20.0), (220.0, 70.0), false);
+    canvas.set_tool(DrawTool::Brush);
+    canvas.set_line_width(8.0);
+    drag_stroke(&canvas, &[(140.0, 130.0), (220.0, 130.0)]);
+    assert_eq!(layer_object_count(&canvas), 4);
+
+    canvas.clear_active_object();
+    canvas.set_tool(DrawTool::Move);
+
+    // Unselected Arrow drag.
+    drag_canvas_img(&canvas, (60.0, 25.0), (70.0, 35.0), false);
+    assert_eq!(canvas.test_active_object_index(), Some(0));
+    assert_eq!(canvas.active_layer_bounds(), Some((0, 0, 260, 200)));
+    assert_pt_near(
+        canvas.imp().active_object_endpoints().unwrap().0,
+        (30.0, 35.0),
+        0.5,
+        "Move drag unselected Arrow start",
+    );
+
+    // Unselected Line drag.
+    canvas.clear_active_object();
+    drag_canvas_img(&canvas, (60.0, 75.0), (72.0, 90.0), false);
+    assert_eq!(canvas.test_active_object_index(), Some(1));
+    assert_eq!(canvas.active_layer_bounds(), Some((0, 0, 260, 200)));
+    assert_pt_near(
+        canvas.imp().active_object_endpoints().unwrap().0,
+        (32.0, 90.0),
+        0.5,
+        "Move drag unselected Line start",
+    );
+
+    // Unselected Ellipse drag.
+    canvas.clear_active_object();
+    let ellipse_before = object_bounds(&canvas, 2);
+    drag_canvas_img(&canvas, (180.0, 45.0), (165.0, 60.0), false);
+    assert_eq!(canvas.test_active_object_index(), Some(2));
+    assert_eq!(canvas.active_layer_bounds(), Some((0, 0, 260, 200)));
+    let ellipse_after = object_bounds(&canvas, 2);
+    assert_pt_near(
+        (ellipse_after.0 - ellipse_before.0, ellipse_after.1 - ellipse_before.1),
+        (-15.0, 15.0),
+        0.5,
+        "Move drag unselected Ellipse delta",
+    );
+
+    // Unselected Brush stroke drag.
+    canvas.clear_active_object();
+    let brush_before = object_bounds(&canvas, 3);
+    drag_canvas_img(&canvas, (180.0, 130.0), (170.0, 118.0), false);
+    assert_eq!(canvas.test_active_object_index(), Some(3));
+    assert_eq!(canvas.active_layer_bounds(), Some((0, 0, 260, 200)));
+    let brush_after = object_bounds(&canvas, 3);
+    assert_pt_near(
+        (brush_after.0 - brush_before.0, brush_after.1 - brush_before.1),
+        (-10.0, -12.0),
+        0.5,
+        "Move drag unselected Brush delta",
+    );
+
+    // Empty click deselects, and a floating layer can still be moved without panning.
+    click_canvas_img(&canvas, (20.0, 180.0));
+    assert!(!canvas.has_active_object());
+    let float_surf = make_surface(40, 30, |_, _| [240, 60, 40, 255]);
+    assert!(canvas.paste_surface_as_layer(float_surf, Some("Float".into()), 10, 150));
+    drag_canvas_img(&canvas, (30.0, 165.0), (50.0, 145.0), false);
+    assert_eq!(canvas.active_layer_bounds(), Some((30, 130, 40, 30)));
+    assert_eq!(canvas.imp().pan.get(), (0.0, 0.0));
+
+    // Cross-layer object picking when auto_select_layer == true.
+    reset_canvas(&canvas, 260, 200);
+    canvas.set_tool(DrawTool::Arrow);
+    drag_canvas_img(&canvas, (20.0, 30.0), (110.0, 70.0), false);
+    assert_eq!(canvas.active_layer_index(), Some(0));
+    assert!(canvas.add_empty_layer(Some("Top".into())));
+    assert_eq!(canvas.active_layer_index(), Some(1));
+    canvas.clear_active_object();
+    canvas.set_tool(DrawTool::Move);
+    canvas.set_auto_select_layer(true);
+    drag_canvas_img(&canvas, (65.0, 50.0), (80.0, 70.0), false);
+    assert_eq!(
+        canvas.active_layer_index(),
+        Some(0),
+        "auto_select_layer Move drag must switch to the object's layer"
+    );
+    assert_eq!(canvas.test_active_object_index(), Some(0));
+    assert_eq!(canvas.active_layer_bounds(), Some((0, 0, 260, 200)));
+    let (cs, ce) = canvas.imp().active_object_endpoints().unwrap();
+    assert_pt_near(cs, (35.0, 50.0), 0.5, "cross-layer moved arrow start");
+    assert_pt_near(ce, (125.0, 90.0), 0.5, "cross-layer moved arrow end");
+
+    // (e) Offset layer: endpoints, hit-test, body drag, and endpoint drag in canvas coords.
+    reset_canvas(&canvas, 260, 200);
+    let offset_surf = make_surface(160, 120, |_, _| [235, 240, 245, 255]);
+    assert!(canvas.paste_surface_as_layer(offset_surf, Some("Offset".into()), 40, 25));
+    assert_eq!(canvas.active_layer_bounds(), Some((40, 25, 160, 120)));
+    canvas.set_tool(DrawTool::Arrow);
+    drag_canvas_img(&canvas, (70.0, 60.0), (160.0, 110.0), false);
+    assert!(canvas.has_active_object());
+    let (os0, oe0) = canvas.imp().active_object_endpoints().unwrap();
+    assert_pt_near(os0, (70.0, 60.0), 0.5, "offset layer arrow start");
+    assert_pt_near(oe0, (160.0, 110.0), 0.5, "offset layer arrow end");
+
+    drag_canvas_img(&canvas, (115.0, 85.0), (130.0, 75.0), false);
+    assert_eq!(canvas.active_layer_bounds(), Some((40, 25, 160, 120)));
+    let (os1, oe1) = canvas.imp().active_object_endpoints().unwrap();
+    assert_pt_near(os1, (85.0, 50.0), 0.5, "offset layer body-dragged start");
+    assert_pt_near(oe1, (175.0, 100.0), 0.5, "offset layer body-dragged end");
+
+    drag_canvas_img(&canvas, (175.0, 100.0), (185.0, 130.0), false);
+    assert_eq!(canvas.active_layer_bounds(), Some((40, 25, 160, 120)));
+    let (os2, oe2) = canvas.imp().active_object_endpoints().unwrap();
+    assert_pt_near(os2, (85.0, 50.0), 0.5, "offset layer endpoint-drag pinned start");
+    assert_pt_near(oe2, (185.0, 130.0), 0.5, "offset layer endpoint-dragged end");
+
+    click_canvas_img(&canvas, (55.0, 130.0));
+    assert!(!canvas.has_active_object());
+    click_canvas_img(&canvas, (135.0, 90.0));
+    assert_eq!(canvas.test_active_object_index(), Some(0));
+
+    // (f) Diagonal Arrow hit-test: empty AABB corners miss; shaft and arrowhead hit.
+    reset_canvas(&canvas, 260, 200);
+    canvas.set_tool(DrawTool::Arrow);
+    canvas.set_line_width(4.0);
+    drag_canvas_img(&canvas, (30.0, 30.0), (150.0, 150.0), false);
+    canvas.set_tool(DrawTool::Select);
+    canvas.clear_active_object();
+    assert!(
+        !canvas.test_select_object_at(30.0, 150.0),
+        "empty bottom-left corner of diagonal Arrow AABB must miss"
+    );
+    assert!(
+        !canvas.test_select_object_at(150.0, 30.0),
+        "empty top-right corner of diagonal Arrow AABB must miss"
+    );
+    assert!(
+        canvas.test_select_object_at(90.0, 90.0),
+        "diagonal Arrow shaft must hit"
+    );
+    canvas.clear_active_object();
+    assert!(
+        canvas.test_select_object_at(142.0, 139.0),
+        "diagonal Arrow head wing must hit"
+    );
+
+    // (g) Arrow-key nudging under Move (V) and Arrow with object selected nudges object;
+    //     under Move (V) with no object selected nudges the active layer.
+    reset_canvas(&canvas, 260, 200);
+    let movable = make_surface(120, 90, |_, _| [220, 230, 240, 255]);
+    assert!(canvas.paste_surface_as_layer(movable, Some("Movable".into()), 20, 20));
+    canvas.set_tool(DrawTool::Arrow);
+    drag_canvas_img(&canvas, (40.0, 50.0), (100.0, 80.0), false);
+    assert!(canvas.has_active_object());
+
+    assert!(emit_canvas_key_press(&canvas, gdk::Key::Right, gdk::ModifierType::NO_MODIFIER_MASK));
+    assert_eq!(canvas.active_layer_bounds(), Some((20, 20, 120, 90)));
+    assert_pt_near(
+        canvas.imp().active_object_endpoints().unwrap().0,
+        (41.0, 50.0),
+        0.5,
+        "Arrow-tool Right key nudges selected object",
+    );
+
+    canvas.set_tool(DrawTool::Move);
+    assert!(emit_canvas_key_press(&canvas, gdk::Key::Down, gdk::ModifierType::SHIFT_MASK));
+    assert_eq!(canvas.active_layer_bounds(), Some((20, 20, 120, 90)));
+    assert_pt_near(
+        canvas.imp().active_object_endpoints().unwrap().0,
+        (41.0, 60.0),
+        0.5,
+        "Move-tool Shift+Down nudges selected object by 10px",
+    );
+
+    canvas.clear_active_object();
+    assert!(emit_canvas_key_press(&canvas, gdk::Key::Right, gdk::ModifierType::SHIFT_MASK));
+    assert_eq!(
+        canvas.active_layer_bounds(),
+        Some((30, 20, 120, 90)),
+        "Move-tool Shift+Right with no selected object must nudge the layer"
+    );
+    assert_eq!(canvas.imp().pan.get(), (0.0, 0.0));
+
+    // (h) Double-click Text and Callout under Move (V) enters live re-edit mode.
+    reset_canvas(&canvas, 260, 200);
+    canvas.set_tool(DrawTool::Text);
+    canvas.begin_text_at(30.0, 30.0);
+    canvas.set_active_text_style("Sans", 20.0, false, false, false);
+    canvas.set_active_text_content("Move Edit Text");
+    assert!(canvas.commit_active_text());
+    let text_b = object_bounds(&canvas, 0);
+
+    let mut callout = CalloutState::new(
+        (40.0, 100.0, 180.0, 155.0),
+        (70.0, 180.0),
+        gdk::RGBA::new(1.0, 1.0, 0.9, 1.0),
+        gdk::RGBA::new(0.1, 0.1, 0.1, 1.0),
+        2.0,
+    );
+    callout.caption = "Move Callout".to_string();
+    canvas.set_active_callout(Some(callout));
+    assert!(canvas.commit_active_callout());
+
+    canvas.set_tool(DrawTool::Move);
+    canvas.clear_active_object();
+    emit_canvas_double_click_img(
+        &canvas,
+        ((text_b.0 + text_b.2) * 0.5, (text_b.1 + text_b.3) * 0.5),
+    );
+    assert!(
+        canvas.is_text_editing(),
+        "double-clicking Text under Move (V) must enter live text re-edit mode"
+    );
+    assert_eq!(canvas.test_hidden_object_index(), Some(0));
+    canvas.cancel_active_text();
+    assert!(!canvas.is_text_editing());
+
+    emit_canvas_double_click_img(&canvas, (110.0, 127.0));
+    assert!(
+        canvas.has_active_callout(),
+        "double-clicking Callout under Move (V) must enter live callout re-edit mode"
+    );
+    assert_eq!(canvas.test_hidden_object_index(), Some(1));
+    canvas.cancel_active_callout();
+    assert!(!canvas.has_active_callout());
+
+    // (j) Move layer-resize emits objects-flattened with flattened count on commit.
+    reset_canvas(&canvas, 200, 160);
+    let flattened: std::rc::Rc<RefCell<Vec<u32>>> = std::rc::Rc::new(RefCell::new(Vec::new()));
+    let flattened_c = flattened.clone();
+    canvas.connect_local("objects-flattened", false, move |values| {
+        if let Some(count) = values.get(1).and_then(|v| v.get::<u32>().ok()) {
+            flattened_c.borrow_mut().push(count);
+        }
+        None
+    });
+    let layer_surf = make_surface(80, 60, |_, _| [180, 200, 220, 255]);
+    assert!(canvas.paste_surface_as_layer(layer_surf, Some("ResizeMe".into()), 20, 20));
+    // `commit_rect_object` checks layer-local `raw_bounds` assuming offset (0, 0);
+    // draw directly in canvas coordinates on this (20, 20)-offset layer.
+    canvas.set_tool(DrawTool::Rectangle);
+    drag_canvas_img(&canvas, (30.0, 30.0), (70.0, 60.0), false);
+    assert_eq!(layer_object_count(&canvas), 1);
+
+    canvas.clear_active_object();
+    canvas.set_show_transform_controls(true);
+    canvas.set_tool(DrawTool::Move);
+    flattened.borrow_mut().clear();
+    drag_canvas_img(&canvas, (100.0, 80.0), (120.0, 95.0), false);
+    assert_eq!(
+        flattened.borrow().as_slice(),
+        &[1],
+        "resizing a movable layer containing a DrawObject must emit objects-flattened(1)"
+    );
+    assert_eq!(layer_object_count(&canvas), 0);
+
+    window.close();
+    window.destroy();
+    flush_gtk_events();
+}
+
+/// **Live `LpEditWindow` Arrow/Object integration tests (case i).**
+fn run_arrow_object_edit_window_tests() {
+    let css = include_str!("../../../data/resources/edit.css");
+    let provider = gtk::CssProvider::new();
+    provider.load_from_string(css);
+    let registered_display = gdk::Display::default();
+    if let Some(ref display) = registered_display {
+        gtk::style_context_add_provider_for_display(
+            display,
+            &provider,
+            gtk::STYLE_PROVIDER_PRIORITY_USER + 1,
+        );
+    }
+
+    crate::widgets::LpWindow::ensure_type();
+    let edit_win = crate::widgets::LpEditWindow::new(crate::widgets::LpImage::new_still());
+    let gtk_win = gtk::Window::new();
+    gtk_win.set_default_size(1100, 720);
+    gtk_win.set_child(Some(&edit_win));
+    gtk_win.present();
+    flush_gtk_events();
+
+    struct Controls {
+        canvas: Option<LpDrawCanvas>,
+        tool_arrow: Option<gtk::ToggleButton>,
+        tool_move: Option<gtk::ToggleButton>,
+        delete_btn: Option<gtk::Button>,
+        draw_width: Option<gtk::SpinButton>,
+        pos_label: Option<gtk::Label>,
+    }
+    fn collect(root: &gtk::Widget, out: &mut Controls) {
+        if let Some(c) = root.downcast_ref::<LpDrawCanvas>() {
+            out.canvas = Some(c.clone());
+        }
+        if let Some(tb) = root.downcast_ref::<gtk::ToggleButton>() {
+            if tb.icon_name().as_deref() == Some("loupe-tool-arrow-symbolic") {
+                out.tool_arrow = Some(tb.clone());
+            } else if tb.icon_name().as_deref() == Some("loupe-tool-move-symbolic")
+                && tb
+                    .tooltip_text()
+                    .as_deref()
+                    .is_some_and(|t| t.contains("Move / Select"))
+            {
+                out.tool_move = Some(tb.clone());
+            }
+        }
+        if let Some(btn) = root.downcast_ref::<gtk::Button>()
+            && btn
+                .tooltip_text()
+                .as_deref()
+                .is_some_and(|t| t.contains("Delete Object"))
+        {
+            out.delete_btn = Some(btn.clone());
+        }
+        if let Some(spin) = root.downcast_ref::<gtk::SpinButton>()
+            && spin.tooltip_text().as_deref() == Some("Line Width")
+        {
+            out.draw_width = Some(spin.clone());
+        }
+        if let Some(lbl) = root.downcast_ref::<gtk::Label>() {
+            let text = lbl.label();
+            if text.as_str().starts_with("X: 0")
+                || (text.as_str().starts_with("X ") && text.as_str().contains('×'))
+                || text.as_str().starts_with("Obj ")
+            {
+                out.pos_label = Some(lbl.clone());
+            }
+        }
+        let mut child = root.first_child();
+        while let Some(c) = child {
+            let next = c.next_sibling();
+            collect(&c, out);
+            child = next;
+        }
+    }
+
+    let mut found = Controls {
+        canvas: None,
+        tool_arrow: None,
+        tool_move: None,
+        delete_btn: None,
+        draw_width: None,
+        pos_label: None,
+    };
+    collect(edit_win.upcast_ref::<gtk::Widget>(), &mut found);
+
+    let live_canvas = found.canvas.expect("LpEditWindow must contain LpDrawCanvas");
+    let tool_arrow = found.tool_arrow.expect("LpEditWindow must contain Arrow toggle");
+    let tool_move = found.tool_move.expect("LpEditWindow must contain Move toggle");
+    let delete_btn = found.delete_btn.expect("LpEditWindow must contain object_delete_btn");
+    let draw_width = found.draw_width.expect("LpEditWindow must contain draw_width spin");
+    let object_actions_box = delete_btn
+        .parent()
+        .and_downcast::<gtk::Box>()
+        .expect("object_delete_btn must live inside object_actions_box");
+    let options_stroke_box = draw_width
+        .parent()
+        .and_downcast::<gtk::Box>()
+        .expect("draw_width must live inside options_stroke_box");
+
+    assert!(live_canvas.load_surface(make_surface(200, 160, |_, _| [255, 255, 255, 255])));
+    flush_gtk_events();
+    let mut after_load = Controls {
+        canvas: None,
+        tool_arrow: None,
+        tool_move: None,
+        delete_btn: None,
+        draw_width: None,
+        pos_label: None,
+    };
+    collect(edit_win.upcast_ref::<gtk::Widget>(), &mut after_load);
+    let pos_label = after_load
+        .pos_label
+        .or(found.pos_label)
+        .expect("LpEditWindow must contain move_layer_pos_label");
+
+    // Draw an Arrow on Arrow tool -> auto-selected; stroke + object action bars stay visible/sensitive.
+    tool_arrow.set_active(true);
+    flush_gtk_events();
+    drag_canvas_img(&live_canvas, (30.0, 30.0), (150.0, 100.0), false);
+    assert!(live_canvas.has_active_object());
+    assert!(options_stroke_box.is_visible());
+    assert!(draw_width.is_sensitive());
+    assert!(object_actions_box.is_visible());
+    assert!(delete_btn.is_sensitive());
+
+    // Switch to Move (V) -> Arrow stays selected, bars stay visible/sensitive, label shows "Obj ...".
+    tool_move.set_active(true);
+    flush_gtk_events();
+    assert!(live_canvas.has_active_object());
+    assert!(options_stroke_box.is_visible());
+    assert!(draw_width.is_sensitive());
+    assert!(object_actions_box.is_visible());
+    assert!(delete_btn.is_sensitive());
+    assert!(
+        pos_label.label().starts_with("Obj "),
+        "move_layer_pos_label must start with \"Obj \" when object selected under Move, got {:?}",
+        pos_label.label()
+    );
+
+    // Escape shortcut clears active_object without closing/cancelling LpEditWindow.
+    let mut esc_handled = None;
+    let controllers = edit_win.observe_controllers();
+    for i in 0..controllers.n_items() {
+        if let Some(sc) = controllers.item(i).and_downcast::<gtk::ShortcutController>() {
+            for j in 0..sc.n_items() {
+                if let Some(shortcut) = sc.item(j).and_downcast::<gtk::Shortcut>()
+                    && let Some(trigger) = shortcut.trigger().and_downcast::<gtk::KeyvalTrigger>()
+                    && trigger.keyval() == gdk::Key::Escape
+                    && trigger.modifiers() == gdk::ModifierType::NO_MODIFIER_MASK
+                    && let Some(action) = shortcut.action()
+                {
+                    esc_handled = Some(action.activate(
+                        gtk::ShortcutActionFlags::empty(),
+                        edit_win.upcast_ref::<gtk::Widget>(),
+                        None,
+                    ));
+                }
+            }
+        }
+    }
+    assert_eq!(
+        esc_handled,
+        Some(true),
+        "Escape shortcut must handle clearing active_object and return Stop"
+    );
+    flush_gtk_events();
+    assert!(!live_canvas.has_active_object());
+    assert!(edit_win.is_visible());
+    assert!(gtk_win.is_visible());
+    assert!(!delete_btn.is_sensitive());
+    assert!(!pos_label.label().starts_with("Obj "));
+
+    // Re-select Arrow, click object_delete_btn -> deletes Arrow, Undo restores it.
+    assert!(live_canvas.test_select_object_at(90.0, 65.0));
+    flush_gtk_events();
+    assert!(delete_btn.is_sensitive());
+    delete_btn.emit_clicked();
+    flush_gtk_events();
+    assert_eq!(layer_object_count(&live_canvas), 0);
+    assert!(!live_canvas.has_active_object());
+
+    live_canvas.undo();
+    flush_gtk_events();
+    assert_eq!(layer_object_count(&live_canvas), 1);
+
+    gtk_win.close();
+    gtk_win.destroy();
+    flush_gtk_events();
+    if let Some(ref display) = registered_display {
+        gtk::style_context_remove_provider_for_display(display, &provider);
+    }
 }

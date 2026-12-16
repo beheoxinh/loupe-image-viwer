@@ -171,6 +171,13 @@ pub enum DrawObject {
     },
 }
 
+/// Which endpoint of a 2-point Line/Arrow object is being manipulated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ObjectEndpointHandle {
+    Start,
+    End,
+}
+
 impl DrawObject {
     /// Axis-aligned bounds in layer-local coordinates.
     ///
@@ -430,11 +437,140 @@ impl DrawObject {
         }
     }
 
+    /// Endpoints `(start, end)` in layer-local coordinates for `Arrow`/`Line` shapes.
+    pub(super) fn line_endpoints(&self) -> Option<((f64, f64), (f64, f64))> {
+        match self {
+            DrawObject::Shape {
+                tool: DrawTool::Arrow | DrawTool::Line,
+                start,
+                end,
+                ..
+            } => Some((*start, *end)),
+            _ => None,
+        }
+    }
+
+    /// Update either `start` or `end` on an `Arrow`/`Line` shape.
+    pub(super) fn set_line_endpoint(
+        &mut self,
+        which: ObjectEndpointHandle,
+        pos: (f64, f64),
+    ) -> bool {
+        match self {
+            DrawObject::Shape {
+                tool: DrawTool::Arrow | DrawTool::Line,
+                start,
+                end,
+                ..
+            } => {
+                match which {
+                    ObjectEndpointHandle::Start => *start = pos,
+                    ObjectEndpointHandle::End => *end = pos,
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Snap `target` relative to `anchor` onto 15-degree increments while preserving distance.
+    pub(super) fn snap_endpoint_angle(anchor: (f64, f64), target: (f64, f64)) -> (f64, f64) {
+        let dx = target.0 - anchor.0;
+        let dy = target.1 - anchor.1;
+        let len = dx.hypot(dy);
+        if len < 1e-6 {
+            return target;
+        }
+        let step = std::f64::consts::PI / 12.0;
+        let snapped = (dy.atan2(dx) / step).round() * step;
+        (anchor.0 + len * snapped.cos(), anchor.1 + len * snapped.sin())
+    }
+
     /// Does a layer-local point fall on this object? `slack` widens the target so
     /// thin shapes stay clickable at low zoom.
     pub fn hit_test(&self, p: (f64, f64), slack: f64) -> bool {
         let (x0, y0, x1, y1) = self.bounds();
-        p.0 >= x0 - slack && p.0 <= x1 + slack && p.1 >= y0 - slack && p.1 <= y1 + slack
+        if p.0 < x0 - slack || p.0 > x1 + slack || p.1 < y0 - slack || p.1 > y1 + slack {
+            return false;
+        }
+        match self {
+            DrawObject::Shape {
+                tool: DrawTool::Line,
+                start,
+                end,
+                width,
+                ..
+            } => point_to_segment_dist(p, *start, *end) <= (*width * 0.5).max(2.0) + slack,
+            DrawObject::Shape {
+                tool: DrawTool::Arrow,
+                start,
+                end,
+                width,
+                ..
+            } => {
+                let hit_radius = (*width * 0.5).max(2.0) + slack;
+                if point_to_segment_dist(p, *start, *end) <= hit_radius {
+                    return true;
+                }
+                let dx = end.0 - start.0;
+                let dy = end.1 - start.1;
+                let length = dx.hypot(dy);
+                if length < 0.5 {
+                    return false;
+                }
+                // Match `tools::draw_arrow` geometry so empty diagonal AABB corners miss.
+                let head = (*width * 4.0).clamp(8.0, 64.0).min(length);
+                let angle = dy.atan2(dx);
+                let spread = std::f64::consts::PI / 7.0;
+                let left = (
+                    end.0 - head * (angle - spread).cos(),
+                    end.1 - head * (angle - spread).sin(),
+                );
+                let right = (
+                    end.0 - head * (angle + spread).cos(),
+                    end.1 - head * (angle + spread).sin(),
+                );
+                point_near_triangle(p, *end, left, right, *width * 0.5 + slack)
+            }
+            DrawObject::Shape {
+                tool: DrawTool::Ellipse,
+                start,
+                end,
+                width,
+                ..
+            } => {
+                let pad = shape_margin(DrawTool::Ellipse, *width) + slack;
+                let rx = ((end.0 - start.0).abs() * 0.5 + pad).max(1e-6);
+                let ry = ((end.1 - start.1).abs() * 0.5 + pad).max(1e-6);
+                let cx = (start.0 + end.0) * 0.5;
+                let cy = (start.1 + end.1) * 0.5;
+                let nx = (p.0 - cx) / rx;
+                let ny = (p.1 - cy) / ry;
+                nx * nx + ny * ny <= 1.0
+            }
+            DrawObject::Shape { .. } | DrawObject::Text { .. } => true,
+            DrawObject::Stroke { points, width, .. } => {
+                let Some(&first) = points.first() else {
+                    return false;
+                };
+                let hit_radius = (*width * 0.5).max(2.0) + slack;
+                if points.len() == 1 {
+                    return (p.0 - first.0).hypot(p.1 - first.1) <= hit_radius;
+                }
+                points
+                    .windows(2)
+                    .any(|seg| point_to_segment_dist(p, seg[0], seg[1]) <= hit_radius)
+            }
+            DrawObject::Callout { state, .. } => {
+                let (bx0, by0, bx1, by1) = super::tools::normalized_selection(state.bubble_rect);
+                let pad = state.stroke_width * 0.5 + 3.0 + slack;
+                if p.0 >= bx0 - pad && p.0 <= bx1 + pad && p.1 >= by0 - pad && p.1 <= by1 + pad {
+                    return true;
+                }
+                let center = ((bx0 + bx1) * 0.5, (by0 + by1) * 0.5);
+                point_to_segment_dist(p, center, state.tail_tip) <= pad
+            }
+        }
     }
 
     /// Move the object within its layer.
@@ -681,6 +817,44 @@ impl CalloutStateExt for CalloutState {
 /// order, so the last-painted object is the one the user sees on top.
 pub(super) fn hit_test_topmost(objects: &[DrawObject], p: (f64, f64), slack: f64) -> Option<usize> {
     objects.iter().rposition(|obj| obj.hit_test(p, slack))
+}
+
+fn point_to_segment_dist(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
+    let abx = b.0 - a.0;
+    let aby = b.1 - a.1;
+    let len_sq = abx * abx + aby * aby;
+    if len_sq <= 1e-12 {
+        return (p.0 - a.0).hypot(p.1 - a.1);
+    }
+    let t = (((p.0 - a.0) * abx + (p.1 - a.1) * aby) / len_sq).clamp(0.0, 1.0);
+    let cx = a.0 + abx * t;
+    let cy = a.1 + aby * t;
+    (p.0 - cx).hypot(p.1 - cy)
+}
+
+fn point_in_triangle(p: (f64, f64), a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> bool {
+    let cross = |o: (f64, f64), u: (f64, f64), v: (f64, f64)| {
+        (u.0 - o.0) * (v.1 - o.1) - (u.1 - o.1) * (v.0 - o.0)
+    };
+    let d1 = cross(p, a, b);
+    let d2 = cross(p, b, c);
+    let d3 = cross(p, c, a);
+    let has_neg = d1 < 0.0 || d2 < 0.0 || d3 < 0.0;
+    let has_pos = d1 > 0.0 || d2 > 0.0 || d3 > 0.0;
+    !(has_neg && has_pos)
+}
+
+fn point_near_triangle(
+    p: (f64, f64),
+    a: (f64, f64),
+    b: (f64, f64),
+    c: (f64, f64),
+    margin: f64,
+) -> bool {
+    point_in_triangle(p, a, b, c)
+        || point_to_segment_dist(p, a, b) <= margin
+        || point_to_segment_dist(p, b, c) <= margin
+        || point_to_segment_dist(p, c, a) <= margin
 }
 
 /// Stroke margin for a shape tool — mirrors `tools::shape_dirty`.
@@ -2752,5 +2926,93 @@ mod tests {
             variant.remap_bounds((100.0, 0.0, 150.0, 60.0), (0.0, 0.0, 100.0, 120.0));
             assert_eq!(variant.clip(), Some((0.0, 0.0, 128.0, 60.0)));
         }
+    }
+
+    #[test]
+    fn unit_geometry_accurate_hit_test_and_endpoint_helpers() {
+        let mut arrow = DrawObject::Shape {
+            tool: DrawTool::Arrow,
+            start: (10.0, 10.0),
+            end: (110.0, 110.0),
+            width: 4.0,
+            stroke_color: [0.0, 0.0, 0.0, 1.0],
+            fill_color: [0.0, 0.0, 0.0, 1.0],
+            stroke_style: StrokeStyle::Solid,
+            fill_mode: FillMode::StrokeOnly,
+            clip: None,
+        };
+        assert!(!arrow.hit_test((10.0, 110.0), 4.0), "diagonal arrow corner must miss");
+        assert!(!arrow.hit_test((110.0, 10.0), 4.0), "diagonal arrow corner must miss");
+        assert!(arrow.hit_test((60.0, 60.0), 4.0), "arrow shaft must hit");
+        assert!(arrow.hit_test((110.0, 110.0), 4.0), "arrow tip must hit");
+        assert!(arrow.hit_test((103.0, 100.0), 1.0), "arrow head wing interior must hit");
+
+        assert_eq!(arrow.line_endpoints(), Some(((10.0, 10.0), (110.0, 110.0))));
+        assert!(arrow.set_line_endpoint(ObjectEndpointHandle::Start, (20.0, 30.0)));
+        assert!(arrow.set_line_endpoint(ObjectEndpointHandle::End, (120.0, 90.0)));
+        assert_eq!(arrow.line_endpoints(), Some(((20.0, 30.0), (120.0, 90.0))));
+
+        // Snap ~42 degrees to exact 45 degrees while preserving distance.
+        let anchor = (10.0, 20.0);
+        let len = 100.0;
+        let rad = 42.0_f64.to_radians();
+        let snapped = DrawObject::snap_endpoint_angle(
+            anchor,
+            (anchor.0 + len * rad.cos(), anchor.1 + len * rad.sin()),
+        );
+        let out_angle = (snapped.1 - anchor.1).atan2(snapped.0 - anchor.0).to_degrees();
+        assert!((out_angle - 45.0).abs() < 1e-6, "got {out_angle}");
+        assert!(((snapped.0 - anchor.0).hypot(snapped.1 - anchor.1) - len).abs() < 1e-6);
+        assert_eq!(DrawObject::snap_endpoint_angle(anchor, anchor), anchor);
+
+        // Polyline stroke: empty misses, single point hits nearby, polyline corners miss.
+        let empty_stroke = DrawObject::Stroke {
+            tool: DrawTool::Pencil,
+            points: vec![],
+            width: 4.0,
+            softness: 0.0,
+            stroke_color: [0.0, 0.0, 0.0, 1.0],
+            alpha: 1.0,
+            grouped: false,
+            clip: None,
+        };
+        assert!(!empty_stroke.hit_test((0.0, 0.0), 10.0));
+
+        let stroke = DrawObject::Stroke {
+            tool: DrawTool::Pencil,
+            points: vec![(10.0, 10.0), (90.0, 10.0), (90.0, 90.0)],
+            width: 4.0,
+            softness: 0.0,
+            stroke_color: [0.0, 0.0, 0.0, 1.0],
+            alpha: 1.0,
+            grouped: false,
+            clip: None,
+        };
+        assert!(stroke.hit_test((50.0, 12.0), 4.0));
+        assert!(stroke.hit_test((92.0, 50.0), 4.0));
+        assert!(!stroke.hit_test((15.0, 85.0), 4.0), "empty stroke corner must miss");
+
+        // Ellipse: corners miss, interior hits.
+        let ellipse = DrawObject::Shape {
+            tool: DrawTool::Ellipse,
+            start: (0.0, 0.0),
+            end: (100.0, 100.0),
+            width: 2.0,
+            stroke_color: [0.0, 0.0, 0.0, 1.0],
+            fill_color: [0.0, 0.0, 0.0, 0.0],
+            stroke_style: StrokeStyle::Solid,
+            fill_mode: FillMode::StrokeOnly,
+            clip: None,
+        };
+        assert!(ellipse.hit_test((50.0, 50.0), 2.0));
+        assert!(!ellipse.hit_test((2.0, 2.0), 2.0), "ellipse corner must miss");
+        assert!(!ellipse.hit_test((98.0, 98.0), 2.0), "ellipse corner must miss");
+        assert_eq!(ellipse.line_endpoints(), None);
+
+        let mut rect = ellipse;
+        if let DrawObject::Shape { tool, .. } = &mut rect {
+            *tool = DrawTool::Rectangle;
+        }
+        assert!(!rect.set_line_endpoint(ObjectEndpointHandle::End, (1.0, 2.0)));
     }
 }

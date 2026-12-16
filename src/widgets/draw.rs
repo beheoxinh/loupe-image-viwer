@@ -27,6 +27,61 @@ mod render;
 mod text;
 mod tools;
 
+fn tool_supports_object_overlay(tool: DrawTool) -> bool {
+    matches!(
+        tool,
+        DrawTool::Move
+            | DrawTool::Select
+            | DrawTool::Line
+            | DrawTool::Arrow
+            | DrawTool::Rectangle
+            | DrawTool::RoundedRectangle
+            | DrawTool::Ellipse
+    )
+}
+
+fn draw_endpoint_handles(
+    cr: &cairo::Context,
+    start: (f64, f64),
+    end: (f64, f64),
+    scale: f64,
+    is_arrow: bool,
+) {
+    let s = scale.max(1e-3);
+    let _ = cr.save();
+    cr.move_to(start.0, start.1);
+    cr.line_to(end.0, end.1);
+    cr.set_line_width(2.0 / s);
+    cr.set_source_rgba(1.0, 1.0, 1.0, 0.75);
+    let _ = cr.stroke();
+
+    cr.move_to(start.0, start.1);
+    cr.line_to(end.0, end.1);
+    cr.set_line_width(1.5 / s);
+    cr.set_dash(&[6.0 / s, 4.0 / s], 0.0);
+    cr.set_source_rgba(0.21, 0.52, 0.89, 0.95);
+    let _ = cr.stroke();
+    cr.set_dash(&[], 0.0);
+
+    let radius = 5.0 / s;
+    for (hx, hy) in [start, end] {
+        cr.new_sub_path();
+        cr.arc(hx, hy, radius, 0.0, std::f64::consts::TAU);
+        cr.set_source_rgba(1.0, 1.0, 1.0, 1.0);
+        let _ = cr.fill_preserve();
+        cr.set_line_width(1.5 / s);
+        cr.set_source_rgba(0.21, 0.52, 0.89, 0.95);
+        let _ = cr.stroke();
+    }
+    if is_arrow {
+        cr.new_sub_path();
+        cr.arc(end.0, end.1, 2.0 / s, 0.0, std::f64::consts::TAU);
+        cr.set_source_rgba(0.21, 0.52, 0.89, 1.0);
+        let _ = cr.fill();
+    }
+    let _ = cr.restore();
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -63,7 +118,10 @@ use history::{
     UndoHistory, UndoPixels, UndoSnapshot, UndoTransform, restore_snapshot,
 };
 use layers::{Layer, LayerStack, clone_surface};
-use objects::{CalloutStateExt, DrawObject, Rect, hit_test_topmost, place_text_object, union_rect};
+use objects::{
+    CalloutStateExt, DrawObject, ObjectEndpointHandle, Rect, hit_test_topmost, place_text_object,
+    union_rect,
+};
 use layout::{
     apply_canvas_layout, apply_straighten_and_crop, compute_paste_placement, crop_layer_stack,
     encode_cropped_png, flip_layer_stack_horizontal, flip_layer_stack_vertical,
@@ -301,6 +359,10 @@ mod imp {
         #[allow(clippy::type_complexity)]
         pub(super) object_resize_orig:
             RefCell<Option<(usize, DrawObject, SelectionHandle, (f64, f64))>>,
+        /// Press-time snapshot while dragging one endpoint of a selected Arrow/Line.
+        #[allow(clippy::type_complexity)]
+        pub(super) object_endpoint_orig:
+            RefCell<Option<(usize, DrawObject, ObjectEndpointHandle, (f64, f64))>>,
         /// When set, the active text editor is EDITING an existing
         /// [`DrawObject::Text`] at this index instead of creating a new one.
         ///
@@ -406,6 +468,7 @@ mod imp {
                 active_object: Cell::new(None),
                 object_drag_orig: Cell::new(None),
                 object_resize_orig: RefCell::new(None),
+                object_endpoint_orig: RefCell::new(None),
                 editing_text_object: Cell::new(None),
                 editing_callout_object: Cell::new(None),
                 copied_object: RefCell::new(None),
@@ -452,7 +515,8 @@ mod imp {
                     //
                     // `n_press` is `i32` in gtk4-rs 0.11 (`GestureClick::connect_released`
                     // passes `i32`), so the comparison is against 2 directly.
-                    if n_press >= 2 && canvas.imp().tool.get() == DrawTool::Select
+                    if n_press >= 2
+                        && matches!(canvas.imp().tool.get(), DrawTool::Select | DrawTool::Move)
                         && canvas.imp().begin_text_object_edit(x, y)
                     {
                         return;
@@ -702,7 +766,9 @@ mod imp {
                                 gdk::Key::Down => (0, step),
                                 _ => (0, 0),
                             };
-                            if imp.tool.get() == DrawTool::Select && canvas.has_active_object() {
+                            if tool_supports_object_overlay(imp.tool.get())
+                                && canvas.has_active_object()
+                            {
                                 let _ = canvas.nudge_active_object(dx as f64, dy as f64);
                                 return glib::Propagation::Stop;
                             }
@@ -1311,6 +1377,7 @@ impl LpDrawCanvas {
         *imp.floating_resize_orig.borrow_mut() = None;
         imp.selection_resize_orig.set(None);
         *imp.object_resize_orig.borrow_mut() = None;
+        *imp.object_endpoint_orig.borrow_mut() = None;
         *imp.clone_state.borrow_mut() = CloneStampState::new(true);
         *imp.clone_source_snapshot.borrow_mut() = None;
         imp.preview.borrow_mut().take();
@@ -1452,6 +1519,7 @@ impl LpDrawCanvas {
             // Same for a resize in flight: its object index and saved original both
             // belong to the layer being left behind.
             *self.imp().object_resize_orig.borrow_mut() = None;
+            *self.imp().object_endpoint_orig.borrow_mut() = None;
             // U5: an in-flight async filter captured `surface_generation` when it read
             // its region and cancels itself if that value moved. Without a bump here,
             // switching layers left the pending filter valid, and its `write_region`
@@ -2427,6 +2495,7 @@ impl LpDrawCanvas {
     // -------------------------------------------------------------------------
 
     pub fn set_tool(&self, tool: DrawTool) {
+        let prev_tool = self.imp().tool.get();
         if !matches!(tool, DrawTool::Move | DrawTool::Select) {
             self.commit_floating_selection();
         }
@@ -2441,6 +2510,9 @@ impl LpDrawCanvas {
         }
         self.imp().abort_active_drawing();
         self.imp().tool.set(tool);
+        if tool != prev_tool && !matches!(tool, DrawTool::Move | DrawTool::Select) {
+            self.imp().set_active_object(None);
+        }
         if tool == DrawTool::Crop {
             self.imp().ensure_crop_state();
         }
@@ -4355,6 +4427,46 @@ impl LpDrawCanvas {
         self.imp().active_object.get().is_some()
     }
 
+    pub fn clear_active_object(&self) {
+        self.imp().set_active_object(None);
+        self.queue_draw();
+    }
+
+    pub fn active_object_bounds_i32(&self) -> Option<(i32, i32, i32, i32)> {
+        let (x0, y0, x1, y1) = self.imp().active_object_bounds()?;
+        Some((
+            x0.round() as i32,
+            y0.round() as i32,
+            (x1 - x0).round().max(1.0) as i32,
+            (y1 - y0).round().max(1.0) as i32,
+        ))
+    }
+
+    pub fn active_object_is_fillable(&self) -> bool {
+        let imp = self.imp();
+        let Some(idx) = imp.active_object.get() else {
+            return false;
+        };
+        let slot = imp.layers.borrow();
+        let Some(obj) = slot
+            .as_ref()
+            .and_then(|s| s.layers.get(s.active_index))
+            .and_then(|l| l.objects.get(idx))
+        else {
+            return false;
+        };
+        matches!(
+            obj,
+            DrawObject::Shape {
+                tool: DrawTool::Rectangle
+                    | DrawTool::RoundedRectangle
+                    | DrawTool::Ellipse
+                    | DrawTool::Arrow,
+                ..
+            } | DrawObject::Callout { .. }
+        )
+    }
+
     pub(super) fn emit_layer_locked_blocked(&self) {
         self.emit_by_name::<()>("layer-locked-blocked", &[]);
     }
@@ -5113,21 +5225,46 @@ impl imp::LpDrawCanvas {
                 .emit_by_name::<()>("pointer-moved", &[&img_coords.0, &img_coords.1]);
         }
 
-        if self.tool.get() == DrawTool::Move
+        let tool = self.tool.get();
+        if tool_supports_object_overlay(tool)
             && !self.space_pan_active.get()
             && self.layer_move_orig.get().is_none()
             && self.layer_resize_orig.borrow().is_none()
             && self.floating_resize_orig.borrow().is_none()
             && self.floating_selection.borrow().is_none()
+            && self.object_drag_orig.get().is_none()
+            && self.object_resize_orig.borrow().is_none()
+            && self.object_endpoint_orig.borrow().is_none()
             && let Some((scale, ox, oy)) = self.fit()
-            && let Some(rect) = self.active_layer_transform_box_rect()
         {
             let raw_ix = (x - ox) / scale;
             let raw_iy = (y - oy) / scale;
-            let cursor = match hit_test_selection_handle(rect, (raw_ix, raw_iy), scale) {
-                Some(h) if h != SelectionHandle::Move => h.cursor_name(),
-                Some(_) => "grab",
-                None => tool_cursor(DrawTool::Move),
+            let cursor = if self
+                .hit_test_active_object_endpoint((raw_ix, raw_iy), scale)
+                .is_some()
+            {
+                "pointer"
+            } else if self.active_object_endpoints().is_none()
+                && let Some(bounds) = self.active_object_bounds()
+                && let Some(h) = hit_test_selection_handle(bounds, (raw_ix, raw_iy), scale)
+                && h != SelectionHandle::Move
+            {
+                h.cursor_name()
+            } else if self.active_object_contains((raw_ix, raw_iy))
+                || (matches!(tool, DrawTool::Move | DrawTool::Select)
+                    && self.hit_test_object_for_move((raw_ix, raw_iy)).is_some())
+            {
+                "grab"
+            } else if tool == DrawTool::Move
+                && let Some(rect) = self.active_layer_transform_box_rect()
+            {
+                match hit_test_selection_handle(rect, (raw_ix, raw_iy), scale) {
+                    Some(h) if h != SelectionHandle::Move => h.cursor_name(),
+                    Some(_) => "grab",
+                    None => tool_cursor(DrawTool::Move),
+                }
+            } else {
+                tool_cursor(tool)
             };
             self.obj().set_cursor_from_name(Some(cursor));
         }
@@ -5145,6 +5282,7 @@ impl imp::LpDrawCanvas {
             || self.selection.borrow().is_some()
             || !self.show_transform_controls.get()
             || self.floating_selection.borrow().is_some()
+            || self.active_object.get().is_some()
         {
             return None;
         }
@@ -5380,6 +5518,7 @@ impl imp::LpDrawCanvas {
         let had_active = self.active_object.replace(None).is_some();
         self.object_drag_orig.set(None);
         *self.object_resize_orig.borrow_mut() = None;
+        *self.object_endpoint_orig.borrow_mut() = None;
         self.editing_text_object.set(None);
         self.editing_callout_object.set(None);
         self.clear_hidden_objects();
@@ -5490,6 +5629,7 @@ impl imp::LpDrawCanvas {
             let had_active = if count > 0 {
                 self.object_drag_orig.set(None);
                 *self.object_resize_orig.borrow_mut() = None;
+                *self.object_endpoint_orig.borrow_mut() = None;
                 self.editing_text_object.set(None);
                 self.editing_callout_object.set(None);
                 self.active_object.replace(None).is_some()
@@ -5700,8 +5840,8 @@ impl imp::LpDrawCanvas {
     }
 
     fn hit_test_active_object(&self, image_pt: (f64, f64)) -> Option<(usize, (f64, f64))> {
-        let scale = self.fit().map(|(s, _, _)| s).unwrap_or(1.0).max(1e-6);
-        let slack = 4.0 / scale;
+        let scale = self.fit().map(|(s, _, _)| s).unwrap_or(1.0);
+        let slack = (6.0 / scale.max(1e-3)).clamp(4.0, 24.0);
         let slot = self.layers.borrow();
         let stack = slot.as_ref()?;
         let layer = stack.layers.get(stack.active_index)?;
@@ -5714,6 +5854,232 @@ impl imp::LpDrawCanvas {
         );
         let idx = hit_test_topmost(&layer.objects, local, slack)?;
         Some((idx, local))
+    }
+
+    /// Hit-test objects for the Move tool. When `auto_select_layer` is enabled,
+    /// scans visible unlocked layers in topmost-first visual order so an object on
+    /// an upper layer is never shadowed by a lower active layer; otherwise tests
+    /// only the active layer.
+    fn hit_test_object_for_move(&self, canvas_p: (f64, f64)) -> Option<(usize, usize)> {
+        let scale = self.fit().map(|(s, _, _)| s).unwrap_or(1.0);
+        let slack = (6.0 / scale.max(1e-3)).clamp(4.0, 24.0);
+        let slot = self.layers.borrow();
+        let stack = slot.as_ref()?;
+        if self.auto_select_layer.get() {
+            for (layer_idx, layer) in stack.layers.iter().enumerate().rev() {
+                if !layer.visible || layer.locked {
+                    continue;
+                }
+                let local = (
+                    canvas_p.0 - layer.offset_x as f64,
+                    canvas_p.1 - layer.offset_y as f64,
+                );
+                if let Some(obj_idx) = hit_test_topmost(&layer.objects, local, slack) {
+                    return Some((layer_idx, obj_idx));
+                }
+            }
+            return None;
+        }
+        let active_idx = stack.active_index;
+        let layer = stack.layers.get(active_idx)?;
+        if !layer.visible || layer.locked {
+            return None;
+        }
+        let local = (
+            canvas_p.0 - layer.offset_x as f64,
+            canvas_p.1 - layer.offset_y as f64,
+        );
+        let obj_idx = hit_test_topmost(&layer.objects, local, slack)?;
+        Some((active_idx, obj_idx))
+    }
+
+    fn active_object_contains(&self, canvas_pt: (f64, f64)) -> bool {
+        let Some(idx) = self.active_object.get() else {
+            return false;
+        };
+        let scale = self.fit().map(|(s, _, _)| s).unwrap_or(1.0);
+        let slack = (6.0 / scale.max(1e-3)).clamp(4.0, 24.0);
+        let slot = self.layers.borrow();
+        let Some(layer) = slot
+            .as_ref()
+            .and_then(|s| s.layers.get(s.active_index))
+        else {
+            return false;
+        };
+        if layer.locked || !layer.visible {
+            return false;
+        }
+        let local = (
+            canvas_pt.0 - layer.offset_x as f64,
+            canvas_pt.1 - layer.offset_y as f64,
+        );
+        layer
+            .objects
+            .get(idx)
+            .is_some_and(|obj| obj.hit_test(local, slack))
+    }
+
+    fn active_object_endpoints(&self) -> Option<((f64, f64), (f64, f64))> {
+        let idx = self.active_object.get()?;
+        let slot = self.layers.borrow();
+        let stack = slot.as_ref()?;
+        let layer = stack.layers.get(stack.active_index)?;
+        if !layer.visible || layer.locked {
+            return None;
+        }
+        let obj = layer.objects.get(idx)?;
+        let (s, e) = obj.line_endpoints()?;
+        let ox = layer.offset_x as f64;
+        let oy = layer.offset_y as f64;
+        Some(((s.0 + ox, s.1 + oy), (e.0 + ox, e.1 + oy)))
+    }
+
+    fn active_object_is_arrow(&self) -> bool {
+        let Some(idx) = self.active_object.get() else {
+            return false;
+        };
+        let slot = self.layers.borrow();
+        slot.as_ref()
+            .and_then(|s| s.layers.get(s.active_index))
+            .and_then(|l| l.objects.get(idx))
+            .is_some_and(|o| matches!(o, DrawObject::Shape { tool: DrawTool::Arrow, .. }))
+    }
+
+    fn hit_test_active_object_endpoint(
+        &self,
+        p: (f64, f64),
+        scale: f64,
+    ) -> Option<ObjectEndpointHandle> {
+        let (start, end) = self.active_object_endpoints()?;
+        let radius = 10.0 / scale.max(1e-3);
+        if (p.0 - end.0).hypot(p.1 - end.1) <= radius {
+            Some(ObjectEndpointHandle::End)
+        } else if (p.0 - start.0).hypot(p.1 - start.1) <= radius {
+            Some(ObjectEndpointHandle::Start)
+        } else {
+            None
+        }
+    }
+
+    fn try_begin_active_object_endpoint(&self, image_x: f64, image_y: f64, scale: f64) -> bool {
+        let Some(idx) = self.active_object.get() else {
+            return false;
+        };
+        let Some(which) = self.hit_test_active_object_endpoint((image_x, image_y), scale) else {
+            return false;
+        };
+        let original = {
+            let slot = self.layers.borrow();
+            slot.as_ref()
+                .and_then(|s| s.layers.get(s.active_index))
+                .and_then(|l| l.objects.get(idx))
+                .cloned()
+        };
+        if let Some(original) = original {
+            *self.object_endpoint_orig.borrow_mut() =
+                Some((idx, original, which, (image_x, image_y)));
+            self.obj().set_cursor_from_name(Some("grabbing"));
+            return true;
+        }
+        false
+    }
+
+    fn try_begin_active_object_resize(&self, image_x: f64, image_y: f64, scale: f64) -> bool {
+        if !self.active_layer_editable() || self.active_object_endpoints().is_some() {
+            return false;
+        }
+        if let Some(bounds) = self.active_object_bounds()
+            && let Some(idx) = self.active_object.get()
+            && let Some(handle) = hit_test_selection_handle(bounds, (image_x, image_y), scale)
+            && handle != SelectionHandle::Move
+        {
+            let original = {
+                let slot = self.layers.borrow();
+                slot.as_ref()
+                    .and_then(|s| s.layers.get(s.active_index))
+                    .and_then(|l| l.objects.get(idx))
+                    .cloned()
+            };
+            if let Some(original) = original {
+                *self.object_resize_orig.borrow_mut() =
+                    Some((idx, original, handle, (image_x, image_y)));
+                self.obj().set_cursor_from_name(Some(handle.cursor_name()));
+                return true;
+            }
+        }
+        false
+    }
+
+    fn try_begin_active_object_interaction(&self, image_x: f64, image_y: f64) -> bool {
+        if self.active_object.get().is_none() || !self.active_layer_editable() {
+            return false;
+        }
+        let scale = self.fit().map(|(s, _, _)| s).unwrap_or(1.0);
+        if self.try_begin_active_object_endpoint(image_x, image_y, scale)
+            || self.try_begin_active_object_resize(image_x, image_y, scale)
+        {
+            return true;
+        }
+        if let Some(idx) = self.active_object.get()
+            && self.active_object_contains((image_x, image_y))
+        {
+            self.object_drag_orig.set(Some((idx, (0.0, 0.0))));
+            self.obj().set_cursor_from_name(Some("grabbing"));
+            self.obj().queue_draw();
+            return true;
+        }
+        self.set_active_object(None);
+        false
+    }
+
+    fn set_active_object_endpoint(
+        &self,
+        idx: usize,
+        original: &DrawObject,
+        which: ObjectEndpointHandle,
+        canvas_pos: (f64, f64),
+        shift: bool,
+    ) -> bool {
+        if self.obj().refuses_while_preview_armed() {
+            return false;
+        }
+        let (layer_index, dirty) = {
+            let mut slot = self.layers.borrow_mut();
+            let Some(stack) = slot.as_mut() else {
+                return false;
+            };
+            let layer_index = stack.active_index;
+            let Some(layer) = stack.layers.get_mut(layer_index) else {
+                return false;
+            };
+            if layer.locked {
+                return false;
+            }
+            let Some(current) = layer.objects.get_mut(idx) else {
+                return false;
+            };
+            let mut target = (
+                canvas_pos.0 - layer.offset_x as f64,
+                canvas_pos.1 - layer.offset_y as f64,
+            );
+            if shift
+                && let Some((orig_start, orig_end)) = original.line_endpoints()
+            {
+                let anchor = match which {
+                    ObjectEndpointHandle::Start => orig_end,
+                    ObjectEndpointHandle::End => orig_start,
+                };
+                target = DrawObject::snap_endpoint_angle(anchor, target);
+            }
+            let mut updated = original.clone();
+            if !updated.set_line_endpoint(which, target) {
+                return false;
+            }
+            let dirty = union_rect(current.bounds(), updated.bounds());
+            *current = updated;
+            (layer_index, dirty)
+        };
+        self.rebake_layer_dirty(layer_index, Some(dirty))
     }
 
     /// The selected object's bounds in CANVAS coordinates, for the affordance.
@@ -6629,11 +6995,19 @@ impl imp::LpDrawCanvas {
         // on one of these 8 positions starts an object resize (see the Select branch
         // of `handle_drag_begin`). Drawing a handle that no gesture answered was the
         // old behaviour, and it was worse than drawing nothing at all.
-        if self.tool.get() == DrawTool::Select
-            && let Some((x0, y0, x1, y1)) = self.active_object_bounds()
-        {
-            draw_selection(cr, &(x0, y0), &(x1, y1), scale);
-            draw_selection_handles(cr, (x0, y0, x1, y1), scale);
+        if tool_supports_object_overlay(self.tool.get()) {
+            if let Some(((x0, y0), (x1, y1))) = self.active_object_endpoints() {
+                draw_endpoint_handles(
+                    cr,
+                    (x0, y0),
+                    (x1, y1),
+                    scale,
+                    self.active_object_is_arrow(),
+                );
+            } else if let Some((x0, y0, x1, y1)) = self.active_object_bounds() {
+                draw_selection(cr, &(x0, y0), &(x1, y1), scale);
+                draw_selection_handles(cr, (x0, y0, x1, y1), scale);
+            }
         }
 
         if let Some(at) = self.active_text.borrow().as_ref() {
@@ -6771,6 +7145,7 @@ impl imp::LpDrawCanvas {
         self.pending_move.set(None);
         self.layer_move_orig.set(None);
         *self.layer_resize_orig.borrow_mut() = None;
+        *self.object_endpoint_orig.borrow_mut() = None;
         self.smart_guides.set((None, None));
         self.is_panning.set(false);
         self.compare_dragging.set(false);
@@ -6883,6 +7258,28 @@ impl imp::LpDrawCanvas {
             self.smart_guides.set((None, None));
             self.invalidate_display_all();
             self.obj().set_cursor_from_name(Some(tool_cursor(self.tool.get())));
+            self.suppress_click.set(false);
+            self.obj().queue_draw();
+            return;
+        }
+        if let Some((idx, original, _which, _start_img)) =
+            self.object_endpoint_orig.borrow_mut().take()
+        {
+            let dirty = {
+                let mut slot = self.layers.borrow_mut();
+                slot.as_mut().and_then(|s| {
+                    let layer_index = s.active_index;
+                    let layer = s.layers.get_mut(layer_index)?;
+                    let current = layer.objects.get_mut(idx)?;
+                    let dirty = union_rect(current.bounds(), original.bounds());
+                    *current = original;
+                    Some((layer_index, dirty))
+                })
+            };
+            if let Some((layer_index, dirty)) = dirty {
+                let _ = self.rebake_layer_dirty(layer_index, Some(dirty));
+            }
+            self.restore_cursor();
             self.suppress_click.set(false);
             self.obj().queue_draw();
             return;
@@ -7717,24 +8114,10 @@ impl imp::LpDrawCanvas {
             // the layer offset), which is the same space the pointer is in, so no
             // conversion is needed here. The already-picked object is reused: the user
             // must not have to click the body again before a handle becomes live.
-            if let Some(bounds) = self.active_object_bounds()
-                && let Some(idx) = self.active_object.get()
-                && let Some(handle) = hit_test_selection_handle(bounds, (image_x, image_y), scale)
-                && handle != SelectionHandle::Move
+            if self.try_begin_active_object_endpoint(image_x, image_y, scale)
+                || self.try_begin_active_object_resize(image_x, image_y, scale)
             {
-                let original = {
-                    let slot = self.layers.borrow();
-                    slot.as_ref()
-                        .and_then(|s| s.layers.get(s.active_index))
-                        .and_then(|l| l.objects.get(idx))
-                        .cloned()
-                };
-                if let Some(original) = original {
-                    *self.object_resize_orig.borrow_mut() =
-                        Some((idx, original, handle, (image_x, image_y)));
-                    self.obj().set_cursor_from_name(Some(handle.cursor_name()));
-                    return;
-                }
+                return;
             }
 
             // Objects come AFTER both handle blocks on purpose: a visible affordance
@@ -7829,6 +8212,27 @@ impl imp::LpDrawCanvas {
                     return;
                 }
             }
+
+            let scale = self.fit().map(|(s, _, _)| s).unwrap_or(1.0);
+            if self.try_begin_active_object_endpoint(image_x, image_y, scale)
+                || self.try_begin_active_object_resize(image_x, image_y, scale)
+            {
+                return;
+            }
+            if let Some((hit_layer, obj_idx)) = self.hit_test_object_for_move((image_x, image_y)) {
+                let current_active = self.layers.borrow().as_ref().map(|s| s.active_index);
+                if current_active != Some(hit_layer) {
+                    self.obj().select_layer(hit_layer);
+                }
+                if self.layers.borrow().as_ref().map(|s| s.active_index) == Some(hit_layer) {
+                    self.set_active_object(Some(obj_idx));
+                    self.object_drag_orig.set(Some((obj_idx, (0.0, 0.0))));
+                    self.obj().set_cursor_from_name(Some("grabbing"));
+                    self.obj().queue_draw();
+                    return;
+                }
+            }
+            self.set_active_object(None);
 
             // Free-transform 8-handle resize if transform box is shown
             if let Some(rect) = self.active_layer_transform_box_rect()
@@ -8017,6 +8421,17 @@ impl imp::LpDrawCanvas {
                 if tool != DrawTool::Select && !self.active_layer_editable() {
                     return;
                 }
+                if matches!(
+                    tool,
+                    DrawTool::Line
+                        | DrawTool::Arrow
+                        | DrawTool::Rectangle
+                        | DrawTool::RoundedRectangle
+                        | DrawTool::Ellipse
+                ) && self.try_begin_active_object_interaction(image_x, image_y)
+                {
+                    return;
+                }
                 self.preview.replace(Some(Preview {
                     tool,
                     start_widget: (x, y),
@@ -8056,6 +8471,22 @@ impl imp::LpDrawCanvas {
             let new_pan =
                 self.clamp_pan((start.0 + offset_x, start.1 + offset_y), self.zoom.get());
             self.pan.set(new_pan);
+            self.obj().queue_draw();
+            return;
+        }
+        if let Some((idx, original, which, start_img)) =
+            self.object_endpoint_orig.borrow().clone()
+        {
+            let scale = self.fit().map(|(s, _, _)| s).unwrap_or(1.0).max(1e-6);
+            let target = (
+                start_img.0 + offset_x / scale,
+                start_img.1 + offset_y / scale,
+            );
+            self.active_object.set(Some(idx));
+            if !self.set_active_object_endpoint(idx, &original, which, target, shift) {
+                *self.object_endpoint_orig.borrow_mut() = None;
+                return;
+            }
             self.obj().queue_draw();
             return;
         }
@@ -8465,11 +8896,57 @@ impl imp::LpDrawCanvas {
             self.obj().queue_draw();
             return;
         }
+        if let Some((idx, original, _which, _start_img)) =
+            self.object_endpoint_orig.borrow_mut().take()
+        {
+            self.restore_cursor();
+            self.suppress_click.set(true);
+            let entry = {
+                let slot = self.layers.borrow();
+                let Some(stack) = slot.as_ref() else {
+                    return;
+                };
+                let Some(layer) = stack.layers.get(stack.active_index) else {
+                    return;
+                };
+                let Some(current) = layer.objects.get(idx) else {
+                    return;
+                };
+                if current.line_endpoints() == original.line_endpoints() {
+                    None
+                } else {
+                    let mut before = layer.objects.clone();
+                    if let Some(slot_obj) = before.get_mut(idx) {
+                        *slot_obj = original;
+                    }
+                    Some((
+                        stack.active_index,
+                        before,
+                        layer.objects.clone(),
+                        layer.base.clone(),
+                    ))
+                }
+            };
+            if let Some((layer_index, before, after, base_after)) = entry {
+                self.history.borrow_mut().push_action(
+                    UndoAction::UndoObjects {
+                        layer_index,
+                        before,
+                        after,
+                        base_change: BaseChange(base_after),
+                    },
+                    None,
+                );
+                self.mark_changed();
+            }
+            self.obj().queue_draw();
+            return;
+        }
         // Object RESIZE end. Checked before the translate branch: the two cells are
         // mutually exclusive, and a resize must not fall into the translate handler.
         if let Some((idx, original, _handle, _start_img)) = self.object_resize_orig.borrow_mut().take()
         {
-            self.obj().set_cursor_from_name(Some(tool_cursor(DrawTool::Select)));
+            self.restore_cursor();
             self.suppress_click.set(true);
             // ONE undo entry for the whole drag. The "before" list is the current list
             // with the ONE resized object restored to its press-time clone — the same
@@ -8521,7 +8998,7 @@ impl imp::LpDrawCanvas {
             return;
         }
         if let Some((obj_idx, applied)) = self.object_drag_orig.take() {
-            self.obj().set_cursor_from_name(Some(tool_cursor(DrawTool::Select)));
+            self.restore_cursor();
             self.suppress_click.set(true);
             // ONE undo entry for the whole drag, computed against the position the
             // object started at. Pushing per tick would evict real history.
@@ -8598,6 +9075,10 @@ impl imp::LpDrawCanvas {
             if let Some((layer_idx, pre_stack, orig_rect, _, orig_surf)) =
                 self.layer_resize_orig.borrow_mut().take()
             {
+                let flattened_count = pre_stack
+                    .layers
+                    .get(layer_idx)
+                    .map_or(0, |l| l.objects.len());
                 let mut resized_final = false;
                 let mut tw = orig_surf.width();
                 let mut th = orig_surf.height();
@@ -8624,6 +9105,9 @@ impl imp::LpDrawCanvas {
                     self.history
                         .borrow_mut()
                         .push_action(UndoAction::UndoLayerStack(pre_stack), None);
+                    if flattened_count > 0 {
+                        self.reset_transient_object_state(flattened_count);
+                    }
                     self.invalidate_display_all();
                     self.mark_changed();
                     self.obj().emit_by_name::<()>("layers-changed", &[]);
@@ -8801,9 +9285,15 @@ impl imp::LpDrawCanvas {
                 return;
             }
 
-            if (end.0 - preview.start_image.0).abs() > 0.5
-                || (end.1 - preview.start_image.1).abs() > 0.5
-            {
+            let is_shape_tool = matches!(
+                preview.tool,
+                DrawTool::Line
+                    | DrawTool::Arrow
+                    | DrawTool::Rectangle
+                    | DrawTool::RoundedRectangle
+                    | DrawTool::Ellipse
+            );
+            if (end.0 - preview.start_image.0).hypot(end.1 - preview.start_image.1) >= 2.0 {
                 let dirty = shape_dirty(
                     preview.tool,
                     self.line_width.get(),
@@ -8816,6 +9306,7 @@ impl imp::LpDrawCanvas {
                 if let Some((index, before)) =
                     self.commit_shape(preview.tool, preview.start_image, end)
                 {
+                    let new_idx = before.len();
                     let (after, base_after) = {
                         let slot = self.layers.borrow();
                         slot.as_ref()
@@ -8832,10 +9323,17 @@ impl imp::LpDrawCanvas {
                         },
                         None,
                     );
+                    self.set_active_object(Some(new_idx));
                     self.invalidate_display_dirty(dirty);
                     self.suppress_click.set(true);
                     self.mark_changed();
                 }
+            } else if is_shape_tool {
+                let next = self
+                    .hit_test_active_object(preview.start_image)
+                    .map(|(idx, _)| idx);
+                self.set_active_object(next);
+                self.suppress_click.set(true);
             }
 
             self.obj().queue_draw();

@@ -449,6 +449,8 @@ mod imp {
         #[template_child]
         draw_crop: TemplateChild<gtk::Button>,
         #[template_child]
+        object_actions_box: TemplateChild<gtk::Box>,
+        #[template_child]
         pub(super) object_front_btn: TemplateChild<gtk::Button>,
         #[template_child]
         pub(super) object_raise_btn: TemplateChild<gtk::Button>,
@@ -458,6 +460,8 @@ mod imp {
         pub(super) object_back_btn: TemplateChild<gtk::Button>,
         #[template_child]
         pub(super) object_duplicate_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub(super) object_delete_btn: TemplateChild<gtk::Button>,
         #[template_child]
         draw_rotate_ccw: TemplateChild<gtk::Button>,
         #[template_child]
@@ -933,13 +937,17 @@ mod imp {
                     if focus_is_text_input(window) {
                         return glib::Propagation::Proceed;
                     }
-                    if !imp.filter_busy.get()
-                        && !imp.is_saving.get()
-                        && imp.draw_canvas.has_selection()
-                    {
-                        imp.draw_canvas.clear_selection();
-                        imp.update_draw_buttons();
-                        return glib::Propagation::Stop;
+                    if !imp.filter_busy.get() && !imp.is_saving.get() {
+                        if imp.draw_canvas.has_active_object() {
+                            imp.draw_canvas.clear_active_object();
+                            imp.update_draw_buttons();
+                            return glib::Propagation::Stop;
+                        }
+                        if imp.draw_canvas.has_selection() {
+                            imp.draw_canvas.clear_selection();
+                            imp.update_draw_buttons();
+                            return glib::Propagation::Stop;
+                        }
                     }
                     if !imp.cancel_in_flight.get() {
                         imp.cancel();
@@ -2162,6 +2170,10 @@ mod imp {
                     &self.object_duplicate_btn,
                     LpDrawCanvas::duplicate_active_object as fn(&LpDrawCanvas) -> bool,
                 ),
+                (
+                    &self.object_delete_btn,
+                    LpDrawCanvas::delete_selected_object as fn(&LpDrawCanvas) -> bool,
+                ),
             ] {
                 btn.connect_clicked(glib::clone!(
                     #[weak(rename_to = obj)]
@@ -2711,6 +2723,7 @@ mod imp {
                 move |_| {
                     let imp = obj.imp();
                     imp.draw_canvas.clear_selection();
+                    imp.draw_canvas.clear_active_object();
                     imp.update_draw_buttons();
                 }
             ));
@@ -3351,7 +3364,10 @@ mod imp {
                     DrawTool::Rectangle | DrawTool::RoundedRectangle | DrawTool::Ellipse
                 ));
             }
-            if let Some((lx, ly, lw, lh)) = self.draw_canvas.active_layer_bounds() {
+            if let Some((ox, oy, ow, oh)) = self.draw_canvas.active_object_bounds_i32() {
+                self.move_layer_pos_label
+                    .set_label(&format!("{}  X {ox}  Y {oy}  {ow}×{oh}", gettext("Obj")));
+            } else if let Some((lx, ly, lw, lh)) = self.draw_canvas.active_layer_bounds() {
                 self.move_layer_pos_label
                     .set_label(&format!("X {lx}  Y {ly}  {lw}×{lh}"));
             } else {
@@ -3374,7 +3390,7 @@ mod imp {
                 btn.set_sensitive(has_image && !busy);
             }
             self.select_none_btn
-                .set_sensitive(has_image && !busy && has_selection);
+                .set_sensitive(has_image && !busy && (has_selection || has_active_object));
             if let Some(panels) = self.studio_panels.borrow().as_ref() {
                 panels.set_sensitive_busy(has_image, busy);
             }
@@ -3392,6 +3408,8 @@ mod imp {
             self.draw_clear.set_sensitive(has_image && !busy);
             self.draw_crop
                 .set_sensitive(has_image && !busy && has_selection);
+            self.object_actions_box
+                .set_visible(has_active_object || tool == DrawTool::Select);
             let can_act_on_object = has_image && !busy && has_active_object;
             for btn in [
                 &self.object_front_btn,
@@ -3399,6 +3417,7 @@ mod imp {
                 &self.object_lower_btn,
                 &self.object_back_btn,
                 &self.object_duplicate_btn,
+                &self.object_delete_btn,
             ] {
                 btn.set_sensitive(can_act_on_object);
             }
@@ -3418,13 +3437,14 @@ mod imp {
             self.recent_color_1.set_sensitive(has_image && !busy);
             self.recent_color_2.set_sensitive(has_image && !busy);
             self.recent_color_3.set_sensitive(has_image && !busy);
-            let uses_width = !busy && has_image && tool_uses_line_width(tool);
+            let uses_width =
+                !busy && has_image && (tool_uses_line_width(tool) || has_active_object);
             self.draw_width.set_sensitive(uses_width);
             self.draw_width_scale.set_sensitive(uses_width);
             let fillable = matches!(
                 tool,
                 DrawTool::Rectangle | DrawTool::RoundedRectangle | DrawTool::Ellipse
-            );
+            ) || self.draw_canvas.active_object_is_fillable();
             self.options_stroke_box.set_visible(
                 uses_width || fillable || matches!(tool, DrawTool::Bucket | DrawTool::Text),
             );

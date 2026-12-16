@@ -766,6 +766,7 @@ fn live_draw_canvas_text_apply_and_all_tools_no_crash() {
     run_transforms_merge_flatten_undo_hygiene_and_delete_layer_check();
     run_callout_reedit_and_stroke_callout_restyle_check();
     run_object_duplicate_nudge_clipboard_and_edit_window_controls_check();
+    run_hand_pan_regression_tests();
 }
 
 #[test]
@@ -4206,11 +4207,59 @@ fn run_live_move_hand_and_transform_tests() {
     assert_eq!(canvas.imp().pan.get(), (0.0, 0.0));
     assert!(!canvas.auto_select_layer());
 
-    // 1. Hand pan stays centered at (0, 0) when image fits viewport
+    // 1. Hand pan moves freely at Fit zoom (zoom == 1.0) without moving layer offsets,
+    //    clamps extreme drags so a safety strip remains visible, and zoom_reset() re-centers.
     canvas.set_tool(DrawTool::Hand);
+    assert_eq!(canvas.zoom_level(), 1.0);
     canvas.imp().handle_drag_begin(200.0, 200.0);
     canvas.imp().handle_drag_update(120.0, 80.0, false);
     canvas.imp().handle_drag_end(120.0, 80.0, false);
+    assert_eq!(canvas.imp().pan.get(), (120.0, 80.0));
+    assert_eq!(canvas.active_layer_bounds(), Some((0, 0, 120, 80)));
+    assert!(!canvas.auto_select_layer());
+    release_gesture(&canvas);
+
+    let assert_safety_strip_visible = |canvas: &LpDrawCanvas, label: &str| {
+        let (scale, ox, oy) = canvas.imp().fit().expect("canvas must be fitted");
+        let (vw, vh) = (canvas.width() as f64, canvas.height() as f64);
+        let disp_w = 120.0 * scale;
+        let disp_h = 80.0 * scale;
+        let keep_x = (disp_w * 0.25).clamp(1.0, 96.0).min(vw * 0.25);
+        let keep_y = (disp_h * 0.25).clamp(1.0, 96.0).min(vh * 0.25);
+        let vis_w = (ox + disp_w).min(vw) - ox.max(0.0);
+        let vis_h = (oy + disp_h).min(vh) - oy.max(0.0);
+        assert!(
+            vis_w >= keep_x - 0.5 && vis_h >= keep_y - 0.5 && vis_w >= 1.0 && vis_h >= 1.0,
+            "{label}: image must keep safety strip in viewport (vis=({vis_w}, {vis_h}), keep=({keep_x}, {keep_y}))"
+        );
+    };
+
+    canvas.imp().handle_drag_begin(200.0, 200.0);
+    canvas.imp().handle_drag_update(10_000.0, 10_000.0, false);
+    canvas.imp().handle_drag_end(10_000.0, 10_000.0, false);
+    let clamped_pos = canvas.imp().pan.get();
+    assert!(
+        clamped_pos.0 < 10_000.0 && clamped_pos.1 < 10_000.0,
+        "extreme positive drag must be clamped, got {clamped_pos:?}"
+    );
+    assert_safety_strip_visible(&canvas, "extreme positive Fit pan");
+    assert_eq!(canvas.active_layer_bounds(), Some((0, 0, 120, 80)));
+    release_gesture(&canvas);
+
+    canvas.imp().handle_drag_begin(200.0, 200.0);
+    canvas.imp().handle_drag_update(-10_000.0, -10_000.0, false);
+    canvas.imp().handle_drag_end(-10_000.0, -10_000.0, false);
+    let clamped_neg = canvas.imp().pan.get();
+    assert!(
+        clamped_neg.0 > -10_000.0 && clamped_neg.1 > -10_000.0,
+        "extreme negative drag must be clamped, got {clamped_neg:?}"
+    );
+    assert_safety_strip_visible(&canvas, "extreme negative Fit pan");
+    assert_eq!(canvas.active_layer_bounds(), Some((0, 0, 120, 80)));
+    release_gesture(&canvas);
+
+    canvas.zoom_reset();
+    assert_eq!(canvas.zoom_level(), 1.0);
     assert_eq!(canvas.imp().pan.get(), (0.0, 0.0));
     assert!(!canvas.auto_select_layer());
 
@@ -8023,4 +8072,163 @@ fn run_object_duplicate_nudge_clipboard_and_edit_window_controls_check() {
     if let Some(ref display) = registered_display {
         gtk::style_context_remove_provider_for_display(display, &provider);
     }
+}
+
+/// **Hand Pan regression suite:**
+/// - Space+Drag survives mid-drag Space release / X11 autorepeat at Fit zoom and zoomed-in
+///   without triggering the underlying Brush/Rectangle tool or moving layer offsets.
+/// - Hand pan at Fit and zoomed-in preserves layer offsets and pushes no undo entries,
+///   while Move tool moves the active layer without panning.
+/// - `zoom_actual_pixels_factor(2.0)` produces strictly 2x the zoom/scale of
+///   `zoom_actual_pixels()` on an unclamped hi-res surface, and `zoom_reset()` returns
+///   `zoom == 1.0` and `pan == (0.0, 0.0)`.
+fn run_hand_pan_regression_tests() {
+    let window = gtk::Window::new();
+    window.set_default_size(640, 480);
+    let canvas = glib::Object::new::<LpDrawCanvas>();
+    window.set_child(Some(&canvas));
+
+    assert!(canvas.load_surface(make_surface(120, 80, |_, _| [60, 100, 140, 255])));
+    window.present();
+    flush_gtk_events();
+    canvas.allocate(640, 480, -1, None);
+    flush_gtk_events();
+
+    // 1. Space+Drag survives mid-drag Space release at Fit zoom (Brush).
+    canvas.set_tool(DrawTool::Brush);
+    assert_eq!(canvas.zoom_level(), 1.0);
+    assert_eq!(canvas.imp().pan.get(), (0.0, 0.0));
+    canvas.set_space_pan(true);
+    canvas.imp().handle_drag_begin(200.0, 200.0);
+    assert!(canvas.imp().is_panning.get());
+    canvas.set_space_pan(false);
+    assert!(
+        canvas.imp().is_panning.get(),
+        "mid-drag Space release at Fit zoom must not abort active pan"
+    );
+    canvas.imp().handle_drag_update(80.0, 50.0, false);
+    canvas.imp().handle_drag_end(80.0, 50.0, false);
+    assert_eq!(canvas.imp().pan.get(), (80.0, 50.0));
+    assert!(!canvas.imp().is_panning.get());
+    assert_eq!(
+        layer_object_count(&canvas),
+        0,
+        "Space+Drag with Brush must not commit a stroke object"
+    );
+    assert_eq!(canvas.active_layer_bounds(), Some((0, 0, 120, 80)));
+    assert_eq!(undo_depth(&canvas), 0);
+    release_gesture(&canvas);
+
+    canvas.zoom_reset();
+    assert_eq!(canvas.zoom_level(), 1.0);
+    assert_eq!(canvas.imp().pan.get(), (0.0, 0.0));
+
+    // 2. Space+Drag survives X11 Space autorepeat bounce when zoomed in (Rectangle).
+    canvas.set_zoom(2.5);
+    canvas.set_tool(DrawTool::Rectangle);
+    canvas.set_space_pan(true);
+    canvas.imp().handle_drag_begin(200.0, 200.0);
+    assert!(canvas.imp().is_panning.get());
+    canvas.set_space_pan(false);
+    canvas.set_space_pan(true);
+    canvas.set_space_pan(false);
+    assert!(
+        canvas.imp().is_panning.get(),
+        "X11 Space autorepeat bounce mid-drag must not abort active pan"
+    );
+    canvas.imp().handle_drag_update(80.0, 50.0, false);
+    canvas.imp().handle_drag_end(80.0, 50.0, false);
+    assert_eq!(canvas.imp().pan.get(), (80.0, 50.0));
+    assert!(!canvas.imp().is_panning.get());
+    assert_eq!(
+        layer_object_count(&canvas),
+        0,
+        "Space+Drag with Rectangle must not commit a shape object"
+    );
+    assert_eq!(canvas.active_layer_bounds(), Some((0, 0, 120, 80)));
+    assert_eq!(undo_depth(&canvas), 0);
+    release_gesture(&canvas);
+
+    canvas.zoom_reset();
+    assert_eq!(canvas.imp().pan.get(), (0.0, 0.0));
+
+    // 3. Hand pan at Fit and zoomed-in preserves layer offsets and pushes no undo entries,
+    //    while Move tool still moves the active layer without panning.
+    let patch = make_surface(40, 30, |_, _| [240, 60, 40, 255]);
+    assert!(canvas.paste_surface_as_layer(patch, Some("Float".into()), 10, 10));
+    let bounds_before = canvas.active_layer_bounds();
+    assert_eq!(bounds_before, Some((10, 10, 40, 30)));
+    let undo_before = undo_depth(&canvas);
+
+    canvas.set_tool(DrawTool::Hand);
+    canvas.imp().handle_drag_begin(200.0, 200.0);
+    canvas.imp().handle_drag_update(90.0, 60.0, false);
+    canvas.imp().handle_drag_end(90.0, 60.0, false);
+    assert_eq!(canvas.imp().pan.get(), (90.0, 60.0));
+    assert_eq!(canvas.active_layer_bounds(), bounds_before);
+    assert_eq!(undo_depth(&canvas), undo_before);
+    release_gesture(&canvas);
+
+    canvas.set_zoom(2.5);
+    let pan_before_zoomed_drag = canvas.imp().pan.get();
+    canvas.imp().handle_drag_begin(200.0, 200.0);
+    canvas.imp().handle_drag_update(-70.0, -40.0, false);
+    canvas.imp().handle_drag_end(-70.0, -40.0, false);
+    assert_ne!(canvas.imp().pan.get(), pan_before_zoomed_drag);
+    assert_eq!(canvas.active_layer_bounds(), bounds_before);
+    assert_eq!(undo_depth(&canvas), undo_before);
+    release_gesture(&canvas);
+
+    canvas.zoom_reset();
+    assert_eq!(canvas.imp().pan.get(), (0.0, 0.0));
+    canvas.set_tool(DrawTool::Move);
+    let (scale, ox, oy) = canvas.imp().fit().expect("canvas must be fitted");
+    let sx = ox + 30.0 * scale;
+    let sy = oy + 25.0 * scale;
+    canvas.imp().handle_drag_begin(sx, sy);
+    canvas
+        .imp()
+        .handle_drag_update(20.0 * scale, 15.0 * scale, false);
+    canvas
+        .imp()
+        .handle_drag_end(20.0 * scale, 15.0 * scale, false);
+    assert_eq!(canvas.imp().pan.get(), (0.0, 0.0));
+    assert_eq!(canvas.active_layer_bounds(), Some((30, 25, 40, 30)));
+    assert_eq!(undo_depth(&canvas), undo_before + 1);
+    release_gesture(&canvas);
+
+    // 4. 100% vs 200% actual-pixels preset ratio on a hi-res surface (neither clamped).
+    assert!(canvas.load_surface(make_surface(1920, 1280, |_, _| [80, 120, 160, 255])));
+    flush_gtk_events();
+    canvas.allocate(640, 480, -1, None);
+    flush_gtk_events();
+
+    canvas.zoom_actual_pixels();
+    let z100 = canvas.zoom_level();
+    let s100 = canvas.imp().fit().expect("canvas must be fitted").0;
+    assert!((s100 - 1.0).abs() < 1e-6, "100% preset scale must be 1.0, got {s100}");
+
+    canvas.zoom_actual_pixels_factor(2.0);
+    let z200 = canvas.zoom_level();
+    let s200 = canvas.imp().fit().expect("canvas must be fitted").0;
+    assert!((s200 - 2.0).abs() < 1e-6, "200% preset scale must be 2.0, got {s200}");
+    assert!(
+        (z200 / z100 - 2.0).abs() < 1e-6,
+        "200% preset zoom must be strictly 2x 100% zoom (z100={z100}, z200={z200})"
+    );
+
+    canvas.set_tool(DrawTool::Hand);
+    canvas.imp().handle_drag_begin(200.0, 200.0);
+    canvas.imp().handle_drag_update(100.0, 50.0, false);
+    canvas.imp().handle_drag_end(100.0, 50.0, false);
+    assert_ne!(canvas.imp().pan.get(), (0.0, 0.0));
+    release_gesture(&canvas);
+
+    canvas.zoom_reset();
+    assert!((canvas.zoom_level() - 1.0).abs() < 1e-9);
+    assert_eq!(canvas.imp().pan.get(), (0.0, 0.0));
+
+    window.close();
+    window.destroy();
+    flush_gtk_events();
 }

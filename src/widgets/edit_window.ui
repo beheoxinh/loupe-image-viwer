@@ -761,7 +761,7 @@
                                 </child>
                                 <child>
                                   <object class="GtkLabel">
-                                    <property name="label" translatable="yes">Drag zoomed canvas • Tip: hold Space from any tool to pan</property>
+                                    <property name="label" translatable="yes">Drag canvas to pan • Tip: hold Space or middle-drag from any tool</property>
                                     <style>
                                       <class name="bar-label" />
                                       <class name="dimmed" />

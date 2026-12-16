@@ -473,6 +473,9 @@ mod imp {
                         .contains(gdk::ModifierType::ALT_MASK);
                     canvas.imp().drag_alt_pressed.set(alt);
                     canvas.imp().handle_drag_begin(x, y);
+                    if canvas.imp().is_panning.get() {
+                        gesture.set_state(gtk::EventSequenceState::Claimed);
+                    }
                 }
             ));
             drag.connect_drag_update(glib::clone!(
@@ -507,10 +510,15 @@ mod imp {
             middle_drag.connect_drag_begin(glib::clone!(
                 #[weak(rename_to = canvas)]
                 obj,
-                move |_, _, _| {
+                move |gesture, _, _| {
                     let imp = canvas.imp();
+                    if imp.image_size().is_none() {
+                        return;
+                    }
                     imp.middle_pan_drag_start.set(imp.pan.get());
                     imp.is_middle_panning.set(true);
+                    gesture.set_state(gtk::EventSequenceState::Claimed);
+                    canvas.set_cursor_from_name(Some("grabbing"));
                 }
             ));
             middle_drag.connect_drag_update(glib::clone!(
@@ -530,12 +538,22 @@ mod imp {
             middle_drag.connect_drag_end(glib::clone!(
                 #[weak(rename_to = canvas)]
                 obj,
-                move |_, _, _| canvas.imp().is_middle_panning.set(false)
+                move |_, _, _| {
+                    let imp = canvas.imp();
+                    if imp.is_middle_panning.take() {
+                        imp.restore_cursor();
+                    }
+                }
             ));
             middle_drag.connect_cancel(glib::clone!(
                 #[weak(rename_to = canvas)]
                 obj,
-                move |_, _| canvas.imp().is_middle_panning.set(false)
+                move |_, _| {
+                    let imp = canvas.imp();
+                    if imp.is_middle_panning.take() {
+                        imp.restore_cursor();
+                    }
+                }
             ));
             obj.add_controller(middle_drag);
 
@@ -648,6 +666,30 @@ mod imp {
                             if imp.active_text.borrow().is_none()
                                 && imp.active_callout.borrow().is_none() =>
                         {
+                            if imp.tool.get() == DrawTool::Hand {
+                                let step = if state.contains(gdk::ModifierType::SHIFT_MASK) {
+                                    128.0
+                                } else {
+                                    32.0
+                                };
+                                // Match scroll-pan direction: Right/Down pans viewport right/down
+                                // by shifting canvas offset left/up.
+                                let (dx, dy) = match keyval {
+                                    gdk::Key::Left => (step, 0.0),
+                                    gdk::Key::Right => (-step, 0.0),
+                                    gdk::Key::Up => (0.0, step),
+                                    gdk::Key::Down => (0.0, -step),
+                                    _ => (0.0, 0.0),
+                                };
+                                let cur = imp.pan.get();
+                                let new_pan =
+                                    imp.clamp_pan((cur.0 + dx, cur.1 + dy), imp.zoom.get());
+                                if new_pan != cur {
+                                    imp.pan.set(new_pan);
+                                    canvas.queue_draw();
+                                }
+                                return glib::Propagation::Stop;
+                            }
                             let step = if state.contains(gdk::ModifierType::SHIFT_MASK) {
                                 10
                             } else {
@@ -1040,7 +1082,7 @@ mod imp {
 
         fn realize(&self) {
             self.parent_realize();
-            self.obj().set_cursor_from_name(Some("crosshair"));
+            self.restore_cursor();
         }
     }
 
@@ -2417,14 +2459,9 @@ impl LpDrawCanvas {
             return;
         }
         imp.space_pan_active.set(active);
-        if active {
-            self.set_cursor_from_name(Some("grab"));
-        } else {
-            if imp.is_panning.get() && imp.tool.get() != DrawTool::Hand {
-                imp.is_panning.set(false);
-            }
-            self.set_cursor_from_name(Some(tool_cursor(imp.tool.get())));
-        }
+        // Never abort an in-progress pan drag here (handles X11 Space autorepeat
+        // and releasing Space slightly before the pointer button).
+        imp.restore_cursor();
     }
 
     pub fn set_auto_select_layer(&self, enabled: bool) {
@@ -3792,6 +3829,13 @@ impl LpDrawCanvas {
     }
 
     pub fn zoom_actual_pixels(&self) {
+        self.zoom_actual_pixels_factor(1.0);
+    }
+
+    pub fn zoom_actual_pixels_factor(&self, factor: f64) {
+        if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
         let imp = self.imp();
         let Some((image_width, image_height)) = imp.image_size() else {
             return;
@@ -3802,7 +3846,7 @@ impl LpDrawCanvas {
             return;
         }
         let base_scale = (widget_width / image_width).min(widget_height / image_height);
-        self.set_zoom(1.0 / base_scale);
+        self.set_zoom(factor / base_scale);
     }
 
     pub fn undo(&self) {
@@ -6854,7 +6898,11 @@ impl imp::LpDrawCanvas {
         }
 
         self.pending_move.set(None);
-        self.is_panning.set(false);
+        if self.is_panning.take() {
+            self.restore_cursor();
+            self.suppress_click.set(false);
+            return;
+        }
         self.suppress_click.set(false);
 
         let float = self.floating_selection.borrow_mut().take();
@@ -7118,16 +7166,10 @@ impl imp::LpDrawCanvas {
         let disp_w = image_width * scale;
         let disp_h = image_height * scale;
 
-        let max_pan_x = if disp_w <= widget_width + 0.5 {
-            0.0
-        } else {
-            (disp_w - widget_width) * 0.5 + 48.0
-        };
-        let max_pan_y = if disp_h <= widget_height + 0.5 {
-            0.0
-        } else {
-            (disp_h - widget_height) * 0.5 + 48.0
-        };
+        let keep_x = (disp_w * 0.25).clamp(1.0, 96.0).min(widget_width * 0.25);
+        let keep_y = (disp_h * 0.25).clamp(1.0, 96.0).min(widget_height * 0.25);
+        let max_pan_x = ((widget_width + disp_w) * 0.5 - keep_x).max(0.0);
+        let max_pan_y = ((widget_height + disp_h) * 0.5 - keep_y).max(0.0);
 
         (
             pan.0.clamp(-max_pan_x, max_pan_x),
@@ -7472,6 +7514,17 @@ impl imp::LpDrawCanvas {
             && image_x <= max_x + pad
             && image_y >= min_y - pad
             && image_y <= max_y + pad
+    }
+
+    pub(super) fn restore_cursor(&self) {
+        let cursor = if self.is_panning.get() || self.is_middle_panning.get() {
+            "grabbing"
+        } else if self.space_pan_active.get() {
+            "grab"
+        } else {
+            tool_cursor(self.tool.get())
+        };
+        self.obj().set_cursor_from_name(Some(cursor));
     }
 
     pub(super) fn handle_drag_begin(&self, x: f64, y: f64) {
@@ -8382,12 +8435,7 @@ impl imp::LpDrawCanvas {
             return;
         }
         if self.is_panning.take() {
-            let cursor = if self.space_pan_active.get() {
-                "grab"
-            } else {
-                tool_cursor(self.tool.get())
-            };
-            self.obj().set_cursor_from_name(Some(cursor));
+            self.restore_cursor();
             self.suppress_click.set(true);
             return;
         }

@@ -668,6 +668,7 @@ mod imp {
         pub(super) save_cancellable: RefCell<Option<gio::Cancellable>>,
         load_cancellable: RefCell<Option<gio::Cancellable>>,
         saving_info_timeout: RefCell<Option<glib::SourceId>>,
+        root_active_handler: RefCell<Option<(glib::WeakRef<gtk::Window>, glib::SignalHandlerId)>>,
     }
 
     #[glib::object_subclass]
@@ -754,6 +755,7 @@ mod imp {
         }
 
         fn dispose(&self) {
+            self.disconnect_root_active_handler();
             self.draw_canvas.set_space_pan(false);
             self.save.popdown();
             self.draw_filters.popdown();
@@ -777,12 +779,29 @@ mod imp {
     impl WidgetImpl for LpEditWindow {
         fn root(&self) {
             self.parent_root();
+            self.disconnect_root_active_handler();
+            if let Some(root) = self.obj().root().and_downcast::<gtk::Window>() {
+                let obj = self.obj();
+                let handler_id = root.connect_is_active_notify(glib::clone!(
+                    #[weak]
+                    obj,
+                    move |win| {
+                        if !win.is_active() {
+                            obj.imp().draw_canvas.set_space_pan(false);
+                        }
+                    }
+                ));
+                self.root_active_handler
+                    .replace(Some((root.downgrade(), handler_id)));
+            }
 
             self.update_save_state(false);
             self.start_drawing();
         }
 
         fn unroot(&self) {
+            self.disconnect_root_active_handler();
+            self.draw_canvas.set_space_pan(false);
             self.parent_unroot();
         }
     }
@@ -2673,7 +2692,7 @@ mod imp {
             self.hand_200_btn.connect_clicked(glib::clone!(
                 #[weak(rename_to = obj)]
                 self.obj(),
-                move |_| obj.imp().draw_canvas.set_zoom(2.0)
+                move |_| obj.imp().draw_canvas.zoom_actual_pixels_factor(2.0)
             ));
 
             // Select options
@@ -3184,11 +3203,34 @@ mod imp {
             bytes
         }
 
+        fn disconnect_root_active_handler(&self) {
+            if let Some((weak, handler_id)) = self.root_active_handler.take()
+                && let Some(win) = weak.upgrade()
+            {
+                win.disconnect(handler_id);
+            }
+        }
+
+        fn focus_draw_canvas_if_idle(&self) {
+            let obj = self.obj();
+            if self.draw_canvas.has_image()
+                && obj.is_mapped()
+                && !has_visible_dialog(&obj)
+                && !focus_is_text_input(&obj)
+            {
+                self.draw_canvas.grab_focus();
+            }
+        }
+
         /// The editor now always opens in drawing mode. Cropping is folded into
         /// the drawing canvas, so there is no mode switch left to drive.
         fn start_drawing(&self) {
             self.draw_toolbar.set_visible(true);
-            self.ensure_draw_loaded();
+            if self.draw_canvas.has_image() {
+                self.focus_draw_canvas_if_idle();
+            } else {
+                self.ensure_draw_loaded();
+            }
         }
 
         fn ensure_draw_loaded(&self) {
@@ -3242,6 +3284,7 @@ mod imp {
                             }
                         }
                         imp.update_draw_buttons();
+                        imp.focus_draw_canvas_if_idle();
                     }
                 }
             ));

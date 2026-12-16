@@ -2255,7 +2255,7 @@ mod imp {
                 if let Some(obj) = weak_obj.upgrade()
                     && let Some(level) = values.get(1).and_then(|v| v.get::<f64>().ok())
                 {
-                    let pct = (level * 100.0).round() as i32;
+                    let pct = (level * 100.0).round().max(1.0) as i32;
                     obj.imp().zoom_fit_btn.set_label(&format!("{pct}%"));
                 }
                 None
@@ -4150,9 +4150,17 @@ glib::wrapper! {
 
 impl LpEditWindow {
     pub fn new(image: LpImage) -> Self {
-        glib::Object::builder()
+        let view_snap = image.view_transform_snapshot();
+        let edit_window: Self = glib::Object::builder()
             .property("original_image", image)
-            .build()
+            .build();
+        if let Some(view_snap) = view_snap {
+            edit_window
+                .imp()
+                .draw_canvas
+                .set_initial_view_transform(view_snap);
+        }
+        edit_window
     }
 
     pub fn copy_to_clipboard(&self) {

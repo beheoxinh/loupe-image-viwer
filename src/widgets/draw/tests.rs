@@ -769,6 +769,7 @@ fn live_draw_canvas_text_apply_and_all_tools_no_crash() {
     run_hand_pan_regression_tests();
     run_arrow_object_select_move_regression_tests();
     run_arrow_object_edit_window_tests();
+    run_view_to_edit_zoom_preserve_regression_tests();
 }
 
 #[test]
@@ -8914,6 +8915,359 @@ fn run_arrow_object_edit_window_tests() {
     live_canvas.undo();
     flush_gtk_events();
     assert_eq!(layer_object_count(&live_canvas), 1);
+
+    gtk_win.close();
+    gtk_win.destroy();
+    flush_gtk_events();
+    if let Some(ref display) = registered_display {
+        gtk::style_context_remove_provider_for_display(display, &provider);
+    }
+}
+
+/// **View-to-Edit zoom & viewport-center preservation regression suite.**
+fn run_view_to_edit_zoom_preserve_regression_tests() {
+    use crate::widgets::image::ViewTransformSnapshot;
+
+    let window = gtk::Window::new();
+    window.set_default_size(1200, 800);
+    let canvas = glib::Object::new::<LpDrawCanvas>();
+    window.set_child(Some(&canvas));
+    window.present();
+    flush_gtk_events();
+
+    let zoom_events: std::rc::Rc<RefCell<Vec<f64>>> = std::rc::Rc::new(RefCell::new(Vec::new()));
+    let zoom_events_c = zoom_events.clone();
+    canvas.connect_local("zoom-changed", false, move |values| {
+        if let Some(z) = values.get(1).and_then(|v| v.get::<f64>().ok()) {
+            zoom_events_c.borrow_mut().push(z);
+        }
+        None
+    });
+
+    // 1. Small image scale preservation (1x display and 2x HiDPI):
+    //    300x200 image on 1200x800 canvas has Fit base_scale = 4.0.
+    //    Edit must preserve logical_scale (1.0 / 0.5), pan = (0, 0), and emit zoom-changed.
+    for (logical_scale, expected_zoom) in [(1.0_f64, 0.25_f64), (0.5_f64, 0.125_f64)] {
+        let fresh_win = gtk::Window::new();
+        fresh_win.set_default_size(1200, 800);
+        let c = glib::Object::new::<LpDrawCanvas>();
+        fresh_win.set_child(Some(&c));
+        fresh_win.present();
+        flush_gtk_events();
+
+        let emitted: std::rc::Rc<RefCell<Vec<f64>>> = std::rc::Rc::new(RefCell::new(Vec::new()));
+        let emitted_c = emitted.clone();
+        c.connect_local("zoom-changed", false, move |values| {
+            if let Some(z) = values.get(1).and_then(|v| v.get::<f64>().ok()) {
+                emitted_c.borrow_mut().push(z);
+            }
+            None
+        });
+
+        c.set_initial_view_transform(ViewTransformSnapshot {
+            logical_scale,
+            center_img: None,
+        });
+        c.allocate(1200, 800, -1, None);
+        assert!(c.load_surface(make_surface(300, 200, |_, _| [100, 140, 180, 255])));
+
+        let scale = c.test_display_scale().expect("display scale must be present");
+        assert!(
+            (scale - logical_scale).abs() < 1e-6,
+            "expected preserved logical_scale {logical_scale} (not Fit 4.0), got {scale}"
+        );
+        assert!(
+            (c.zoom_level() - expected_zoom).abs() < 1e-6,
+            "expected zoom_level {expected_zoom}, got {}",
+            c.zoom_level()
+        );
+        assert_eq!(c.imp().pan.get(), (0.0, 0.0));
+        let last_zoom = *emitted.borrow().last().expect("zoom-changed must fire");
+        assert!(
+            (last_zoom - expected_zoom).abs() < 1e-6,
+            "zoom-changed must receive {expected_zoom}, got {last_zoom}"
+        );
+
+        fresh_win.close();
+        fresh_win.destroy();
+        flush_gtk_events();
+    }
+
+    // 2. Tiny icon on 2x HiDPI (MIN_ZOOM = 0.01):
+    //    32x32 surface on 1200x800 canvas (base_scale = 25.0) with logical_scale = 0.5
+    //    gives target_zoom = 0.02 (must NOT be clamped up to 0.05).
+    zoom_events.borrow_mut().clear();
+    canvas.set_initial_view_transform(ViewTransformSnapshot {
+        logical_scale: 0.5,
+        center_img: None,
+    });
+    canvas.allocate(1200, 800, -1, None);
+    assert!(canvas.load_surface(make_surface(32, 32, |_, _| [200, 80, 40, 255])));
+    let tiny_scale = canvas
+        .test_display_scale()
+        .expect("tiny icon scale must be present");
+    assert!(
+        (tiny_scale - 0.5).abs() < 1e-6,
+        "tiny icon on 2x HiDPI must preserve 0.5 scale (not clamp zoom to 0.05), got {tiny_scale}"
+    );
+    assert!(
+        (canvas.zoom_level() - 0.02).abs() < 1e-6,
+        "expected zoom_level 0.02, got {}",
+        canvas.zoom_level()
+    );
+    assert_eq!(canvas.imp().pan.get(), (0.0, 0.0));
+    let tiny_emitted = *zoom_events.borrow().last().expect("zoom-changed must fire");
+    assert!((tiny_emitted - 0.02).abs() < 1e-6);
+
+    // 3. Order independence:
+    //    (a) set_initial_view_transform -> allocate -> load_surface
+    //    (b) set_initial_view_transform -> load_surface -> allocate
+    {
+        let w1 = gtk::Window::new();
+        w1.set_default_size(1200, 800);
+        let c1 = glib::Object::new::<LpDrawCanvas>();
+        w1.set_child(Some(&c1));
+        w1.present();
+        flush_gtk_events();
+        c1.set_initial_view_transform(ViewTransformSnapshot {
+            logical_scale: 0.5,
+            center_img: None,
+        });
+        c1.allocate(1200, 800, -1, None);
+        assert!(c1.load_surface(make_surface(300, 200, |_, _| [50, 100, 150, 255])));
+        assert!((c1.test_display_scale().unwrap() - 0.5).abs() < 1e-6);
+        w1.close();
+        w1.destroy();
+        flush_gtk_events();
+
+        let w2 = gtk::Window::new();
+        let c2 = glib::Object::new::<LpDrawCanvas>();
+        w2.set_child(Some(&c2));
+        // Load BEFORE presenting/allocating so size is 0x0 at load_surface time.
+        c2.set_initial_view_transform(ViewTransformSnapshot {
+            logical_scale: 0.5,
+            center_img: None,
+        });
+        assert!(c2.load_surface(make_surface(300, 200, |_, _| [50, 100, 150, 255])));
+        w2.set_default_size(1200, 800);
+        w2.present();
+        flush_gtk_events();
+        c2.allocate(1200, 800, -1, None);
+        assert!((c2.test_display_scale().unwrap() - 0.5).abs() < 1e-6);
+        w2.close();
+        w2.destroy();
+        flush_gtk_events();
+    }
+
+    // 4. Zoomed & panned View viewport center (`center_img: Some((200.0, 150.0))`)
+    //    on a fresh canvas (matching real View-to-Edit handoff before load_surface).
+    window.close();
+    window.destroy();
+    flush_gtk_events();
+
+    let window = gtk::Window::new();
+    window.set_default_size(1200, 800);
+    let canvas = glib::Object::new::<LpDrawCanvas>();
+    window.set_child(Some(&canvas));
+    window.present();
+    flush_gtk_events();
+
+    let cx = 200.0_f64;
+    let cy = 150.0_f64;
+    canvas.set_initial_view_transform(ViewTransformSnapshot {
+        logical_scale: 2.0,
+        center_img: Some((cx, cy)),
+    });
+    canvas.allocate(1200, 800, -1, None);
+    assert!(canvas.load_surface(make_surface(1000, 800, |_, _| [120, 160, 200, 255])));
+    let (scale, ox, oy) = canvas.imp().fit().expect("canvas must be fitted");
+    assert!((scale - 2.0).abs() < 1e-6, "expected scale 2.0, got {scale}");
+    assert!(
+        ((ox + cx * scale) - 1200.0 * 0.5).abs() < 0.5,
+        "viewport center X mismatch: mapped={}, expected=600.0",
+        ox + cx * scale
+    );
+    assert!(
+        ((oy + cy * scale) - 800.0 * 0.5).abs() < 0.5,
+        "viewport center Y mismatch: mapped={}, expected=400.0",
+        oy + cy * scale
+    );
+
+    // 5. Resize / fullscreen-exit / sidebar-toggle preservation (1200x800 -> 900x640).
+    canvas.allocate(900, 640, -1, None);
+    let (r_scale, r_ox, r_oy) = canvas.imp().fit().expect("resized canvas must be fitted");
+    assert!(
+        (canvas.test_display_scale().unwrap() - 2.0).abs() < 1e-6,
+        "resize must preserve logical_scale 2.0, got {:?}",
+        canvas.test_display_scale()
+    );
+    assert!(
+        ((r_ox + cx * r_scale) - 900.0 * 0.5).abs() < 0.5,
+        "resized viewport center X mismatch: mapped={}, expected=450.0",
+        r_ox + cx * r_scale
+    );
+    assert!(
+        ((r_oy + cy * r_scale) - 640.0 * 0.5).abs() < 0.5,
+        "resized viewport center Y mismatch: mapped={}, expected=320.0",
+        r_oy + cy * r_scale
+    );
+
+    // 6. User zoom override & fresh load release.
+    // (a) zoom_reset() clears preserve_scale_until_user_zoom; subsequent allocate keeps zoom 1.0.
+    canvas.zoom_reset();
+    assert!((canvas.zoom_level() - 1.0).abs() < 1e-9);
+    assert_eq!(canvas.imp().pan.get(), (0.0, 0.0));
+    assert!(canvas.imp().preserve_scale_until_user_zoom.get().is_none());
+    canvas.allocate(700, 500, -1, None);
+    assert!(
+        (canvas.zoom_level() - 1.0).abs() < 1e-9,
+        "allocate after zoom_reset must keep zoom 1.0, got {}",
+        canvas.zoom_level()
+    );
+
+    // (b) set_zoom(...) clears preserve_scale_until_user_zoom.
+    canvas.set_initial_view_transform(ViewTransformSnapshot {
+        logical_scale: 2.0,
+        center_img: Some((200.0, 150.0)),
+    });
+    canvas.allocate(1200, 800, -1, None);
+    assert!(canvas.imp().preserve_scale_until_user_zoom.get().is_some());
+    canvas.set_zoom(1.5);
+    assert!(
+        canvas.imp().preserve_scale_until_user_zoom.get().is_none(),
+        "set_zoom must clear preserve_scale_until_user_zoom"
+    );
+    canvas.allocate(700, 500, -1, None);
+    assert!(
+        (canvas.zoom_level() - 1.5).abs() < 1e-9,
+        "allocate after set_zoom must keep user zoom 1.5, got {}",
+        canvas.zoom_level()
+    );
+
+    // (c) zoom_actual_pixels() clears preserve_scale_until_user_zoom.
+    canvas.set_initial_view_transform(ViewTransformSnapshot {
+        logical_scale: 2.0,
+        center_img: None,
+    });
+    canvas.allocate(1200, 800, -1, None);
+    assert!(canvas.imp().preserve_scale_until_user_zoom.get().is_some());
+    canvas.zoom_actual_pixels();
+    let actual_zoom = canvas.zoom_level();
+    assert!(
+        canvas.imp().preserve_scale_until_user_zoom.get().is_none(),
+        "zoom_actual_pixels must clear preserve_scale_until_user_zoom"
+    );
+    canvas.allocate(700, 500, -1, None);
+    assert!(
+        (canvas.zoom_level() - actual_zoom).abs() < 1e-9,
+        "allocate after zoom_actual_pixels must keep zoom {actual_zoom}, got {}",
+        canvas.zoom_level()
+    );
+
+    // (d) Fresh load_surface without set_initial_view_transform resets to zoom 1.0, pan (0, 0).
+    canvas.set_initial_view_transform(ViewTransformSnapshot {
+        logical_scale: 2.0,
+        center_img: Some((200.0, 150.0)),
+    });
+    canvas.allocate(1200, 800, -1, None);
+    assert!((canvas.test_display_scale().unwrap() - 2.0).abs() < 1e-6);
+    assert!(canvas.load_surface(make_surface(300, 200, |_, _| [90, 90, 90, 255])));
+    assert!((canvas.zoom_level() - 1.0).abs() < 1e-9);
+    assert_eq!(canvas.imp().pan.get(), (0.0, 0.0));
+    assert!(canvas.imp().preserve_scale_until_user_zoom.get().is_none());
+
+    // 7. Guards & live LpEditWindow zoom_fit_btn label ("2%" for 0.02 zoom, "100%" after reset).
+    assert!(crate::widgets::LpImage::new_still().view_transform_snapshot().is_none());
+
+    for invalid_scale in [0.0_f64, -1.5, f64::NAN, f64::INFINITY] {
+        canvas.set_initial_view_transform(ViewTransformSnapshot {
+            logical_scale: invalid_scale,
+            center_img: Some((10.0, 10.0)),
+        });
+        assert!(canvas.imp().pending_initial_view.get().is_none());
+        assert!(canvas.imp().preserve_scale_until_user_zoom.get().is_none());
+        assert!((canvas.zoom_level() - 1.0).abs() < 1e-9);
+        assert_eq!(canvas.imp().pan.get(), (0.0, 0.0));
+    }
+
+    window.close();
+    window.destroy();
+    flush_gtk_events();
+
+    let css = include_str!("../../../data/resources/edit.css");
+    let provider = gtk::CssProvider::new();
+    provider.load_from_string(css);
+    let registered_display = gdk::Display::default();
+    if let Some(ref display) = registered_display {
+        gtk::style_context_add_provider_for_display(
+            display,
+            &provider,
+            gtk::STYLE_PROVIDER_PRIORITY_USER + 1,
+        );
+    }
+
+    crate::widgets::LpWindow::ensure_type();
+    let edit_win = crate::widgets::LpEditWindow::new(crate::widgets::LpImage::new_still());
+    let gtk_win = gtk::Window::new();
+    gtk_win.set_default_size(1280, 900);
+    gtk_win.set_child(Some(&edit_win));
+    gtk_win.present();
+    flush_gtk_events();
+
+    fn find_zoom_controls(
+        root: &gtk::Widget,
+        canvas: &mut Option<LpDrawCanvas>,
+        zoom_fit_btn: &mut Option<gtk::Button>,
+    ) {
+        if let Some(c) = root.downcast_ref::<LpDrawCanvas>() {
+            *canvas = Some(c.clone());
+        }
+        if let Some(btn) = root.downcast_ref::<gtk::Button>()
+            && btn
+                .tooltip_text()
+                .as_deref()
+                .is_some_and(|t| t.contains("Reset Zoom"))
+        {
+            *zoom_fit_btn = Some(btn.clone());
+        }
+        let mut child = root.first_child();
+        while let Some(c) = child {
+            let next = c.next_sibling();
+            find_zoom_controls(&c, canvas, zoom_fit_btn);
+            child = next;
+        }
+    }
+
+    let mut live_canvas = None;
+    let mut zoom_fit_btn = None;
+    find_zoom_controls(
+        edit_win.upcast_ref::<gtk::Widget>(),
+        &mut live_canvas,
+        &mut zoom_fit_btn,
+    );
+    let live_canvas = live_canvas.expect("LpEditWindow must contain LpDrawCanvas");
+    let zoom_fit_btn = zoom_fit_btn.expect("LpEditWindow must contain zoom_fit_btn");
+
+    live_canvas.set_initial_view_transform(ViewTransformSnapshot {
+        logical_scale: 0.5,
+        center_img: None,
+    });
+    live_canvas.allocate(1200, 800, -1, None);
+    assert!(live_canvas.load_surface(make_surface(32, 32, |_, _| [180, 90, 60, 255])));
+    assert!((live_canvas.zoom_level() - 0.02).abs() < 1e-6);
+    assert_eq!(
+        zoom_fit_btn.label().as_deref(),
+        Some("2%"),
+        "zoom_fit_btn must display \"2%\" (never \"0%\") for 0.02 zoom"
+    );
+
+    live_canvas.zoom_reset();
+    assert!((live_canvas.zoom_level() - 1.0).abs() < 1e-9);
+    assert_eq!(
+        zoom_fit_btn.label().as_deref(),
+        Some("100%"),
+        "zoom_fit_btn must display \"100%\" after zoom_reset()"
+    );
 
     gtk_win.close();
     gtk_win.destroy();

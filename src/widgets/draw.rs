@@ -154,6 +154,8 @@ use tools::{
 /// Largest side cairo can back with an image surface. Anything bigger has to be
 /// rejected before allocating, not after.
 pub(super) const MAX_CANVAS_SIDE: i32 = 32_767;
+const MIN_ZOOM: f64 = 0.01;
+const MAX_ZOOM: f64 = 50.0;
 
 /// Why these dimensions cannot back a drawing canvas, if they cannot.
 pub(super) fn canvas_size_error(width: i32, height: i32) -> Option<String> {
@@ -327,10 +329,15 @@ mod imp {
         pub(super) text_box_style: RefCell<TextBoxStyle>,
         /// Default text styling `(family, font_size, bold, italic, wrap)`.
         pub(super) text_style_defaults: RefCell<(String, f64, bool, bool, bool)>,
-        /// Zoom multiplier (1.0 = best fit, up to 50.0).
+        /// Zoom multiplier (1.0 = best fit, clamped to MIN_ZOOM..=MAX_ZOOM).
         pub(super) zoom: Cell<f64>,
         /// Pan offset in display pixels.
         pub(super) pan: Cell<(f64, f64)>,
+        /// Pending View-mode transform snapshot awaiting image load and allocation.
+        pub(super) pending_initial_view:
+            Cell<Option<crate::widgets::image::ViewTransformSnapshot>>,
+        /// Target logical scale preserved across layout resizes until user/geometry resets zoom.
+        pub(super) preserve_scale_until_user_zoom: Cell<Option<f64>>,
         /// Pan drag initial offset for `Move` tool pan.
         pub(super) pan_drag_start: Cell<(f64, f64)>,
         pub(super) is_panning: Cell<bool>,
@@ -460,6 +467,8 @@ mod imp {
                 text_style_defaults: RefCell::new(("Sans".to_string(), 24.0, false, false, true)),
                 zoom: Cell::new(1.0),
                 pan: Cell::new((0.0, 0.0)),
+                pending_initial_view: Cell::new(None),
+                preserve_scale_until_user_zoom: Cell::new(None),
                 pan_drag_start: Cell::new((0.0, 0.0)),
                 is_panning: Cell::new(false),
                 middle_pan_drag_start: Cell::new((0.0, 0.0)),
@@ -859,7 +868,33 @@ mod imp {
 
         fn size_allocate(&self, width: i32, height: i32, baseline: i32) {
             self.parent_size_allocate(width, height, baseline);
-            let clamped = self.clamp_pan(self.pan.get(), self.zoom.get());
+            let vw = width as f64;
+            let vh = height as f64;
+            if self.apply_pending_initial_view_for_size(vw, vh) {
+                return;
+            }
+            if let Some(target_scale) = self.preserve_scale_until_user_zoom.get()
+                && vw >= 1.0
+                && vh >= 1.0
+                && let Some((iw, ih)) = self.image_size()
+                && iw >= 1.0
+                && ih >= 1.0
+            {
+                let base_scale = (vw / iw).min(vh / ih);
+                if base_scale.is_finite() && base_scale > 0.0 {
+                    let prev_zoom = self.zoom.get();
+                    let new_zoom = (target_scale / base_scale).clamp(MIN_ZOOM, MAX_ZOOM);
+                    self.zoom.set(new_zoom);
+                    let clamped = self.clamp_pan_for_size(self.pan.get(), new_zoom, vw, vh);
+                    self.pan.set(clamped);
+                    if (new_zoom - prev_zoom).abs() > 1e-9 {
+                        self.obj().emit_by_name::<()>("zoom-changed", &[&new_zoom]);
+                    }
+                    self.obj().queue_draw();
+                    return;
+                }
+            }
+            let clamped = self.clamp_pan_for_size(self.pan.get(), self.zoom.get(), vw, vh);
             self.pan.set(clamped);
         }
 
@@ -1389,6 +1424,7 @@ impl LpDrawCanvas {
         imp.cached_rich_text_layout.borrow_mut().take();
         imp.active_text_box_width.set(None);
         imp.text_box_drag_handle.set(None);
+        imp.preserve_scale_until_user_zoom.set(None);
         imp.zoom.set(1.0);
         imp.pan.set((0.0, 0.0));
         imp.is_panning.set(false);
@@ -1400,7 +1436,9 @@ impl LpDrawCanvas {
         self.emit_by_name::<()>("changed", &[]);
         self.emit_by_name::<()>("layers-changed", &[]);
         self.emit_by_name::<()>("selection-changed", &[]);
-        self.emit_by_name::<()>("zoom-changed", &[&1.0f64]);
+        if !imp.apply_pending_initial_view_for_size(self.width() as f64, self.height() as f64) {
+            self.emit_by_name::<()>("zoom-changed", &[&1.0f64]);
+        }
         self.emit_by_name::<()>("undo-redo-changed", &[]);
     }
 
@@ -3267,6 +3305,7 @@ impl LpDrawCanvas {
         imp.invalidate_display_all();
 
         let had_sel = imp.selection.borrow_mut().take().is_some();
+        imp.clear_preserved_view();
         imp.zoom.set(1.0);
         imp.pan.set((0.0, 0.0));
         if had_sel {
@@ -3652,6 +3691,7 @@ impl LpDrawCanvas {
         imp.invalidate_display_all();
 
         let had_sel = imp.selection.borrow_mut().take().is_some();
+        imp.clear_preserved_view();
         imp.zoom.set(1.0);
         imp.pan.set((0.0, 0.0));
         if had_sel {
@@ -3723,6 +3763,7 @@ impl LpDrawCanvas {
         imp.invalidate_display_all();
 
         let had_sel = imp.selection.borrow_mut().take().is_some();
+        imp.clear_preserved_view();
         imp.zoom.set(1.0);
         imp.pan.set((0.0, 0.0));
         if had_sel {
@@ -3753,6 +3794,7 @@ impl LpDrawCanvas {
 
         let has_existing = imp.layers.borrow().is_some();
         if !has_existing {
+            imp.clear_preserved_view();
             self.install_loaded_surface(collage);
             return Ok(());
         }
@@ -3798,6 +3840,7 @@ impl LpDrawCanvas {
         imp.invalidate_display_all();
 
         let had_sel = imp.selection.borrow_mut().take().is_some();
+        imp.clear_preserved_view();
         imp.zoom.set(1.0);
         imp.pan.set((0.0, 0.0));
         if had_sel {
@@ -3894,6 +3937,21 @@ impl LpDrawCanvas {
         self.imp().zoom_reset();
     }
 
+    /// Hand off the View-mode rendered scale and center so Edit mode opens seamlessly.
+    ///
+    /// Safe regardless of whether `load_surface` or `size_allocate` finishes first.
+    pub fn set_initial_view_transform(
+        &self,
+        snapshot: crate::widgets::image::ViewTransformSnapshot,
+    ) {
+        if !snapshot.logical_scale.is_finite() || snapshot.logical_scale <= 0.0 {
+            return;
+        }
+        let imp = self.imp();
+        imp.pending_initial_view.set(Some(snapshot));
+        let _ = imp.apply_pending_initial_view_for_size(self.width() as f64, self.height() as f64);
+    }
+
     pub fn set_zoom(&self, zoom: f64) {
         let w = self.width() as f64 / 2.;
         let h = self.height() as f64 / 2.;
@@ -3918,6 +3976,7 @@ impl LpDrawCanvas {
             return;
         }
         let base_scale = (widget_width / image_width).min(widget_height / image_height);
+        imp.clear_preserved_view();
         self.set_zoom(factor / base_scale);
     }
 
@@ -4031,6 +4090,7 @@ impl LpDrawCanvas {
                     if new_selection.is_none() && imp.selection.borrow_mut().take().is_some() {
                         selection_changed = true;
                     }
+                    imp.clear_preserved_view();
                     imp.zoom.set(1.0);
                     imp.pan.set((0.0, 0.0));
                     self.emit_by_name::<()>("zoom-changed", &[&1.0f64]);
@@ -4126,6 +4186,7 @@ impl LpDrawCanvas {
         imp.invalidate_display_all();
 
         let had_sel = imp.selection.borrow_mut().take().is_some();
+        imp.clear_preserved_view();
         imp.zoom.set(1.0);
         imp.pan.set((0.0, 0.0));
         if had_sel {
@@ -4195,6 +4256,7 @@ impl LpDrawCanvas {
             *imp.selection.borrow_mut() = new_selection;
             self.emit_by_name::<()>("selection-changed", &[]);
         }
+        imp.clear_preserved_view();
         imp.zoom.set(1.0);
         imp.pan.set((0.0, 0.0));
         self.emit_by_name::<()>("zoom-changed", &[&1.0f64]);
@@ -5139,6 +5201,12 @@ impl LpDrawCanvas {
     #[cfg(test)]
     pub(crate) fn test_active_object_bounds(&self) -> Option<(f64, f64, f64, f64)> {
         self.imp().active_object_bounds()
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_display_scale(&self) -> Option<f64> {
+        self.imp().fit().map(|(s, _, _)| s)
     }
 
     #[cfg(test)]
@@ -7539,7 +7607,7 @@ impl imp::LpDrawCanvas {
         }
 
         let base_scale = (widget_width / image_width).min(widget_height / image_height);
-        let zoom = self.zoom.get().clamp(0.05, 50.0);
+        let zoom = self.zoom.get().clamp(MIN_ZOOM, MAX_ZOOM);
         let scale = base_scale * zoom;
         let pan = self.pan.get();
         let offset_x = (widget_width - image_width * scale) / 2. + pan.0;
@@ -7548,18 +7616,59 @@ impl imp::LpDrawCanvas {
         Some((scale, offset_x, offset_y))
     }
 
+    fn clear_preserved_view(&self) {
+        self.pending_initial_view.set(None);
+        self.preserve_scale_until_user_zoom.set(None);
+    }
+
+    fn apply_pending_initial_view_for_size(&self, vw: f64, vh: f64) -> bool {
+        if vw < 1.0 || vh < 1.0 {
+            return false;
+        }
+        let Some((iw, ih)) = self.image_size() else {
+            return false;
+        };
+        if iw < 1.0 || ih < 1.0 {
+            return false;
+        }
+        let base_scale = (vw / iw).min(vh / ih);
+        if !base_scale.is_finite() || base_scale <= 0.0 {
+            return false;
+        }
+        let Some(view) = self.pending_initial_view.take() else {
+            return false;
+        };
+        let target_zoom = (view.logical_scale / base_scale).clamp(MIN_ZOOM, MAX_ZOOM);
+        let actual_scale = base_scale * target_zoom;
+        let raw_pan = match view.center_img {
+            Some((cx, cy)) => ((iw * 0.5 - cx) * actual_scale, (ih * 0.5 - cy) * actual_scale),
+            None => (0.0, 0.0),
+        };
+        let clamped_pan = self.clamp_pan_for_size(raw_pan, target_zoom, vw, vh);
+        self.zoom.set(target_zoom);
+        self.pan.set(clamped_pan);
+        self.preserve_scale_until_user_zoom
+            .set(Some(view.logical_scale));
+        self.obj()
+            .emit_by_name::<()>("zoom-changed", &[&target_zoom]);
+        self.obj().queue_draw();
+        true
+    }
+
     fn clamp_pan(&self, pan: (f64, f64), zoom: f64) -> (f64, f64) {
+        self.clamp_pan_for_size(pan, zoom, self.obj().width() as f64, self.obj().height() as f64)
+    }
+
+    fn clamp_pan_for_size(&self, pan: (f64, f64), zoom: f64, widget_width: f64, widget_height: f64) -> (f64, f64) {
         let Some((image_width, image_height)) = self.image_size() else {
             return (0.0, 0.0);
         };
-        let widget_width = self.obj().width() as f64;
-        let widget_height = self.obj().height() as f64;
         if image_width < 1. || image_height < 1. || widget_width < 1. || widget_height < 1. {
             return (0.0, 0.0);
         }
 
         let base_scale = (widget_width / image_width).min(widget_height / image_height);
-        let scale = base_scale * zoom.clamp(0.05, 50.0);
+        let scale = base_scale * zoom.clamp(MIN_ZOOM, MAX_ZOOM);
         let disp_w = image_width * scale;
         let disp_h = image_height * scale;
 
@@ -7587,8 +7696,9 @@ impl imp::LpDrawCanvas {
             return;
         }
 
+        self.clear_preserved_view();
         let old_zoom = self.zoom.get();
-        let clamped = new_zoom.clamp(0.05, 50.0);
+        let clamped = new_zoom.clamp(MIN_ZOOM, MAX_ZOOM);
         if (clamped - old_zoom).abs() < 1e-9 {
             return;
         }
@@ -7614,6 +7724,7 @@ impl imp::LpDrawCanvas {
     }
 
     pub(super) fn zoom_reset(&self) {
+        self.clear_preserved_view();
         self.zoom.set(1.0);
         self.pan.set((0.0, 0.0));
         self.obj().queue_draw();

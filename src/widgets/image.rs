@@ -554,6 +554,16 @@ glib::wrapper! {
         @implements gtk::Scrollable, gtk::Buildable, gtk::Accessible, gtk::ConstraintTarget;
 }
 
+/// Snapshot of View-mode rendered scale and viewport center for Edit-mode handoff.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ViewTransformSnapshot {
+    /// Displayed scale in logical GTK widget pixels per image pixel (HiDPI-normalized).
+    pub logical_scale: f64,
+    /// Image-space coordinate currently centered in the View viewport, if View is scrolled/zoomed
+    /// and unrotated/unmirrored; `None` keeps the image centered in Edit.
+    pub center_img: Option<(f64, f64)>,
+}
+
 impl LpImage {
     pub fn new() -> Self {
         glib::Object::new()
@@ -568,5 +578,47 @@ impl LpImage {
 
     pub fn toggle_animation_paused(&self) {
         self.set_animation_paused(!self.animation_paused());
+    }
+
+    /// Capture the current rendered logical scale and viewport center (if scrolled
+    /// and unrotated/unmirrored) so Edit mode opens seamlessly at the same scale.
+    pub fn view_transform_snapshot(&self) -> Option<ViewTransformSnapshot> {
+        let imp = self.imp();
+        let vw = imp.widget_width();
+        let vh = imp.widget_height();
+        if !self.is_loaded() || vw < 1.0 || vh < 1.0 {
+            return None;
+        }
+        let zoom_anim_playing = imp
+            .zoom_animation
+            .get()
+            .is_some_and(|a| a.state() == adw::AnimationState::Playing);
+        let active_zoom = if zoom_anim_playing {
+            self.zoom_target()
+        } else {
+            self.zoom()
+        };
+        let logical_scale = imp.applicable_zoom_for(active_zoom);
+        if !logical_scale.is_finite() || logical_scale <= 0.0 {
+            return None;
+        }
+        let center_img = if !zoom_anim_playing
+            && (self.is_hscrollable() || self.is_vscrollable())
+            && self.rotation().abs() < 1e-3
+            && !self.mirrored()
+        {
+            let (cx, cy) = self.widget_to_img_coord((vw * 0.5, vh * 0.5));
+            if cx.is_finite() && cy.is_finite() {
+                Some((cx, cy))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        Some(ViewTransformSnapshot {
+            logical_scale,
+            center_img,
+        })
     }
 }
